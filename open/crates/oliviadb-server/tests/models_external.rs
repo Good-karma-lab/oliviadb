@@ -414,12 +414,17 @@ fn http(port: u16, method: &str, path: &str, body: Option<&Value>) -> std::io::R
 /// The server with a `models` block whose embedder and reranker are at `mock` (model names
 /// `embed`, `rerank`), the key in `OLIVIADB_TEST_SERVER_KEY`; `Err` with its log when it ends.
 fn start(d: &Path, port: u16, mock: u16, embed: &str) -> Result<Proc, String> {
+    start_with(d, port, mock, embed, r#""retries": 0, "timeout_ms": 2000"#)
+}
+
+/// [`start`] with the embedder's own settings (the members after its `api_key_env`).
+fn start_with(d: &Path, port: u16, mock: u16, embed: &str, embedder: &str) -> Result<Proc, String> {
     let sha: String = oliviadb_server::auth::sha256(b"k").iter().map(|b| format!("{b:02x}")).collect();
     let c = format!(
         r#"{{"listen": "127.0.0.1:{port}", "dir": "data",
  "models": {{"guard": false, "masker": false,
    "embedder": {{"provider": "openai", "url": "http://127.0.0.1:{mock}/v1/embeddings", "model": "{embed}", "dims": 8,
-                "api_key_env": "OLIVIADB_TEST_SERVER_KEY", "retries": 0, "timeout_ms": 2000}},
+                "api_key_env": "OLIVIADB_TEST_SERVER_KEY", {embedder}}},
    "reranker": {{"provider": "cohere", "url": "http://127.0.0.1:{mock}/v1/rerank", "model": "rerank",
                 "api_key_env": "OLIVIADB_TEST_SERVER_KEY", "retries": 0}}}},
  "api_keys": [{{"sha256": "{sha}", "tenant": "acme", "principal": "agent-a", "profiles": ["read", "memory"]}}]}}"#
@@ -497,5 +502,94 @@ fn the_server_remembers_and_recalls_through_the_service_and_answers_503_without_
     let log = std::fs::read_to_string(d.join("server.log")).unwrap();
     assert!(log.contains("key from $OLIVIADB_TEST_SERVER_KEY"), "{log}");
     assert!(!log.contains("sk-server-secret-42"), "the key in the server's log: {log}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- the time budget, lasting refusals and health (issue 163) ---------------------------------
+
+#[test]
+fn a_request_stops_at_its_total_budget() {
+    // 503 at once, ten retries allowed: without a budget the waits (250 ms, 500 ms, 1 s, 2 s ...)
+    // run for many seconds; the budget of 1 s ends it after the waits that fit.
+    let m = Mock::start(8, Arc::new(|_, _| (503, vec![], Some("down".into()), Duration::ZERO)));
+    let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 10, "budget_ms": 1000})), None).unwrap();
+    let t0 = Instant::now();
+    let err = e.try_embed("hello").unwrap_err();
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    assert!(err.contains("budget of 1000 ms") && err.contains("models.embedder.budget_ms"), "{err}");
+    assert!(!err.contains(oliviadb_memory::text::MODEL_REFUSED), "a spent budget is retryable: {err}");
+    // The default sits below the 30 s of common HTTP clients.
+    assert_eq!(embedder_cfg(m.port, json!({})).budget, Duration::from_secs(20));
+}
+
+#[test]
+fn a_4xx_answer_is_not_retryable_but_408_is_tried_again() {
+    let m = Mock::start(8, Arc::new(|_, _| (400, vec![], Some("bad model".into()), Duration::ZERO)));
+    let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 2})), None).unwrap();
+    let err = e.try_embed("hello").unwrap_err();
+    assert!(err.starts_with(oliviadb_memory::text::MODEL_REFUSED) && err.contains("answered 400"), "{err}");
+    assert_eq!(m.seen().len(), 1, "a 400 is not tried again");
+    let h = e.health().unwrap();
+    assert_eq!((h.calls, h.failures, h.consecutive_failures), (1, 1, 1));
+    // A wrong number of dimensions is lasting too.
+    let m = Mock::start(4, Arc::new(|_, _| (200, vec![], None, Duration::ZERO)));
+    let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({})), None).unwrap();
+    assert!(e.try_embed("x").unwrap_err().starts_with(oliviadb_memory::text::MODEL_REFUSED));
+    // 408 is a timeout the service reports: tried again, then answered.
+    let m = Mock::start(8, Arc::new(|n, _| if n == 0 { (408, vec![], Some("slow".into()), Duration::ZERO) } else { (200, vec![], None, Duration::ZERO) }));
+    let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 1})), None).unwrap();
+    assert!(e.try_embed("x").is_ok());
+    assert_eq!(m.seen().len(), 2);
+    assert_eq!(e.health().unwrap().consecutive_failures, 0);
+}
+
+#[test]
+fn the_server_answers_a_refusing_service_as_not_retryable_and_reports_it() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let m2 = mode.clone();
+    let m = Mock::start(
+        8,
+        Arc::new(move |_, _| match m2.load(Ordering::SeqCst) {
+            0 => (200, vec![], None, Duration::ZERO),
+            _ => (400, vec![], Some("unknown model".into()), Duration::ZERO),
+        }),
+    );
+    let d = tmp("refused");
+    let port = free_port();
+    let _srv = start(&d, port, m.port, "embed").unwrap();
+    mode.store(1, Ordering::SeqCst);
+    for i in 0..3 {
+        let (st, v) =
+            http(port, "POST", "/v1/memory/remember", Some(&json!({"thread": "t1", "step_id": format!("s{i}"), "text": "Caroline moved to Porto."}))).unwrap();
+        assert_eq!(st, 502, "{v}");
+        assert_eq!(v["retryable"], false, "{v}");
+        assert!(v["type"].as_str().unwrap().ends_with("/model-refused"), "{v}");
+        assert!(v["detail"].as_str().unwrap().contains("answered 400"), "{v}");
+    }
+    let (st, v) = http(port, "GET", "/healthz", None).unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(v["models_failing"][0]["model"], "embedder", "{v}");
+    let (_, v) = http(port, "GET", "/readyz", None).unwrap();
+    assert_eq!(v["models_failing"][0]["consecutive_failures"], 3, "{v}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue 163: a service that answers, but too slowly, with many retries allowed. Through the
+/// whole server: the request ends at the model's total budget, answered 503 and retryable, naming
+/// the setting, instead of after every try (11 tries of 300 ms and the waits between: over 10 s).
+#[test]
+fn a_slow_service_ends_the_request_at_the_budget_through_the_server() {
+    let m = Mock::start(8, Arc::new(|_, _| (200, vec![], None, Duration::from_secs(3))));
+    let d = tmp("slow-budget");
+    let port = free_port();
+    let _srv = start_with(&d, port, m.port, "embed", r#""retries": 10, "timeout_ms": 300, "budget_ms": 1000"#).unwrap();
+    let t0 = Instant::now();
+    let (st, v) = http(port, "POST", "/v1/memory/remember", Some(&json!({"thread": "t1", "step_id": "s1", "text": "Caroline works in Lisbon."}))).unwrap();
+    let took = t0.elapsed();
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(v["retryable"], true, "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains("budget of 1000 ms") && detail.contains("models.embedder.budget_ms"), "{v}");
+    assert!(took < Duration::from_secs(4), "the request took {took:?}, the budget is 1 s");
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "open/crates/oliviadb-core",
+    "open/crates/oliviadb-observe",
     "open/crates/oliviadb-sim",
     "open/crates/oliviadb-memory",
     "open/crates/oliviadb-memory/model",
@@ -21,13 +22,15 @@ members = [
     "open/crates/oliviadb-raft",
     "open/crates/oliviadb-raftlog",
     "open/crates/oliviadb-ops",
+    "open/crates/oliviadb-backfill",
     "open/crates/oliviadb-bench",
     "open/crates/oliviadb-testkit",
+    "open/crates/oliviadb-embedded",
     "open/crates/oliviadb-fuzzing",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 repository = "https://github.com/OliviaDB/oliviadb"

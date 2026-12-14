@@ -27,6 +27,8 @@ step "citation lint"
 python3 tools/dli-citations.py --stale
 step "spec pin"
 sh tools/check-spec-pin.sh
+step "image entrypoint"
+python3 tools/docker-entrypoint-test.py
 step "release smoke scripts"
 bash tools/release-smoke/selftest.sh
 step "open dependencies"

@@ -2,7 +2,7 @@
 //! Immutable sorted tables (`t-<id>.sst`).
 //!
 //! ```text
-//! [data block]... [filter partition]... [index block] [footer: 64 bytes]
+//! [data block, its filter partition]... [index partition]... [top-level index] [footer: 64 bytes]
 //! ```
 //!
 //! Entries are ordered by (key ascending, version descending). A data block holds
@@ -29,8 +29,14 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 pub const MAGIC2: u64 = 0x3230_4C42_5442_4448; // "HDBTBL02" little-endian
 /// Format 3 (written): a two-level index, partitions paged through the node cache.
 pub const MAGIC: u64 = 0x3330_4C42_5442_4448; // "HDBTBL03" little-endian
-/// Target size of an index partition.
+/// Target size of an index partition (a partition is closed before it would exceed it).
 const PART_TARGET: usize = 4096;
+/// Data blocks (with their filter partition) and index partitions of a table whose block size is
+/// at least this start at a multiple of it, the padding between them zeros no reader looks at: a
+/// lookup's reads then touch the pages of the disk a block's size needs, not one more at each
+/// end (a block of 4 KiB at a random offset lies on two or three 4 KiB pages), and a block with
+/// its filter is one page.
+const ALIGN: usize = 4096;
 const FOOTER: usize = 64;
 /// Entries between restart points a writer puts (spec/storage-format.md; readers take any).
 /// 8 rather than 16: a seek's scan from its restart point is half as long (a page of 50
@@ -108,8 +114,8 @@ pub struct TableMeta {
     pub max_ts: u64,
 }
 
-/// A data block written: (last key, last version, offset, length, Bloom filter).
-type FinishedBlock = (Vec<u8>, u64, u64, u64, Vec<u8>);
+/// A data block written: (last key, last version, offset, length, filter offset, filter length).
+type FinishedBlock = (Vec<u8>, u64, u64, u64, u64, u64);
 
 /// Builds a table in memory; the caller writes the bytes.
 pub struct TableBuilder {
@@ -154,6 +160,25 @@ impl TableBuilder {
         if self.entries > 0 {
             debug_assert_eq!(cmp_ikey(&self.last_key, self.last_ts, key, ts), Ordering::Less);
         }
+        if self.aligned() && self.in_block > 0 {
+            // Close the block when this entry would not leave it, with its trailer and its
+            // filter, within the block size: the unit starts at a page and ends within it.
+            let vl = |n: usize| {
+                if n < 128 {
+                    1
+                } else if n < 16384 {
+                    2
+                } else {
+                    5
+                }
+            };
+            let entry = 2 * vl(key.len()) + vl(val.map_or(0, |v| v.len() + 1)) + 8 + key.len() + val.map_or(0, |v| v.len());
+            let restart_slots = self.restarts.len() + usize::from(self.in_block.is_multiple_of(RESTART_EVERY));
+            let filter = (self.hashes.len() + 1) * self.bits_per_key / 8 + 9 + 4;
+            if self.block.len() + entry + 4 * restart_slots + 8 + filter > self.block_size {
+                self.finish_block();
+            }
+        }
         if self.smallest.is_none() {
             self.smallest = Some((key.to_vec(), ts));
         }
@@ -181,8 +206,21 @@ impl TableBuilder {
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         self.last_ts = ts;
-        if self.block.len() >= self.block_size {
+        if !self.aligned() && self.block.len() >= self.block_size {
             self.finish_block();
+        }
+    }
+
+    /// Whether blocks and partitions start at multiples of [`ALIGN`].
+    fn aligned(&self) -> bool {
+        self.block_size >= ALIGN
+    }
+
+    /// Zero bytes up to the next multiple of [`ALIGN`] (aligned tables).
+    fn pad(&mut self) {
+        if self.aligned() {
+            let to = self.out.len().next_multiple_of(ALIGN);
+            self.out.resize(to, 0);
         }
     }
 
@@ -196,12 +234,16 @@ impl TableBuilder {
         self.block.extend_from_slice(&(self.restarts.len() as u32).to_le_bytes());
         let crc = crc32c(&self.block);
         self.block.extend_from_slice(&crc.to_le_bytes());
+        self.pad();
         let off = self.out.len() as u64;
         self.out.extend_from_slice(&self.block);
+        // The block's filter partition follows it (one page with the block when they fit).
         let mut f = bloom_build(&self.hashes, self.bits_per_key);
         let fcrc = crc32c(&f);
         f.extend_from_slice(&fcrc.to_le_bytes());
-        self.blocks.push((self.last_key.clone(), self.last_ts, off, self.block.len() as u64, f));
+        let foff = self.out.len() as u64;
+        self.out.extend_from_slice(&f);
+        self.blocks.push((self.last_key.clone(), self.last_ts, off, self.block.len() as u64, foff, f.len() as u64));
         self.hashes.clear();
         self.last_hashed = None;
         self.block.clear();
@@ -221,45 +263,31 @@ impl TableBuilder {
     pub fn finish(mut self, id: u64) -> (Vec<u8>, TableMeta) {
         self.finish_block();
         let blocks = std::mem::take(&mut self.blocks);
-        let mut foffs = vec![];
-        for (_, _, _, _, filter) in &blocks {
-            foffs.push(self.out.len() as u64);
-            self.out.extend_from_slice(filter);
-        }
         // Index partitions: entries, then each entry's offset, the count and a CRC.
         let mut index = vec![];
         let mut part = vec![];
         let mut offs: Vec<u32> = vec![];
         let mut first = 0usize;
         let nblocks = blocks.len();
-        for (b, (last_key, last_ts, off, len, filter)) in blocks.iter().enumerate() {
+        for (b, (last_key, last_ts, off, len, foff, flen)) in blocks.iter().enumerate() {
+            let mut e = vec![];
+            put_varint(&mut e, last_key.len() as u64);
+            e.extend_from_slice(last_key);
+            e.extend_from_slice(&last_ts.to_le_bytes());
+            put_varint(&mut e, *off);
+            put_varint(&mut e, *len);
+            put_varint(&mut e, *foff);
+            put_varint(&mut e, *flen);
+            // An aligned table closes a partition before it would pass the target, so that it
+            // is one page; the first entry always goes in.
+            let aligned = self.block_size >= ALIGN;
+            if aligned && !offs.is_empty() && part.len() + e.len() + 4 * (offs.len() + 1) + 8 > PART_TARGET {
+                flush_partition(&mut self.out, aligned, &mut part, &mut offs, &mut index, &blocks[b - 1], &mut first, b - 1);
+            }
             offs.push(part.len() as u32);
-            put_varint(&mut part, last_key.len() as u64);
-            part.extend_from_slice(last_key);
-            part.extend_from_slice(&last_ts.to_le_bytes());
-            put_varint(&mut part, *off);
-            put_varint(&mut part, *len);
-            put_varint(&mut part, foffs[b]);
-            put_varint(&mut part, filter.len() as u64);
-            if part.len() >= PART_TARGET || b + 1 == nblocks {
-                for o in &offs {
-                    part.extend_from_slice(&o.to_le_bytes());
-                }
-                part.extend_from_slice(&(offs.len() as u32).to_le_bytes());
-                let c = crc32c(&part);
-                part.extend_from_slice(&c.to_le_bytes());
-                let poff = self.out.len() as u64;
-                self.out.extend_from_slice(&part);
-                // Top level: the partition's last key and version, place, first block.
-                put_varint(&mut index, last_key.len() as u64);
-                index.extend_from_slice(last_key);
-                index.extend_from_slice(&last_ts.to_le_bytes());
-                put_varint(&mut index, poff);
-                put_varint(&mut index, part.len() as u64);
-                put_varint(&mut index, first as u64);
-                first = b + 1;
-                part.clear();
-                offs.clear();
+            part.extend_from_slice(&e);
+            if (!aligned && part.len() >= PART_TARGET) || b + 1 == nblocks {
+                flush_partition(&mut self.out, aligned, &mut part, &mut offs, &mut index, &blocks[b], &mut first, b);
             }
         }
         let icrc = crc32c(&index);
@@ -289,6 +317,44 @@ impl TableBuilder {
     }
 }
 
+/// Write the index partition `part` (its entries; the offsets of `offs`, the count and the checksum
+/// are added) and its entry in the top-level `index`; `last` is the partition's last block, number
+/// `last_no`.
+#[allow(clippy::too_many_arguments)]
+fn flush_partition(
+    out: &mut Vec<u8>,
+    aligned: bool,
+    part: &mut Vec<u8>,
+    offs: &mut Vec<u32>,
+    index: &mut Vec<u8>,
+    last: &FinishedBlock,
+    first: &mut usize,
+    last_no: usize,
+) {
+    for o in offs.iter() {
+        part.extend_from_slice(&o.to_le_bytes());
+    }
+    part.extend_from_slice(&(offs.len() as u32).to_le_bytes());
+    let c = crc32c(part);
+    part.extend_from_slice(&c.to_le_bytes());
+    if aligned {
+        let to = out.len().next_multiple_of(ALIGN);
+        out.resize(to, 0);
+    }
+    let poff = out.len() as u64;
+    out.extend_from_slice(part);
+    // Top level: the partition's last key and version, place, first block.
+    put_varint(index, last.0.len() as u64);
+    index.extend_from_slice(&last.0);
+    index.extend_from_slice(&last.1.to_le_bytes());
+    put_varint(index, poff);
+    put_varint(index, part.len() as u64);
+    put_varint(index, *first as u64);
+    *first = last_no + 1;
+    part.clear();
+    offs.clear();
+}
+
 /// A decoded data block.
 pub struct Block {
     data: Vec<u8>,
@@ -298,19 +364,20 @@ pub struct Block {
     /// entry shares no prefix, so its key is one slice of `data`): a seek compares these and
     /// starts its scan from one without decoding varints.
     rkeys: Vec<RestartEntry>,
-    /// An index partition's entries (last key, version, location of each data block),
-    /// decoded once when the partition is read: a block search compares these.
-    parts: Vec<PartEntry>,
+    /// An index partition's search keys (last key, version), decoded once when the partition
+    /// is read: a block search compares these. The block's location stays in the raw bytes
+    /// ([`part_entry`]) and is decoded for the one entry found (16 bytes an entry here, where
+    /// the whole entry decoded took 48 and made the partition 2.5 times its size in the cache).
+    parts: Vec<PartKey>,
 }
 
-/// An entry of an index partition, decoded: its last key in the partition's data, the last
-/// version, and the block's location.
+/// The search key of an index partition's entry: its last key in the partition's data, and
+/// the last version.
 #[derive(Clone, Copy)]
-struct PartEntry {
+struct PartKey {
     key: u32,
     key_len: u32,
     ts: u64,
-    loc: Loc,
 }
 
 /// An entry at a restart point: where its key and value lie in the block's data, its
@@ -331,13 +398,18 @@ impl Block {
             return corrupt("table: block too short");
         }
         let n = data.len();
+        if n > u32::MAX as usize {
+            return corrupt("table: block too large");
+        }
         let crc = u32::from_le_bytes(data[n - 4..].try_into().unwrap());
         if crc32c(&data[..n - 4]) != crc {
             return corrupt("table: block checksum mismatch");
         }
         let count = u32::from_le_bytes(data[n - 8..n - 4].try_into().unwrap()) as usize;
-        let rs = n - 8 - count * 4;
-        if count == 0 || count * 4 + 8 > n {
+        let Some(rs) = count.checked_mul(4).and_then(|b| b.checked_add(8)).and_then(|t| n.checked_sub(t)) else {
+            return corrupt("table: bad restart count");
+        };
+        if count == 0 {
             return corrupt("table: bad restart count");
         }
         let restarts: Vec<u32> = (0..count).map(|i| u32::from_le_bytes(data[rs + i * 4..rs + i * 4 + 4].try_into().unwrap())).collect();
@@ -376,12 +448,15 @@ impl Block {
     /// An index partition held in the cache (checksum verified), its entries decoded.
     fn index_part(data: Vec<u8>) -> Result<Block> {
         let mut b = Block::filter(data)?;
+        if b.data.len() > u32::MAX as usize {
+            return corrupt("table: index partition too large");
+        }
         let n = part_count(&b.data)?;
         let mut parts = Vec::with_capacity(n);
         for j in 0..n {
-            let (k, ts, loc) = part_entry(&b.data, j)?;
+            let (k, ts, _) = part_entry(&b.data, j)?;
             let key = k.as_ptr() as usize - b.data.as_ptr() as usize;
-            parts.push(PartEntry { key: key as u32, key_len: k.len() as u32, ts, loc });
+            parts.push(PartKey { key: key as u32, key_len: k.len() as u32, ts });
         }
         b.parts = parts;
         Ok(b)
@@ -401,7 +476,7 @@ impl Block {
         self.data.len()
             + self.restarts.len() * 4
             + self.rkeys.len() * std::mem::size_of::<RestartEntry>()
-            + self.parts.len() * std::mem::size_of::<PartEntry>()
+            + self.parts.len() * std::mem::size_of::<PartKey>()
             + 48
     }
 }
@@ -554,16 +629,23 @@ fn within(off: u64, len: u64, end: u64) -> bool {
 /// One entry of an index partition: (last key, last version, location).
 fn part_entry(data: &[u8], j: usize) -> Result<(&[u8], u64, Loc)> {
     let n = data.len();
-    let count = u32::from_le_bytes(data[n - 4..].try_into().unwrap()) as usize;
+    let count = part_count(data)?;
+    if j >= count {
+        return corrupt("table: index partition entry out of range");
+    }
     let ob = n - 4 - 4 * count;
     let mut p = u32::from_le_bytes(data[ob + 4 * j..ob + 4 * j + 4].try_into().unwrap()) as usize;
-    let kl = get_varint(data, &mut p)? as usize;
-    let key = get_bytes(data, &mut p, kl)?;
-    let ts = get_u64(data, &mut p)?;
-    let off = get_varint(data, &mut p)?;
-    let len = get_varint(data, &mut p)?;
-    let foff = get_varint(data, &mut p)?;
-    let flen = get_varint(data, &mut p)?;
+    if p >= ob {
+        return corrupt("table: index partition offset out of range");
+    }
+    let body = &data[..ob];
+    let kl = get_varint(body, &mut p)? as usize;
+    let key = get_bytes(body, &mut p, kl)?;
+    let ts = get_u64(body, &mut p)?;
+    let off = get_varint(body, &mut p)?;
+    let len = get_varint(body, &mut p)?;
+    let foff = get_varint(body, &mut p)?;
+    let flen = get_varint(body, &mut p)?;
     Ok((key, ts, Loc { off, len, foff, flen }))
 }
 
@@ -573,7 +655,7 @@ fn part_count(data: &[u8]) -> Result<usize> {
         return corrupt("table: index partition too short");
     }
     let c = u32::from_le_bytes(data[n - 4..].try_into().unwrap()) as usize;
-    if 4 + 4 * c > n {
+    if c.checked_mul(4).and_then(|b| b.checked_add(4)).is_none_or(|t| t > n) {
         return corrupt("table: index partition count out of range");
     }
     Ok(c)
@@ -583,6 +665,10 @@ const FILTER_TAG: u32 = 1 << 31;
 const PART_TAG: u32 = 1 << 30;
 /// CLOCK sweeps a filter partition survives without being used (data blocks: 1).
 const FILTER_PRIO: u8 = 4;
+/// The same for an index partition. Round 15 raised it to 8 and a warm batch-update then read 7.8 KB per
+/// update from disk instead of 5.1 (about 90 MB of partitions held in a 128 MB cache), so it stays at the
+/// filters' level.
+const PART_PRIO: u8 = 4;
 
 impl Table {
     /// Open a table file.
@@ -616,7 +702,7 @@ impl Table {
         let mut p = 0;
         let index_off = get_u64(&f, &mut p)?;
         let index_len = get_u64(&f, &mut p)?;
-        let nblocks3 = get_u64(&f, &mut p)? as usize;
+        let nblocks3 = usize::try_from(get_u64(&f, &mut p)?).map_err(|_| Error::Corruption(format!("table {id}: block count out of range")))?;
         let _ = get_u64(&f, &mut p)?;
         let entries = get_u64(&f, &mut p)?;
         let max_ts = get_u64(&f, &mut p)?;
@@ -657,11 +743,20 @@ impl Table {
             } else {
                 let off = get_varint(&idx, &mut p)?;
                 let len = get_varint(&idx, &mut p)?;
-                let first = get_varint(&idx, &mut p)? as usize;
-                if !within(off, len, index_off) || first > nblocks3 || top.last().is_some_and(|t: &TopEntry| t.first >= first) {
+                let first = usize::try_from(get_varint(&idx, &mut p)?).map_err(|_| Error::Corruption(format!("table {id}: bad top-level index entry")))?;
+                if !within(off, len, index_off) || first >= nblocks3 || top.last().is_some_and(|t: &TopEntry| t.first >= first) {
                     return corrupt(format!("table {id}: bad top-level index entry"));
                 }
                 top.push(TopEntry { last_key, last_ts, off, len, first });
+            }
+        }
+        if magic == MAGIC {
+            if nblocks3 == 0 {
+                if !top.is_empty() {
+                    return corrupt(format!("table {id}: top-level index entries in empty table"));
+                }
+            } else if top.first().is_none_or(|t| t.first != 0) {
+                return corrupt(format!("table {id}: top-level index does not start at block 0"));
             }
         }
         let nblocks = if magic == MAGIC2 { flat.len() } else { nblocks3 };
@@ -717,7 +812,14 @@ impl Table {
             }
             other => other,
         })?);
-        pool.put_prio(self.cache_id, slot, b.clone(), if filter { FILTER_PRIO } else { 1 });
+        let prio = if slot & PART_TAG != 0 && slot & FILTER_TAG == 0 {
+            PART_PRIO
+        } else if filter {
+            FILTER_PRIO
+        } else {
+            1
+        };
+        pool.put_prio(self.cache_id, slot, b.clone(), prio);
         Ok(b)
     }
 
@@ -755,17 +857,44 @@ impl Table {
         if held.as_ref().is_none_or(|(hp, _)| *hp != p) {
             *held = Some((p, self.part(p)?));
         }
-        let parts = &held.as_ref().unwrap().1.parts;
-        let l = parts
-            .get(i - self.top[p].first)
-            .map(|e| e.loc)
-            .ok_or_else(|| crate::Error::Corruption(format!("table {}: block {i} not in its index partition", self.id)))?;
+        let l = part_entry(&held.as_ref().unwrap().1.data, i - self.top[p].first)?.2;
         self.cached(i as u32, l.off, l.len, false)
     }
 
     fn block(&self, i: usize) -> Result<Arc<Block>> {
         let l = self.loc(i)?;
         self.cached(i as u32, l.off, l.len, false)
+    }
+
+    /// A cold point lookup needs block `i` and its filter, which a page-aligned table keeps
+    /// next to each other: when neither is cached, read both with one request (the filter
+    /// was a second `pread` of the page the block read already brought in) and put both
+    /// into the cache. Nothing changes when either is cached or the table is not laid out so.
+    fn read_block_and_filter(&self, i: usize) -> Result<()> {
+        let pool = &self.node.cache;
+        if pool.contains(self.cache_id, i as u32) || pool.contains(self.cache_id, i as u32 | FILTER_TAG) {
+            return Ok(());
+        }
+        let l = self.loc(i)?;
+        if l.flen == 0 || l.foff != l.off.saturating_add(l.len) || !within(l.off, l.len + l.flen, self.data_end) {
+            return Ok(());
+        }
+        let mut data = vec![0u8; (l.len + l.flen) as usize];
+        self.node.read(self.vfs.as_ref(), &self.path, l.off, &mut data)?;
+        let fdata = data.split_off(l.len as usize);
+        for (slot, bytes, filter) in [(i as u32, data, false), (i as u32 | FILTER_TAG, fdata, true)] {
+            let parsed = if filter { Block::filter(bytes) } else { Block::parse(bytes) };
+            let blk = Arc::new(parsed.map_err(|err| match err {
+                crate::Error::Corruption(s) => {
+                    let s = format!("table {} slot {slot:#x}: {s}", self.id);
+                    self.node.freeze(crate::node::FreezeKind::Checksum, format!("{}: {s}", self.path));
+                    crate::Error::Corruption(s)
+                }
+                other => other,
+            })?);
+            pool.put_prio(self.cache_id, slot, blk, if filter { FILTER_PRIO } else { 1 });
+        }
+        Ok(())
     }
 
     /// Whether block `i` may hold `key` (its Bloom filter partition).
@@ -778,13 +907,8 @@ impl Table {
         Ok(bloom_may_contain(&f.data, key))
     }
 
-    /// Index of the first block whose last entry is >= (key, ts).
-    fn find_block(&self, key: &[u8], ts: u64) -> Result<usize> {
-        self.find_block_with(key, ts, &mut None)
-    }
-
-    /// [`Table::find_block`], with the index partition of the caller's last search kept in
-    /// `held` (taken from there when it is the one again, else read and kept).
+    /// Index of the first block whose last entry is >= (key, ts), with the index partition of
+    /// the caller's last search kept in `held` (taken from there when it is the one again, else read and kept).
     fn find_block_with(&self, key: &[u8], ts: u64, held: &mut Option<(usize, Arc<Block>)>) -> Result<usize> {
         if self.top.is_empty() {
             return Ok(self.flat.partition_point(|e| cmp_ikey(&e.last_key, e.last_ts, key, ts) == Ordering::Less));
@@ -815,12 +939,16 @@ impl Table {
     pub fn get(&self, key: &[u8], ts: u64) -> Result<Option<Option<Vec<u8>>>> {
         // The block holding the first entry at or after (key, ts) holds the key's
         // version at or below ts if there is one.
-        let b = self.find_block(key, ts)?;
-        if b >= self.nblocks || !self.block_may_contain(b, key)? {
+        let mut it = TableIter::new(self);
+        let b = self.find_block_with(key, ts, &mut it.part)?;
+        if b >= self.nblocks {
             return Ok(None);
         }
-        let mut it = TableIter::new(self);
-        it.seek(key, ts)?;
+        self.read_block_and_filter(b)?;
+        if !self.block_may_contain(b, key)? {
+            return Ok(None);
+        }
+        it.seek_from(b, key, ts)?;
         if it.valid() && it.key() == key {
             return Ok(Some(it.value().map(|v| v.to_vec())));
         }
@@ -988,7 +1116,16 @@ impl<'t> TableIter<'t> {
     }
 
     pub fn seek(&mut self, key: &[u8], ts: u64) -> Result<()> {
-        let mut b = self.table.find_block_with(key, ts, &mut self.part)?;
+        let b = match self.forward_in_block(key, ts) {
+            Some(b) => b,
+            None => self.table.find_block_with(key, ts, &mut self.part)?,
+        };
+        self.seek_from(b, key, ts)
+    }
+
+    /// [`TableIter::seek`] when the block the search starts in is known: the first block
+    /// whose last entry is at or after `(key, ts)`.
+    fn seek_from(&mut self, mut b: usize, key: &[u8], ts: u64) -> Result<()> {
         // The block the iterator is in: searched again in place (no cache lookup, no new
         // reference to the shared block).
         if b == self.block_no
@@ -1010,6 +1147,32 @@ impl<'t> TableIter<'t> {
             b += 1;
         }
         Ok(())
+    }
+
+    /// The block a seek lands in when the iterator is at an entry at or before `(key, ts)`
+    /// and the block's last entry is at or after it: the block it is in, known from the
+    /// kept index partition without a search of the table's index (a walk that seeks past
+    /// each entry's dependents does so thousands of times). `None` when that cannot be said.
+    fn forward_in_block(&self, key: &[u8], ts: u64) -> Option<usize> {
+        let c = self.cur.as_ref().filter(|c| c.valid)?;
+        if cmp_ikey(&c.key, c.ts, key, ts) == Ordering::Greater {
+            return None;
+        }
+        let b = self.block_no;
+        let last_ge = if self.table.top.is_empty() {
+            let e = self.table.flat.get(b)?;
+            cmp_ikey(&e.last_key, e.last_ts, key, ts) != Ordering::Less
+        } else {
+            let p = self.table.top.partition_point(|t| t.first <= b).checked_sub(1)?;
+            let (hp, blk) = self.part.as_ref()?;
+            if *hp != p {
+                return None;
+            }
+            let e = blk.parts.get(b - self.table.top[p].first)?;
+            let k = blk.data.get(e.key as usize..(e.key + e.key_len) as usize)?;
+            cmp_ikey(k, e.ts, key, ts) != Ordering::Less
+        };
+        last_ge.then_some(b)
     }
 
     pub fn seek_first(&mut self) -> Result<()> {
@@ -1049,6 +1212,120 @@ impl<'t> TableIter<'t> {
     }
 }
 
+/// One entry of a block, owned (for a walk backwards).
+struct RevEntry {
+    key: Vec<u8>,
+    ts: u64,
+    val: Option<Vec<u8>>,
+}
+
+/// Cursor over one table that walks backwards: entries come in descending internal-key
+/// order (key descending, and one key's versions oldest first). A block is decoded into
+/// a vector and walked from its end, then the block before it is read.
+pub struct TableRevIter<'t> {
+    table: &'t Table,
+    block_no: usize,
+    entries: Vec<RevEntry>,
+    pos: usize,
+    valid: bool,
+    part: Option<(usize, Arc<Block>)>,
+}
+
+impl<'t> TableRevIter<'t> {
+    pub fn new(table: &'t Table) -> TableRevIter<'t> {
+        TableRevIter { table, block_no: 0, entries: vec![], pos: 0, valid: false, part: None }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.valid
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.entries[self.pos].key
+    }
+
+    pub fn ts(&self) -> u64 {
+        self.entries[self.pos].ts
+    }
+
+    pub fn value(&self) -> Option<&[u8]> {
+        self.entries[self.pos].val.as_deref()
+    }
+
+    fn load(&mut self, b: usize) -> Result<()> {
+        let mut c = BlockCursor::new(self.table.block_with(b, &mut self.part)?);
+        self.entries.clear();
+        while c.decode_next()? {
+            self.entries.push(RevEntry { key: c.key.clone(), ts: c.ts, val: c.value().map(<[u8]>::to_vec) });
+        }
+        self.block_no = b;
+        Ok(())
+    }
+
+    /// Position at the last entry of the table.
+    pub fn seek_last(&mut self) -> Result<()> {
+        self.valid = false;
+        let mut b = self.table.nblocks;
+        while b > 0 {
+            b -= 1;
+            self.load(b)?;
+            if let Some(n) = self.entries.len().checked_sub(1) {
+                self.pos = n;
+                self.valid = true;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Position at the last entry whose user key is below `key` (any version).
+    pub fn seek_before(&mut self, key: &[u8]) -> Result<()> {
+        self.valid = false;
+        if self.table.nblocks == 0 {
+            return Ok(());
+        }
+        // The first block whose last entry is at or after the key's newest version; the
+        // entries below the key are in it or end the block before.
+        let mut b = self.table.find_block_with(key, u64::MAX, &mut self.part)?.min(self.table.nblocks - 1);
+        loop {
+            self.load(b)?;
+            let n = self.entries.partition_point(|e| cmp_ikey(&e.key, e.ts, key, u64::MAX) == Ordering::Less);
+            if n > 0 {
+                self.pos = n - 1;
+                self.valid = true;
+                return Ok(());
+            }
+            if b == 0 {
+                return Ok(());
+            }
+            b -= 1;
+        }
+    }
+
+    /// Step to the entry before the current one.
+    pub fn prev(&mut self) -> Result<()> {
+        if !self.valid {
+            return Ok(());
+        }
+        if self.pos > 0 {
+            self.pos -= 1;
+            return Ok(());
+        }
+        self.valid = false;
+        let mut b = self.block_no;
+        while b > 0 {
+            b -= 1;
+            self.load(b)?;
+            if let Some(n) = self.entries.len().checked_sub(1) {
+                self.pos = n;
+                self.valid = true;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The node's block cache: [`BlockCache`] shards, each behind its own lock, a block in the
 /// shard its (table, block) hashes to. One lock for every block read of every tree made
 /// concurrent readers queue on it (seen in the benchmark's profiles: most of a listing's
@@ -1072,6 +1349,11 @@ impl ShardedCache {
 
     pub fn get(&self, table: u64, block: u32) -> Option<Arc<Block>> {
         self.shard(table, block).read().unwrap_or_else(|e| e.into_inner()).get(table, block)
+    }
+
+    /// Whether the block is cached (no hit or miss is counted).
+    pub fn contains(&self, table: u64, block: u32) -> bool {
+        self.shard(table, block).read().unwrap_or_else(|e| e.into_inner()).map.contains_key(&(table, block))
     }
 
     pub fn put_prio(&self, table: u64, block: u32, b: Arc<Block>, prio: u8) {
@@ -1167,7 +1449,7 @@ impl BlockCache {
 
     fn evict_one(&mut self) -> bool {
         let n = self.slots.len();
-        for _ in 0..(FILTER_PRIO as usize + 1) * n + 1 {
+        for _ in 0..(PART_PRIO as usize + 1) * n + 1 {
             if n == 0 {
                 return false;
             }
@@ -1295,6 +1577,89 @@ mod tests {
             b2.add(k, *ts, v.as_deref());
         }
         assert_eq!(b2.finish(9).0, bytes);
+    }
+
+    /// A table of 4 KiB blocks or more starts every data block and every index partition at a
+    /// multiple of 4096, puts a block's filter right after it, and keeps a block with its filter
+    /// (and a partition) within one 4096-byte unit unless a single entry is larger: a lookup then
+    /// reads the pages the block needs and no more. Every entry is read back through both index
+    /// levels; an entry larger than a block (10,000 bytes) is in a block of its own.
+    #[test]
+    fn aligned_tables_place_blocks_filters_and_partitions_on_pages() {
+        for block_size in [4096usize, 16384] {
+            let vfs = SimVfs::new(3);
+            let mut b = TableBuilder::new(block_size, 10);
+            let mut want = vec![];
+            for i in 0..20_000u32 {
+                let k = format!("key{:07}", i).into_bytes();
+                let n = if i == 1500 { 10_000 } else { 20 + (i as usize * 37) % 180 };
+                let v = vec![(i % 251) as u8; n];
+                b.add(&k, 10 + u64::from(i % 3), Some(&v));
+                want.push((k, 10 + u64::from(i % 3), v));
+            }
+            let (bytes, _) = b.finish(5);
+            let mut f = vfs.create("t").unwrap();
+            f.append(&bytes).unwrap();
+            let v: Arc<dyn Vfs> = vfs.clone();
+            let t = Table::open(5, v, "t", Node::new(1 << 20, 8, usize::MAX)).unwrap();
+            let mut it = TableIter::new(&t);
+            it.seek_first().unwrap();
+            for (k, ts, v) in &want {
+                assert!(it.valid());
+                assert_eq!((it.key(), it.ts(), it.value()), (k.as_slice(), *ts, Some(v.as_slice())));
+                it.next().unwrap();
+            }
+            assert!(!it.valid());
+            for (k, ts, v) in want.iter().step_by(7) {
+                assert_eq!(t.get(k, *ts).unwrap(), Some(Some(v.clone())));
+            }
+            assert_eq!(t.get(b"key0000001x", 99).unwrap(), None);
+            let big = block_size.max(10_100);
+            let mut oversize = 0;
+            for i in 0..t.nblocks {
+                let l = t.loc(i).unwrap();
+                assert_eq!(l.off % 4096, 0, "block {i}");
+                assert_eq!(l.foff, l.off + l.len, "block {i}: its filter follows it");
+                let unit = (l.len + l.flen) as usize;
+                if unit > block_size {
+                    oversize += 1;
+                    assert!(unit <= big + 4096, "block {i}: {unit} bytes");
+                }
+            }
+            assert_eq!(oversize, usize::from(block_size < 10_100), "only the 10,000-byte entry's block is larger than the block size");
+            assert!(t.top.len() > 1);
+            for p in &t.top {
+                assert_eq!(p.off % 4096, 0);
+                assert!(p.len <= 4096, "partition of {} bytes", p.len);
+            }
+        }
+    }
+
+    /// A cold point lookup reads a block and its filter with one request and caches both; the
+    /// answers are those of the lookup that reads them separately (present, absent, older version).
+    #[test]
+    fn a_cold_lookup_caches_the_block_and_its_filter_together() {
+        let vfs = SimVfs::new(4);
+        let mut b = TableBuilder::new(4096, 10);
+        for i in 0..5000u32 {
+            b.add(format!("key{:07}", i * 2).as_bytes(), 10, Some(format!("v{i}").as_bytes()));
+        }
+        let (bytes, _) = b.finish(7);
+        let mut f = vfs.create("t").unwrap();
+        f.append(&bytes).unwrap();
+        let v: Arc<dyn Vfs> = vfs.clone();
+        let t = Table::open(7, v, "t", Node::new(1 << 22, 8, usize::MAX)).unwrap();
+        let blk = t.find_block_with(b"key0004000", 99, &mut None).unwrap();
+        let pool = &t.node.cache;
+        assert!(!pool.contains(t.cache_id, blk as u32) && !pool.contains(t.cache_id, blk as u32 | FILTER_TAG));
+        assert_eq!(t.get(b"key0004000", 99).unwrap(), Some(Some(b"v2000".to_vec())));
+        assert!(pool.contains(t.cache_id, blk as u32), "the block is cached");
+        assert!(pool.contains(t.cache_id, blk as u32 | FILTER_TAG), "its filter is cached by the same read");
+        assert_eq!(t.get(b"key0004000", 5).unwrap(), None, "not visible at an older timestamp");
+        assert_eq!(t.get(b"key0004001", 99).unwrap(), None);
+        for i in (0..5000u32).step_by(97) {
+            assert_eq!(t.get(format!("key{:07}", i * 2).as_bytes(), 10).unwrap(), Some(Some(format!("v{i}").into_bytes())));
+        }
     }
 
     #[test]
@@ -1526,5 +1891,85 @@ mod tests {
         assert!((0..40).all(|b| c.get(3, b).is_some()));
         assert!(c.used() < used);
         assert_eq!(c.stats(), (41, 41));
+    }
+
+    #[test]
+    fn malformed_block_restart_count_is_corruption() {
+        for bad_count in [0u32, 100, u32::MAX] {
+            let mut blk = vec![0u8; 16];
+            blk.extend_from_slice(&bad_count.to_le_bytes());
+            let crc = crc32c(&blk);
+            blk.extend_from_slice(&crc.to_le_bytes());
+            assert!(matches!(Block::parse(blk), Err(Error::Corruption(_))), "count {bad_count} must be corruption");
+        }
+
+        // A table whose data block has a valid checksum but a restart count past the block start.
+        let mut b = TableBuilder::new(128, 10);
+        b.add(b"k1", 1, Some(b"v1"));
+        let (mut bytes, _) = b.finish(1);
+        let vfs = SimVfs::new(6);
+        let mut f0 = vfs.create("orig").unwrap();
+        f0.append(&bytes).unwrap();
+        let v: Arc<dyn Vfs> = vfs.clone();
+        let node = Node::new(1 << 16, 8, usize::MAX);
+        let t0 = Table::open(1, v.clone(), "orig", node.clone()).unwrap();
+        let loc = t0.loc(0).unwrap();
+        let start = loc.off as usize;
+        let end = start + loc.len as usize;
+        // Overwrite the block's restart count (4 bytes before its CRC) and recompute its CRC.
+        bytes[end - 8..end - 4].copy_from_slice(&1000u32.to_le_bytes());
+        let new_crc = crc32c(&bytes[start..end - 4]);
+        bytes[end - 4..end].copy_from_slice(&new_crc.to_le_bytes());
+
+        let mut f = vfs.create("bad").unwrap();
+        f.append(&bytes).unwrap();
+        let t = Table::open(2, v, "bad", node).unwrap();
+        let mut it = TableIter::new(&t);
+        assert!(matches!(it.seek_first(), Err(Error::Corruption(_))));
+        assert!(matches!(t.get(b"k1", 1), Err(Error::Corruption(_))));
+        let sc = t.scrub();
+        assert!(!sc.problems.is_empty());
+    }
+
+    #[test]
+    fn malformed_top_level_index_is_corruption() {
+        let vfs = SimVfs::new(7);
+        let v: Arc<dyn Vfs> = vfs.clone();
+        let node = Node::new(1 << 16, 8, usize::MAX);
+
+        // Format 3 table claiming nblocks = 1 but with an empty top-level index.
+        let mut empty_top = vec![];
+        let icrc = crc32c(&[]);
+        empty_top.extend_from_slice(&icrc.to_le_bytes());
+        let mut f = Vec::with_capacity(FOOTER);
+        for val in [0u64, 4, 1, 0, 1, 1, MAGIC] {
+            f.extend_from_slice(&val.to_le_bytes());
+        }
+        let fcrc = crc32c(&f);
+        f.extend_from_slice(&fcrc.to_le_bytes());
+        f.resize(FOOTER, 0);
+        empty_top.extend_from_slice(&f);
+        assert!(matches!(Table::open_written(1, v.clone(), "empty-top", node.clone(), &empty_top), Err(Error::Corruption(_))));
+
+        // Format 3 table whose first top-level partition starts at block 1 instead of 0.
+        let mut index = vec![];
+        put_varint(&mut index, 1);
+        index.push(b'a');
+        index.extend_from_slice(&1u64.to_le_bytes());
+        put_varint(&mut index, 0); // poff
+        put_varint(&mut index, 0); // plen
+        put_varint(&mut index, 1); // first = 1 (!= 0)
+        let icrc = crc32c(&index);
+        index.extend_from_slice(&icrc.to_le_bytes());
+        let mut bad_first = index.clone();
+        let mut f = Vec::with_capacity(FOOTER);
+        for val in [0u64, index.len() as u64, 2, 0, 1, 1, MAGIC] {
+            f.extend_from_slice(&val.to_le_bytes());
+        }
+        let fcrc = crc32c(&f);
+        f.extend_from_slice(&fcrc.to_le_bytes());
+        f.resize(FOOTER, 0);
+        bad_first.extend_from_slice(&f);
+        assert!(matches!(Table::open_written(2, v, "bad-first", node, &bad_first), Err(Error::Corruption(_))));
     }
 }

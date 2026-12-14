@@ -216,15 +216,31 @@ fn load(m: &ModelsConfig, mc: &mut oliviadb_memory::Config) -> Result<(), String
         mc.guard = Some(Arc::new(oliviadb_models::InjectionDetector::load(&m.dir).map_err(|e| fail("the injection guard", e))?));
     }
     if m.masker {
-        mc.masker = Some(Arc::new(oliviadb_models::PiiDetector::load(&m.dir).map_err(|e| fail("the personal-data detector bert-base-NER", e))?));
+        attach_detector(mc, Arc::new(oliviadb_models::PiiDetector::load(&m.dir).map_err(|e| fail("the personal-data detector bert-base-NER", e))?));
     }
     Ok(())
+}
+
+/// One detector is the masker and also the finder of the people an episode names, so that
+/// erasing a person reaches the episodes that only mention them (docs/models.md).
+#[cfg(feature = "models")]
+fn attach_detector(mc: &mut oliviadb_memory::Config, d: std::sync::Arc<oliviadb_models::PiiDetector>) {
+    mc.mentions = Some(d.clone());
+    mc.masker = Some(d);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "models")]
+    #[test]
+    fn the_masker_also_finds_the_people_an_episode_names() {
+        let mut mc = oliviadb_memory::Config::new("/tmp/x", [0; 32]);
+        attach_detector(&mut mc, std::sync::Arc::new(oliviadb_models::PiiDetector::rules_only()));
+        assert!(mc.masker.is_some() && mc.mentions.is_some());
+    }
 
     #[test]
     fn the_block_and_its_defaults() {

@@ -8,6 +8,8 @@
 //! Configuration (JSON): `"listen"` (address, default 127.0.0.1:5432), `"replica"` and
 //! `"library"` (directories, relative to the file), `"databases"` (optional: the DBDs
 //! served; default those the users' PSBs name), `"tls": {"cert", "key"}` (PEM files),
+//! `"require_tls"` (default true when `tls` is set: a connection that has not negotiated TLS is refused
+//! with SQLSTATE 28000; `false` admits plaintext beside TLS),
 //! `"key_file"` (32 bytes: the key of TOKEN masks; the agent API's key file gives the
 //! same tokens), `"users"` (see `oliviadb_sql::server::users_from_json`).
 //!
@@ -50,7 +52,11 @@ fn main() {
         return;
     }
     let path = get("--config").unwrap_or_else(|| die("--config FILE is required".into()));
-    let (server, listen) = from_config(std::path::Path::new(&path), single()).unwrap_or_else(|e| die(e));
+    let (mut server, listen) = from_config(std::path::Path::new(&path), single()).unwrap_or_else(|e| die(e));
+    let telemetry = oliviadb_observe::otlp::Config::from_env()
+        .and_then(|cfg| oliviadb_observe::otlp::Otlp::start(&cfg, "oliviadb-sql-server"))
+        .unwrap_or_else(|e| die(format!("observability: {e}")));
+    server.observe = telemetry.observe.clone();
     let l = std::net::TcpListener::bind(&listen).unwrap_or_else(|e| die(format!("{listen}: {e}")));
     eprintln!("oliviadb-sql-server listening on {}", l.local_addr().unwrap());
     Arc::new(server).serve(l);

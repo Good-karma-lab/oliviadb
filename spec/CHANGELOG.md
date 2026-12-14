@@ -4,6 +4,112 @@ Notable changes to the specifications, in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Format versions are in the
 documents themselves; `COMPATIBILITY.md` maps them to releases.
 
+## [Unreleased]
+
+## [0.5.0] - 2026-12-14
+
+### Breaking
+
+- `native-protocol.md` 6, `sdk-dsl.md` 3, and the network API: a tree read of more than 1000 nodes is cut, not
+  refused with 422. The answer holds up to 1000 nodes and names each cut listing in `next` (HTTP) or `cuts`
+  (native), with an empty string when not yet started (`after` empty is no `after`); typed clients expose the
+  cut listing as a `Page` with its `next` and the tree's `cuts`. Migration: follow `next`/`cuts` instead of
+  expecting 422; the 0.5.0 SDKs do. Refs OliviaDB/oliviadb#15.
+- Erasure of a native data subject (`POST /v1/admin/aggregates/erase`, native route `0x0C`) needs a second
+  admin's confirmation: the first call answers 202 with `request_state`, and the call is repeated with it to
+  erase. Migration: send the returned `request_state` after another admin confirms (valid 15 minutes, single
+  use); update clients and runbooks.
+- `schema.md` 6.2: a cascade (`on delete cascade`) deletes only into nodes the profile could delete itself, else
+  403 and nothing is deleted. Migration: grant `delete` on the child types. Refs OliviaDB/oliviadb#127.
+- `schema.md` 6.3: a positional twin of a proposal is pinned as its ordinal at submission, and `unchanged` and
+  `check` refuse positional `@n` with 422. Migration: name the twin by its ordinal. Refs OliviaDB/oliviadb#122,
+  #123.
+
+### Added
+
+- Aggregates of a field over a bounded listing (`native-protocol.md` 4.7, `sdk-dsl.md` 4,
+  `oliviadb-api.openapi.json`, `GET /v1/aggregates/{path}`, MCP `aggregate_read`): `aggregate=sum:F|min:F|max:F`
+  over the `limit` examined nodes, exact, `null` for no value, 422 on overflow, 403 for a field the profile
+  masks or leaves out; typed `sum`, `min`, and `max` moved out of Open in `sdk-dsl.md`. Refs
+  OliviaDB/oliviadb#114.
+- `PUT /v1/aggregates/{path}` (OpenAPI `aggregate_put`) and native `WRITE` `method` `PUT` (`native-protocol.md`,
+  `sdk-dsl.md` 3): whole-node upsert (200 updated, 201 inserted, answer with `path`, `op`, and `version`) and
+  typed `put(coll, New{..})` generation rules. Refs OliviaDB/oliviadb#115.
+- Optional fields (`schema.md` 3, 4.1, 4.5, 4.5.1, 7; `native-protocol.md` 5, 7; `sdk-dsl.md` 2): `optional` on
+  a field, `null`/`NULL`/maybe values across readers, patch clearing with `null`, presence bytes and new layout
+  id only for types with optional fields, trailing native descriptor `presence` section, `schema plan` rules
+  (required-to-optional allowed; optional-to-required refused unless a `backfill` clause is given, which every
+  reader shows for versions holding no value), and no `NULL` in DL/I-described layouts. Refs
+  OliviaDB/oliviadb#148.
+- `native-protocol.md` 4.5 and 4.6, `sdk-dsl.md` 3: index ranges (`from`, `to`, `prefix`, `after`, `next`) on
+  `LOOKUP`, `where` filters over a listing page (`limit` examined nodes, `next`), and `count=true` on listings
+  and index ranges. Refs OliviaDB/oliviadb#114.
+- `native-protocol.md` 4.4 and network API: `POST /v1/aggregates:batchGet`, native route `0x12 BATCH_GET`, and
+  MCP tool `aggregate_batch_get` (up to 100 nodes, or 10 with `tree`, in one snapshot with per-path status,
+  grants, rows, and masks). Refs OliviaDB/oliviadb#116.
+- `dli-programs.md` 3.7 and 3.8: negotiated ordered DL/I database-call groups (frames `0x41`/`0x42`, C ABI 17
+  `oliviadb_call_group`), groups closed by a commit point (`dli_call_group=2`, `DLI_CALL_GROUP_SYNC` /
+  `DLI_GROUP_SYNC_RESULT`, C ABI 18), and independent reads over distinct database PCBs (`dli_call_reads=1`,
+  `DLI_CALL_READS` / `DLI_READS_RESULT`, C ABI 19).
+- `operational-utilities.md` and `unload-format.md`: database-wide point-in-time recovery, online reorganization
+  (`ADMIN_REORG 0x13`), per-type statistics, bulk export/load (`ADMIN_BULK 0x14`) including `kind=dli` (with
+  optional `sync=false` leaving the log sync to a later batch, `durable: false` in the reply), and the
+  `ims-unload` format.
+- `server-limits.md` 11: model request `budget_ms`, 408 retries, lasting refusals as 502 `model-refused`, and
+  model health. Refs OliviaDB/oliviadb#163.
+- Cross-language conformance cases `conformance/value-text.json` for the four SDKs. Refs OliviaDB/oliviadb#150.
+- Native frames: back-pressure for blocking requests and completion deadlines.
+- `sdk-dsl.md` 1: `/v1/data/catalog` answers schema name, version, and each node type's current layout id.
+- Swarm task claims: MCP tools `swarm_claim`, `swarm_heartbeat`, and `swarm_release`
+  (`oliviadb-api.openapi.json`), native route `0x11 SWARM` (`POST /v1/swarm/{claim|heartbeat|release}`), and team
+  scope in agent state (`visibility` `team` by default or `tenant`).
+- `schema.md` 4.10 and `schema/oliviadb-schema.schema.json`: storage groups. `group <name>` on a node type stores that
+  type and its descendants apart from the clustered layout (at most 9 groups besides `primary` per aggregate), an
+  imported DBD gives the same through its `DATASET` statements, and the layout is kept in the catalog. A storage
+  choice only: key order, positions, parentage, twin order, locks and statuses are those of the clustered layout.
+  Refs OliviaDB/oliviadb#204.
+- `dli-programs.md` 3.6: call patterns (`dli_pattern`, `programs.pattern_bytes`): the client sends the shape of the
+  `GU`, `GN` and `GNP` calls a program repeats after a `DLI_CALL_AHEAD`, and the server runs the steps after it in
+  one answer, a run not past the most calls seen in it. Refs OliviaDB/oliviadb#200.
+
+### Changed
+
+- `dli-programs.md` 3.6: read-ahead after `GU` (unqualified `GNP`s under the found segment, up to 1024 calls, was
+  64, and bounded by `programs.record_prefetch_bytes`), a read-ahead window kept per PCB that grows while its results
+  are used and shrinks when they are not, hold-walk (`GHN`/`GHNP`) read-ahead, and read-ahead carried across a
+  `REPL` call. Refs OliviaDB/oliviadb#198, #199.
+- `storage-format.md`: tables of 4 KiB blocks or more are written page-aligned with filters after their blocks.
+- `server-limits.md` 5 and 10: issuer key sets by URL (`jwt.jwks_url`), `api_keys` reload by `SIGHUP` and
+  `POST /v1/admin/reload`, key/JWKS metrics, and audit line fields (`protocol`, `mcp`, SQL login/statement lines,
+  `key` on 401; Refs OliviaDB/oliviadb#168).
+- `memory-index.md` Erasure and `oliviadb-api.openapi.json`: erase answer `state_items_deleted` and `not_reached`,
+  subject export `agent_state`, 404 for unknown subject (Refs OliviaDB/oliviadb#161, #169); `memory_search`
+  documented as word search (BM25), plus `memory_recall` `min_score` and `memory_query` descriptions (Refs
+  OliviaDB/oliviadb#96, #97).
+- MCP tool `memory_erase_subject` (`oliviadb-api.openapi.json`): optional `request_state` and `confirm` arguments
+  so clients on MCP revisions 2025-06-18 and 2025-11-25 confirm via `structuredContent`
+  `{status: "confirmation_required", request_state, confirm_with}`.
+- `native-protocol.md` 4: a committed `TXN` or `WRITE` whose reply exceeds `max_frame` answers 200 with
+  `results_omitted: true` instead of ERROR 413. Refs OliviaDB/oliviadb#171.
+- `sdk-dsl.md` 2: TypeScript node reads return `[]` for child collections.
+- Vector search: adaptive breadth without `ef_search`, and `complete: false` when a filter leaves too few
+  candidates in a large tenant.
+
+### Fixed
+
+- `native-protocol.md`: `ROWS` head lists every flag bit and the order of its fields (async state, tokens, cuts).
+  Refs OliviaDB/oliviadb#84.
+- `path-keys.md`: a new twin whose ordinal would exceed 1,024 bytes is refused. Refs OliviaDB/oliviadb#126.
+- `schema.md`: enum members must have distinct stored values (Refs OliviaDB/oliviadb#124); an enum widening read
+  by older generated code is a `SchemaMismatch` only for a node holding a new member (Refs OliviaDB/oliviadb#85).
+
+### Security
+
+- Proposals: masked fields are always listed as changed, approvers see record keys only where their profile
+  grants `get`, and changes the approver cannot see are counted.
+- Vector search: readiness wait holds no slot, `min_version` above committed version is refused, and concurrent
+  searches per caller are capped.
+
 ## [0.4.0] - 2026-12-10
 
 ### Breaking

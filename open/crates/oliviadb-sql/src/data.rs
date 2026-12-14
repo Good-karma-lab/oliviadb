@@ -103,10 +103,42 @@ pub trait Data: Send {
         let _ = hint;
         self.rows(t, at, fixed, budget, f)
     }
+    /// [`Data::rows_hinted`] handing owned rows to `f`, avoiding per-row clones in single-table
+    /// scans. The default clones each row from [`Data::rows_hinted`].
+    fn rows_hinted_owned(
+        &self,
+        t: &Table,
+        at: u64,
+        fixed: &[Fixed],
+        hint: &Hint,
+        budget: &Budget,
+        f: &mut dyn FnMut(Vec<Val>) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        self.rows_hinted(t, at, fixed, hint, budget, &mut |r| f(r.to_vec()))
+    }
+    /// A secondary index chosen for this hint (if any), without reading rows or logging.
+    fn explain_index(&self, _table: &Table, _hint: &Hint) -> Option<String> {
+        None
+    }
+
     /// Whether the rows of a table come out in the order of its key columns (the levels
     /// root first, each level's parts in order; text by bytes, integers by value), so a
     /// statement that orders by them and wants the first rows can stop early.
     fn key_ordered(&self) -> bool {
+        false
+    }
+
+    /// [`Data::key_ordered`] for one table: some sources read the keys of one table in the
+    /// order of its columns and those of another not (a randomized root, a key that is not
+    /// text). The default is the source's own answer.
+    fn key_ordered_table(&self, _t: &Table) -> bool {
+        self.key_ordered()
+    }
+
+    /// Whether the rows of `t` can be read backwards, last key first ([`Hint::reverse`]),
+    /// so a statement that orders by the key columns descending and wants the first rows
+    /// can stop early. Only when [`Data::key_ordered`] holds.
+    fn key_reverse(&self, _t: &Table) -> bool {
         false
     }
 }
@@ -115,6 +147,10 @@ pub trait Data: Send {
 pub trait Provider: Send + Sync {
     /// A user's password verifier and limits; `None`: no such user.
     fn user(&self, name: &str) -> Option<(Verifier, Limits)>;
+    fn can_profile(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The tables and the data of a session of `name` (`key`: the key of TOKEN masks).
     fn open(&self, name: &str, key: [u8; 32], masker: Option<Arc<dyn TextMasker>>) -> Result<(Vec<Table>, Box<dyn Data>), String>;
 }
@@ -202,12 +238,51 @@ impl Data for DliData {
         self.rights.policies.get(&t.dbd).is_some_and(|p| !p.predicates.is_empty())
     }
 
+    /// The walk follows the stores' key order, so a statement that orders by the key columns
+    /// stops early, when the store's keys are in the order of the sequence fields (no
+    /// randomizer or partition number in front of the root's key) and every key field of the
+    /// table's path is text in ASCII with only plain printable keys (`Store::plain_ascii_keys`:
+    /// no control characters `< 0x20` or `0x7F..=0x9F` and no `x:` prefix). Format-1 path keys
+    /// (`spec/path-keys.md`, "# Hierarchical path keys, format 1", "## Components" and
+    /// "## Order") store sequence fields as raw fixed-width bytes compared bytewise; in ASCII,
+    /// `character(n)` compares without trailing blanks (PostgreSQL 16 documentation 8.3) and
+    /// keys with control characters or an `x:` prefix decode as `x:<HEX>` (`layout::key_text`),
+    /// so raw byte order matches SQL order only while every key on the path is plain printable
+    /// ASCII.
+    fn key_ordered_table(&self, t: &Table) -> bool {
+        if self.src.runtime().charset != oliviadb_dli::ebcdic::Charset::Ascii {
+            return false;
+        }
+        let own = if self.as_of.get() { None } else { self.writer.as_ref().and_then(|w| w.own()) };
+        let mut sys = self.src.system().lock().unwrap();
+        let Ok(st) = sys.store(&t.dbd) else { return false };
+        let db = sys.db_at(st.db_ix);
+        let own_txn = own.as_deref().and_then(|v| v.get(st.db_ix));
+        st.randomizer.is_none()
+            && !st.part_prefixed
+            && st.dbd.path(t.seg).iter().all(|&s| {
+                self.src.key_field(&st.dbd, s).is_none_or(|f| matches!(f.enc, oliviadb_dli_view::layout::Enc::Char) && st.plain_ascii_keys(db, s, own_txn))
+            })
+    }
+
     fn rows(&self, t: &Table, at: u64, fixed: &[Fixed], budget: &Budget, f: &mut dyn FnMut(&[Val]) -> Result<bool, String>) -> Result<(), String> {
+        self.rows_hinted(t, at, fixed, &Hint::default(), budget, f)
+    }
+
+    fn rows_hinted(
+        &self,
+        t: &Table,
+        at: u64,
+        fixed: &[Fixed],
+        hint: &Hint,
+        budget: &Budget,
+        f: &mut dyn FnMut(&[Val]) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let ancestors = self.row_rule(t);
         let mut cand = vec![Val::Null; t.columns.len()];
         // The session's own uncommitted writes, read on top of the statement's version.
         let own = if self.as_of.get() { None } else { self.writer.as_ref().and_then(|w| w.own()) };
-        scan(&self.src, &t.dbd, t.seg, at, own.as_deref().map(|v| v.as_slice()), fixed, ancestors, budget, &mut |lineage| {
+        scan(&self.src, &t.dbd, t.seg, at, own.as_deref().map(|v| v.as_slice()), fixed, ancestors, hint, budget, &mut |lineage| {
             if !self.rights.admits(t, lineage) {
                 return Ok(true);
             }
@@ -233,6 +308,10 @@ pub struct DliProvider {
 }
 
 impl Provider for DliProvider {
+    fn can_profile(&self, name: &str) -> bool {
+        self.users.get(name).is_some_and(|u| u.profile)
+    }
+
     fn user(&self, name: &str) -> Option<(Verifier, Limits)> {
         self.users.get(name).map(|u| (u.verifier.clone(), u.limits.clone()))
     }

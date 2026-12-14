@@ -27,6 +27,12 @@ aggregate Tag {
   key id: string(4)
   1 doc: ref Doc on delete cascade
 }
+aggregate Num {
+  key id: string(4)
+  1 u: uint64
+  2 ts: timestamp
+  3 s: string(6)
+}
 profile w for service "svc" {
   get Doc/{id}/**
   list Doc limit 100
@@ -44,7 +50,12 @@ profile w for service "svc" {
   delete Doc/{id}
   delete Doc/{id}/Line/{n}
   delete Doc/{id}/Hold/{h}
+  delete Doc/{id}/Pin/{p}
   insert Tag
+  delete Tag/{id}
+  insert Num
+  get Num/{id}
+  update Num/{id}
   get Tag/{id}
   watch Doc/**
 }
@@ -419,6 +430,52 @@ fn a_tree_read_with_at_most_each_children_per_listing() {
 }
 
 #[test]
+fn a_tree_over_the_node_limit_is_cut_with_a_continuation_not_refused() {
+    // Issue 15: a tree of more than 1000 nodes (docs/network-api.md, "Reads") used to answer
+    // 422. It is cut: 1000 nodes, and every listing the limit stopped is named in `next` with
+    // the position to go on from (an empty text when the listing was not started), so a
+    // client that lists each cut listing from there reaches every node once. The count
+    // expected is the number inserted below.
+    let t = T::new("treecut");
+    t.ok("POST", "/v1/aggregates/Doc/D1", json!({"fields": {}}));
+    let mut ops = Vec::new();
+    for n in 0..700 {
+        ops.push(json!({"op": "insert", "path": format!("Doc/D1/Line/{n:04}"), "fields": {"qty": n}}));
+    }
+    for n in 0..500 {
+        ops.push(json!({"op": "insert", "path": "Doc/D1/Note", "fields": {"text": format!("n{n}")}}));
+    }
+    for a in ["a1", "b2"] {
+        ops.push(json!({"op": "insert", "path": format!("Doc/D1/Acct/{a}"), "fields": {"bal": "1.00", "n": 1, "f": 1.5, "name": a}}));
+    }
+    t.ok("POST", "/v1/txn", json!({"ops": ops}));
+    let q = |p: &str| -> Value {
+        let (path, qs) = p.split_once('?').unwrap();
+        let q: BTreeMap<String, String> = qs.split('&').filter_map(|kv| kv.split_once('=')).map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        match oliviadb_server::native::handle_reply(&t.app, &t.caller, "GET", path, &q, b"").unwrap().unwrap() {
+            (200, oliviadb_server::native::Reply::Raw(b)) => serde_json::from_slice(&b).unwrap(),
+            (st, _) => panic!("{p}: {st}"),
+        }
+    };
+    let tree = q("/v1/aggregates/Doc/D1?tree=true");
+    let shown: usize = tree["children"].as_object().unwrap().values().map(|l| l.as_array().unwrap().len()).sum();
+    assert_eq!(shown, 1000, "the limit, not the 1202 nodes below the root");
+    let cuts = tree["next"].as_object().expect("a cut tree names its cut listings");
+    let mut total = shown;
+    for (listing, next) in cuts {
+        let next = next.as_str().unwrap();
+        let after = if next.is_empty() { String::new() } else { format!("&after={next}") };
+        let rest = q(&format!("/v1/aggregates/{listing}?limit=1000{after}"));
+        assert_eq!(rest["next"], Value::Null, "{listing}");
+        total += rest["nodes"].as_array().unwrap().len();
+    }
+    assert_eq!(total, 1202, "the tree and its continuations together are every node below the root: {tree}");
+    // Within the limit nothing is cut; `each` and the limit together cut both ways.
+    let small = q("/v1/aggregates/Doc/D1?tree=true&each=100");
+    assert_eq!(small["next"].as_object().unwrap().len(), 2, "Line and Note cut by each: {small}");
+}
+
+#[test]
 fn only_small_reads_skip_the_blocking_pool() {
     // A node without its subtree and a listing with a limit of at most 64 are read on the
     // receiving task (a listing under a budget of nodes read, native::inline); listings
@@ -437,4 +494,49 @@ fn only_small_reads_skip_the_blocking_pool() {
     assert!(!small("GET", "/v1/aggregates/Doc/D1", "tree=true"), "a subtree");
     assert!(!small("POST", "/v1/aggregates/Doc/D1", ""), "a write");
     assert!(!small("GET", "/v1/lookup/none", "key=x"), "no such index");
+}
+
+/// Values at the edges (issue 125). RFC 8259 section 6 allows any size of integer: a uint64 above
+/// i64::MAX sent as a JSON number is accepted (it was refused as malformed JSON). A timestamp
+/// whose offset carries it past year 9999 (or before year 1) is refused in the way a value that
+/// is not a timestamp is, so that no value the server returns is one it refuses to take back.
+#[test]
+fn values_at_the_edges_of_their_types() {
+    let t = T::new("edges");
+    for (id, u) in [("N1", json!(u64::MAX)), ("N2", json!(9_223_372_036_854_775_808u64))] {
+        t.ok("POST", &format!("/v1/aggregates/Num/{id}"), json!({"fields": {"u": u, "ts": "2026-01-01T00:00:00Z", "s": "a"}}));
+        let got = t.ok("GET", &format!("/v1/aggregates/Num/{id}"), Value::Null);
+        assert_eq!(got["fields"]["u"], json!(u.to_string()), "{got}");
+    }
+    let (st, why) =
+        t.run("POST", "/v1/aggregates/Num/N3", json!({"fields": {"u": "18446744073709551616", "ts": "2026-01-01T00:00:00Z", "s": "a"}})).unwrap_err();
+    assert_eq!(st, 422, "{why}");
+    let (st, why) = t.run("POST", "/v1/aggregates/Num/N4", json!({"fields": {"u": 1, "ts": "9999-12-31T23:59:59-01:00", "s": "a"}})).unwrap_err();
+    assert_eq!(st, 422, "{why}");
+    assert!(why.contains("9999-12-31T23:59:59.999999Z"), "{why}");
+    t.ok("POST", "/v1/aggregates/Num/N5", json!({"fields": {"u": 1, "ts": "9999-12-31T23:59:59.999999Z", "s": "a"}}));
+    t.ok("POST", "/v1/aggregates/Num/N6", json!({"fields": {"u": 1, "ts": "0001-01-01T00:00:00Z", "s": "a"}}));
+    let (st, _) = t.run("POST", "/v1/aggregates/Num/N7", json!({"fields": {"u": 1, "ts": "0001-01-01T00:00:00+01:00", "s": "a"}})).unwrap_err();
+    assert_eq!(st, 422);
+    // string(n) has CHAR semantics (docs/schema-language.md, Types): trailing blanks are not kept.
+    t.ok("POST", "/v1/aggregates/Num/N8", json!({"fields": {"u": 1, "ts": "2026-01-01T00:00:00Z", "s": "ab   "}}));
+    assert_eq!(t.ok("GET", "/v1/aggregates/Num/N8", Value::Null)["fields"]["s"], "ab");
+}
+
+/// A 422 about one field carries `field`, and an overflow carries `limit` (issues 130, 151); a
+/// field of a variant case the discriminator does not select is the one named, not another.
+#[test]
+fn problems_about_a_field_name_it() {
+    let t = T::new("problem-members");
+    let members = |body: Value| {
+        let b = body.to_string();
+        let p = oliviadb_server::native::handle(&t.app, &t.caller, "POST", "/v1/aggregates/Num/N1", &BTreeMap::new(), b.as_bytes()).unwrap().unwrap_err();
+        (p.status, p.members.clone())
+    };
+    let (st, m) = members(json!({"fields": {"u": 1, "ts": "2026-01-01T00:00:00Z", "s": "a much too long text"}}));
+    assert_eq!(st, 422);
+    assert!(m.contains(&("field", json!("s"))) && m.contains(&("limit", json!(6))), "{m:?}");
+    let (st, m) = members(json!({"fields": {"u": 1, "ts": "2026-01-01T00:00:00Z"}}));
+    assert_eq!(st, 422);
+    assert!(m.contains(&("field", json!("s"))), "{m:?}");
 }

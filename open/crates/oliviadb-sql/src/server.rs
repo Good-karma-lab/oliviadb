@@ -28,6 +28,11 @@ use std::time::{Duration, Instant};
 pub const SERVER_VERSION: &str = "16.0";
 
 /// Whether this node serves SQL now: `Err` names why not (and where to go).
+/// Asked before each statement runs, with whether it may write: `Err(why)` refuses it (SQLSTATE
+/// 57P03, the statement was not run), `Ok(token)` is held until the statement has ended. The
+/// embedding server counts statements in work by it, to wait for them when it shuts down.
+pub type Guard = Arc<dyn Fn(bool) -> Result<Box<dyn std::any::Any + Send>, String> + Send + Sync>;
+
 pub type Serving = Arc<dyn Fn() -> Result<NodeInfo, String> + Send + Sync>;
 
 /// A single node: always serves.
@@ -41,13 +46,90 @@ pub struct User {
     pub psb: AgentPsb,
     pub attrs: HashMap<String, String>,
     pub limits: Limits,
+    pub profile: bool,
+}
+
+/// What the audit hook of a [`Server`] is told: a login (`kind` "login", `statement` empty) or
+/// a statement (`kind` "statement", `statement` its verb such as `SELECT`, `tables` the tables
+/// it names), and how it ended (`status`: `ok`, or the SQLSTATE of the error). The text of a
+/// statement and its parameters are never given: they can hold personal data.
+#[derive(Debug, Clone)]
+pub struct AuditEvent {
+    pub kind: &'static str,
+    pub user: String,
+    pub peer: Option<String>,
+    pub statement: String,
+    pub tables: Vec<String>,
+    pub status: String,
+}
+
+pub type AuditHook = Arc<dyn Fn(&AuditEvent) + Send + Sync>;
+
+/// The verb and the tables of a statement, for the audit hook.
+fn describe_stmt(st: &Stmt) -> (String, Vec<String>) {
+    fn from(sel: &sql::Select, out: &mut Vec<String>) {
+        for f in &sel.from {
+            match &f.sub {
+                Some(q) => from(q, out),
+                None => out.push(match &f.schema {
+                    Some(s) => format!("{s}.{}", f.name),
+                    None => f.name.clone(),
+                }),
+            }
+        }
+    }
+    let tn = |schema: &Option<String>, name: &String| match schema {
+        Some(s) => format!("{s}.{name}"),
+        None => name.clone(),
+    };
+    let mut t = vec![];
+    let verb = match st {
+        Stmt::Select(s) => {
+            from(s, &mut t);
+            "SELECT"
+        }
+        Stmt::Explain { select, .. } => {
+            from(select, &mut t);
+            "EXPLAIN"
+        }
+        Stmt::Insert(i) => {
+            t.push(tn(&i.schema, &i.name));
+            "INSERT"
+        }
+        Stmt::Update(u) => {
+            t.push(tn(&u.schema, &u.name));
+            "UPDATE"
+        }
+        Stmt::Delete(d) => {
+            t.push(tn(&d.schema, &d.name));
+            "DELETE"
+        }
+        Stmt::Set(..) => "SET",
+        Stmt::Show(_) => "SHOW",
+        Stmt::Begin => "BEGIN",
+        Stmt::Commit => "COMMIT",
+        Stmt::Rollback => "ROLLBACK",
+        Stmt::Ignored(_) => "OTHER",
+        Stmt::Empty => "",
+    };
+    t.sort();
+    t.dedup();
+    (verb.to_string(), t)
 }
 
 pub struct Server {
+    /// Told of every login (also a refused one) and every statement run.
+    pub audit: Option<AuditHook>,
     /// The users and what their sessions read.
     pub provider: Arc<dyn crate::data::Provider>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Refuse a connection that has not negotiated TLS (the `hostssl` of `pg_hba.conf`:
+    /// PostgreSQL 16 documentation, 21.1 "The pg_hba.conf File",
+    /// https://www.postgresql.org/docs/16/auth-pg-hba-conf.html). Only with `tls`.
+    pub require_tls: bool,
     pub serving: Serving,
+    /// Counts the statements in work and refuses new ones once the server shuts down.
+    pub guard: Option<Guard>,
     /// Key of TOKEN masks.
     pub key: [u8; 32],
     pub masker: Option<Arc<dyn TextMasker>>,
@@ -56,6 +138,7 @@ pub struct Server {
     /// Log of statements and errors on standard error.
     pub log: bool,
     pub conn: ConnLimits,
+    pub observe: oliviadb_observe::Observe,
     open: Mutex<HashMap<IpAddr, usize>>,
 }
 
@@ -144,13 +227,13 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 
 /// One prepared statement of the extended protocol.
 struct Prepared {
-    stmt: Stmt,
+    stmt: Arc<Stmt>,
     params: Vec<u32>,
 }
 
 /// One portal: a statement with its parameters, and once run its result.
 struct Portal {
-    stmt: Stmt,
+    stmt: Arc<Stmt>,
     params: Vec<Val>,
     formats: Vec<i16>,
     result: Option<(Outcome, usize)>,
@@ -169,15 +252,19 @@ impl Server {
     /// A server over any source of tables (the network server's native aggregates).
     pub fn with_provider(provider: Arc<dyn crate::data::Provider>, serving: Serving, key: [u8; 32]) -> Server {
         Server {
+            audit: None,
             provider,
             tls: None,
+            require_tls: false,
             serving,
+            guard: None,
             key,
             masker: None,
             cancels: Mutex::new(HashMap::new()),
             next_pid: AtomicI32::new(1000),
             log: false,
             conn: ConnLimits::default(),
+            observe: Default::default(),
             open: Mutex::new(HashMap::new()),
         }
     }
@@ -284,6 +371,22 @@ impl Server {
         let get = |k: &str| params.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         let user = get("user").unwrap_or_default();
         let database = get("database").unwrap_or_else(|| user.clone());
+        // A plaintext connection where TLS is required ends before any exchange: a client
+        // that sent `sslmode=disable`, or whose negotiation was stripped, learns why. The
+        // refusal is FATAL 28000, as PostgreSQL answers when no `hostssl` line admits a
+        // plaintext connection (invalid_authorization_specification, Appendix A).
+        if self.require_tls && d.tls.is_none() {
+            self.emit(AuditEvent {
+                kind: "login",
+                user: user.clone(),
+                peer: c.peer_addr().ok().map(|a| a.to_string()),
+                statement: String::new(),
+                tables: vec![],
+                status: "28000".into(),
+            });
+            out.error("28000", "TLS is required (sql.require_tls): connect with sslmode=require or stronger", true);
+            return out.flush(&mut *d).map_err(|e| e.to_string());
+        }
         // SCRAM-SHA-256 (an unknown user goes through the same exchange and fails).
         let known = self.provider.user(&user);
         let verifier = match &known {
@@ -294,7 +397,13 @@ impl Server {
         mech.push(0);
         out.auth(10, &mech);
         out.flush(&mut *d).map_err(|e| e.to_string())?;
+        let peer = c.peer_addr().ok().map(|a| a.to_string());
+        let refused = |why: &str| {
+            let _ = why;
+            self.emit(AuditEvent { kind: "login", user: user.clone(), peer: peer.clone(), statement: String::new(), tables: vec![], status: "28P01".into() })
+        };
         let fail = |out: &mut Out, s: &mut dyn Stream, m: &str| -> Result<(), String> {
+            refused(m);
             out.error("28P01", m, true);
             out.flush(s).map_err(|e| e.to_string())
         };
@@ -340,6 +449,7 @@ impl Server {
                 return out.flush(&mut *d).map_err(|e| e.to_string());
             }
         };
+        self.emit(AuditEvent { kind: "login", user: user.clone(), peer: peer.clone(), statement: String::new(), tables: vec![], status: "ok".into() });
         out.auth(0, &[]);
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let secret = i32::from_be_bytes(random_bytes::<4>());
@@ -359,6 +469,7 @@ impl Server {
             in_txn: false,
             failed: false,
             last_read: std::cell::Cell::new(0),
+            can_profile: self.provider.can_profile(&user),
         };
         if let Some(a) = get("application_name") {
             sess.vars.insert("application_name".into(), a);
@@ -394,6 +505,41 @@ impl Server {
         r
     }
 
+    fn observed<T>(&self, operation: &'static str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let request = self.observe.request(oliviadb_observe::Protocol::Sql, operation, None, false);
+        let result = request.run(f);
+        request.finish(if result.is_ok() { 200 } else { 400 });
+        result
+    }
+
+    fn emit(&self, e: AuditEvent) {
+        if let Some(a) = &self.audit {
+            a(&e);
+        }
+    }
+
+    /// `sess.run`, told to the audit hook with how it ended.
+    /// Runs a parsed statement as the server does: counted by the `guard`, audited.
+    pub fn run_audited(&self, sess: &mut Session, st: &Stmt, params: &[Val]) -> Result<Outcome, String> {
+        // In work until the statement ends; a SELECT is the only statement known not to write.
+        let _work = match &self.guard {
+            Some(g) => Some(g(!matches!(st, Stmt::Select(_))).map_err(|e| format!("57P03:{e}"))?),
+            None => None,
+        };
+        let r = sess.run(st, params);
+        if self.audit.is_some() {
+            let (statement, tables) = describe_stmt(st);
+            if !statement.is_empty() {
+                let status = match &r {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => code_of(e).0.to_string(),
+                };
+                self.emit(AuditEvent { kind: "statement", user: sess.user.clone(), peer: None, statement, tables, status });
+            }
+        }
+        r
+    }
+
     fn check_serving(&self) -> Result<(), String> {
         (self.serving)().map(|_| ()).map_err(|e| format!("57P03:{e}"))
     }
@@ -401,22 +547,25 @@ impl Server {
     fn messages(&self, s: &mut dyn Stream, out: &mut Out, sess: &mut Session) -> Result<(), String> {
         let mut prepared: HashMap<String, Prepared> = HashMap::new();
         let mut portals: HashMap<String, Portal> = HashMap::new();
+        let mut msg_buf: Vec<u8> = Vec::with_capacity(256);
         // After an error in the extended protocol, messages are skipped until Sync.
         let mut skipping = false;
         loop {
-            let (t, body) = match wire::read_msg(s) {
-                Ok(m) => m,
+            let t = match wire::read_msg_into(s, &mut msg_buf) {
+                Ok(t) => t,
                 Err(_) => return Ok(()),
             };
             if skipping && t != b'S' && t != b'X' {
                 continue;
             }
-            let mut b = Body::new(&body);
+            let mut b = Body::new(&msg_buf);
             let r: Result<(), String> = match t {
                 b'X' => return Ok(()),
                 b'Q' => {
                     let q = b.cstr()?;
-                    self.simple(out, sess, &q);
+                    let request = self.observe.request(oliviadb_observe::Protocol::Sql, "sql.query", None, false);
+                    let ok = request.run(|| self.simple(out, sess, &q));
+                    request.finish(if ok { 200 } else { 400 });
                     out.ready(sess.txn_status());
                     out.flush(s).map_err(|e| e.to_string())?;
                     Ok(())
@@ -434,8 +583,9 @@ impl Server {
                     }
                     let count = param_count(&q).max(types.len());
                     types.resize(count, 0);
-                    let stmt = sess.parse(&crate::pgcat::normalize(&q))?;
-                    prepared.insert(name, Prepared { stmt, params: types });
+                    let stmt = sess.parse(&q)?;
+                    sess.infer_param_types(&stmt, &mut types);
+                    prepared.insert(name, Prepared { stmt: Arc::new(stmt), params: types });
                     out.msg(b'1', &[]);
                     Ok(())
                 })(),
@@ -449,7 +599,7 @@ impl Server {
                         pf.push(b.i16()?);
                     }
                     let np = b.i16()?.max(0) as usize;
-                    let mut vals = vec![];
+                    let mut vals = Vec::with_capacity(np);
                     for i in 0..np {
                         let len = b.i32()?;
                         if len < 0 {
@@ -461,7 +611,7 @@ impl Server {
                         vals.push(if fmt == 1 {
                             param_binary(p.params.get(i).copied().unwrap_or(0), raw).map_err(|e| format!("22P03:{e}"))?
                         } else {
-                            Val::Text(String::from_utf8(raw.to_vec()).map_err(|_| "22021:parameter is not UTF-8")?)
+                            Val::Text(std::str::from_utf8(raw).map_err(|_| "22021:parameter is not UTF-8")?.to_owned())
                         });
                     }
                     let nr = b.i16()?.max(0) as usize;
@@ -469,11 +619,11 @@ impl Server {
                     for _ in 0..nr {
                         rf.push(b.i16()?);
                     }
-                    portals.insert(portal, Portal { stmt: p.stmt.clone(), params: vals, formats: rf, result: None });
+                    portals.insert(portal, Portal { stmt: Arc::clone(&p.stmt), params: vals, formats: rf, result: None });
                     out.msg(b'2', &[]);
                     Ok(())
                 })(),
-                b'D' => (|| {
+                b'D' => self.observed("sql.describe", || {
                     let kind = b.bytes(1)?[0];
                     let name = b.cstr()?;
                     if kind == b'S' {
@@ -493,7 +643,7 @@ impl Server {
                         if po.result.is_none() {
                             self.check_serving()?;
                             sess.cancel.store(false, Ordering::Relaxed);
-                            po.result = Some((sess.run(&po.stmt, &po.params)?, 0));
+                            po.result = Some((self.run_audited(sess, &po.stmt, &po.params)?, 0));
                         }
                         match &po.result {
                             Some((Outcome::Rows(rs), _)) => row_description(out, &rs.cols, &po.formats),
@@ -501,8 +651,8 @@ impl Server {
                         }
                     }
                     Ok(())
-                })(),
-                b'E' => (|| {
+                }),
+                b'E' => self.observed("sql.execute", || {
                     let name = b.cstr()?;
                     let max = b.i32()?;
                     let po = portals.get_mut(&name).ok_or_else(|| format!("34000:portal \"{name}\" does not exist"))?;
@@ -512,7 +662,7 @@ impl Server {
                         if self.log {
                             eprintln!("oliviadb-sql: execute {:?}", po.stmt);
                         }
-                        po.result = Some((sess.run(&po.stmt, &po.params)?, 0));
+                        po.result = Some((self.run_audited(sess, &po.stmt, &po.params)?, 0));
                     }
                     let (res, pos) = po.result.as_mut().unwrap();
                     match res {
@@ -532,7 +682,7 @@ impl Server {
                         }
                     }
                     Ok(())
-                })(),
+                }),
                 b'C' => {
                     let kind = b.bytes(1).map(|x| x[0]).unwrap_or(b'S');
                     let name = b.cstr().unwrap_or_default();
@@ -571,7 +721,7 @@ impl Server {
     }
 
     /// A simple query: its statements one by one; an error ends it.
-    fn simple(&self, out: &mut Out, sess: &mut Session, q: &str) {
+    fn simple(&self, out: &mut Out, sess: &mut Session, q: &str) -> bool {
         if self.log {
             eprintln!("oliviadb-sql: query {q}");
         }
@@ -587,19 +737,20 @@ impl Server {
                 Err(e) => {
                     let (c, m) = code_of(&e);
                     out.error(c, m, false);
+                    return false;
                 }
             }
-            return;
+            return true;
         }
         let parts = sql::split(q);
         if parts.is_empty() {
             out.msg(b'I', &[]);
-            return;
+            return true;
         }
         for p in parts {
-            let r = self.check_serving().and_then(|_| sess.parse(&crate::pgcat::normalize(&p))).and_then(|st| {
+            let r = self.check_serving().and_then(|_| sess.parse(&p)).and_then(|st| {
                 sess.cancel.store(false, Ordering::Relaxed);
-                sess.run(&st, &[])
+                self.run_audited(sess, &st, &[])
             });
             match r {
                 Ok(Outcome::Command(tag)) if tag.is_empty() => out.msg(b'I', &[]),
@@ -609,7 +760,7 @@ impl Server {
                     for r in &rs.rows {
                         if let Err(e) = data_row(out, r, &rs.cols, &[]) {
                             out.error("22000", &e, false);
-                            return;
+                            return false;
                         }
                     }
                     out.complete(&rs.tag);
@@ -620,10 +771,11 @@ impl Server {
                         eprintln!("oliviadb-sql: error {c} {m}");
                     }
                     out.error(c, m, false);
-                    return;
+                    return false;
                 }
             }
         }
+        true
     }
 }
 
@@ -643,7 +795,7 @@ fn describe(sess: &mut Session, st: &Stmt, params: &[Val]) -> Result<Option<Vec<
             s2.limit = Some(sql::Expr::Lit(Val::Int(0)));
             Some(sess.select(&s2, params)?.cols)
         }
-        Stmt::Explain(_) => Some(vec![("QUERY PLAN".into(), SqlType::Text)]),
+        Stmt::Explain { .. } => Some(vec![("QUERY PLAN".into(), SqlType::Text)]),
         Stmt::Show(n) => Some(vec![(n.to_ascii_lowercase(), SqlType::Text)]),
         _ => None,
     })
@@ -668,18 +820,29 @@ pub fn row_description(out: &mut Out, cols: &[(String, SqlType)], formats: &[i16
 }
 
 pub fn data_row(out: &mut Out, r: &[Val], cols: &[(String, SqlType)], formats: &[i16]) -> Result<(), String> {
-    let mut b = (r.len() as i16).to_be_bytes().to_vec();
-    for (i, v) in r.iter().enumerate() {
-        let enc = if format_of(formats, i) == 1 { v.wire_binary(cols[i].1)? } else { v.wire_text() };
-        match enc {
-            None => b.extend((-1i32).to_be_bytes()),
-            Some(x) => {
-                b.extend((x.len() as i32).to_be_bytes());
-                b.extend(x);
+    let start = out.buf.len();
+    out.buf.push(b'D');
+    out.buf.extend_from_slice(&0i32.to_be_bytes());
+    out.buf.extend_from_slice(&(r.len() as i16).to_be_bytes());
+    let all_text = formats.is_empty() || (formats.len() == 1 && formats[0] == 0);
+    if all_text {
+        for v in r {
+            v.write_wire_text(&mut out.buf);
+        }
+    } else {
+        for (i, v) in r.iter().enumerate() {
+            if format_of(formats, i) == 1 {
+                if let Err(e) = v.write_wire_binary(cols[i].1, &mut out.buf) {
+                    out.buf.truncate(start);
+                    return Err(e);
+                }
+            } else {
+                v.write_wire_text(&mut out.buf);
             }
         }
     }
-    out.msg(b'D', &b);
+    let len = (out.buf.len() - start - 1) as i32;
+    out.buf[start + 1..start + 5].copy_from_slice(&len.to_be_bytes());
     Ok(())
 }
 
@@ -707,7 +870,8 @@ pub fn users_from_json(v: &serde_json::Value, base: &std::path::Path) -> Result<
             None => Verifier::parse(pw).ok_or_else(|| format!("user {name}: password is neither a SCRAM-SHA-256 verifier nor plain:..."))?,
         };
         let f = base.join(u["psb"].as_str().ok_or_else(|| format!("user {name}: psb missing"))?);
-        let psb = AgentPsb::parse(&std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?)?;
+        let psb = AgentPsb::parse(&std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?)
+            .map_err(|e| format!("user {name}, file {}: {e}", f.display()))?;
         let attrs = u["attrs"]
             .as_object()
             .map(|m| m.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str().map_or_else(|| v.to_string(), String::from))).collect())
@@ -718,12 +882,22 @@ pub fn users_from_json(v: &serde_json::Value, base: &std::path::Path) -> Result<
             x => x.as_u64().map(Some).ok_or_else(|| format!("user {name}: {k} must be a number or \"unlimited\"")),
         };
         let limits = Limits { scan_rows: lim("scan_rows", DEFAULT_SCAN_ROWS)?, timeout_ms: lim("timeout_ms", DEFAULT_TIMEOUT_MS)? };
-        out.insert(name, User { verifier, psb, attrs, limits });
+        let profile = profile_grant(u)?;
+        out.insert(name, User { verifier, psb, attrs, limits, profile });
     }
     Ok(out)
 }
 
 /// A TLS configuration from PEM files.
+/// The operator's per-user profiling grant (off by default).
+pub fn profile_grant(user: &serde_json::Value) -> Result<bool, String> {
+    match user.get("profile") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        _ => Err("SQL user profile: expected true or false".into()),
+    }
+}
+
 pub fn tls_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<rustls::ServerConfig>, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -755,7 +929,6 @@ pub fn from_config(path: &std::path::Path, serving: Serving) -> Result<(Server, 
 /// "format"}` (format: the first unload reader when absent) and `"apply"` entries (a file
 /// name, read by the first change log reader, or `{"log": FILE, "format": NAME}`).
 pub fn from_config_with(path: &std::path::Path, serving: Serving, ingest: &oliviadb_dli::ingest::Ingest) -> Result<(Server, String), String> {
-    use oliviadb_core::Options;
     use oliviadb_core::vfs::OsVfs;
     use oliviadb_dli::{Runtime, System};
     let base = path.parent().unwrap_or(std::path::Path::new("."));
@@ -765,7 +938,7 @@ pub fn from_config_with(path: &std::path::Path, serving: Serving, ingest: &olivi
     let users = users_from_json(&raw["users"], base)?;
     let replica = rel("replica")?;
     let fresh = !replica.exists();
-    let mut sys = System::open(OsVfs::arc(), replica.to_str().unwrap(), Options::default()).map_err(|e| format!("replica: {e}"))?;
+    let mut sys = System::open(OsVfs::arc(), replica.to_str().unwrap(), oliviadb_dli::store_options(None)).map_err(|e| format!("replica: {e}"))?;
     sys.load_library(&rel("library")?).map_err(|e| format!("library: {e}"))?;
     for l in raw["load"].as_array().cloned().unwrap_or_default() {
         let (d, f) = (l["dbd"].as_str().ok_or("load[].dbd missing")?, l["unload"].as_str().ok_or("load[].unload missing")?);
@@ -836,5 +1009,30 @@ pub fn from_config_with(path: &std::path::Path, serving: Serving, ingest: &olivi
         };
         server.tls = Some(tls_config(&rd("cert")?, &rd("key")?)?);
     }
+    server.require_tls = match &raw["require_tls"] {
+        serde_json::Value::Null => server.tls.is_some(),
+        serde_json::Value::Bool(b) => *b,
+        _ => return Err("require_tls: true or false".into()),
+    };
+    if server.require_tls && server.tls.is_none() {
+        return Err("require_tls: true needs \"tls\"".into());
+    }
     Ok((server, raw["listen"].as_str().unwrap_or("127.0.0.1:5432").to_string()))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn a_statement_is_audited_by_its_verb_and_tables_never_its_text() {
+        let d = |q: &str| describe_stmt(&sql::parse(q).unwrap());
+        assert_eq!(
+            d("SELECT a FROM Customer c JOIN Account x ON c.id = x.id WHERE c.name = 'Ada'"),
+            ("SELECT".into(), vec!["account".into(), "customer".into()])
+        );
+        assert_eq!(d("select * from (select * from bank.Customer) t"), ("SELECT".into(), vec!["bank.customer".into()]));
+        assert_eq!(d("SET statement_timeout = 5").0, "SET");
+        assert_eq!(d("BEGIN").0, "BEGIN");
+    }
 }

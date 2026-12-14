@@ -187,6 +187,11 @@ The open list of the draft, settled so that the encoding can be a contract with 
   `https://apple.github.io/foundationdb/known-limitations.html`). The core does not enforce
   this yet (`docs/limits.md` in the core lists it as open). Until it does, a client must
   accept longer keys.
+* **Ordinal length.** A new twin whose ordinal would be longer than 1,024 bytes (an eighth of the
+  path key bound, so the keys below the twin keep room) is refused with an error that names the
+  type and the bound, before anything is written; inserting again and again at one fixed place
+  reaches it after about 8,000 inserts. Appending and prepending grow an ordinal one byte per
+  about 250 inserts.
 * **Nulls.** Key parts are mandatory. A schema that declares an optional key part is
   refused. A nullable part would need its own place in the order and a marker byte, which
   would be a format 2 version 2.

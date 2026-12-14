@@ -125,8 +125,8 @@ fn fact(r: FactRow) -> Vec<Val> {
         r.valid_to.map_or(Val::Null, ts),
         Val::Int(r.recorded_ts as i64),
         Val::Text(r.status),
-        Val::Float(r.trust as f64),
-        Val::Float(r.confidence as f64),
+        Val::Float(single(r.trust)),
+        Val::Float(single(r.confidence)),
         Val::Text(r.author),
         Val::Text(r.visibility),
     ]
@@ -157,7 +157,7 @@ impl Data for MemData {
     }
 
     fn rows(&self, t: &Table, at: u64, fixed: &[Fixed], budget: &Budget, f: &mut dyn FnMut(&[Val]) -> Result<bool, String>) -> Result<(), String> {
-        self.rows_hinted(t, at, fixed, &Hint { eq: vec![], lower: None, want: None }, budget, f)
+        self.rows_hinted(t, at, fixed, &Hint { eq: vec![], lower: None, upper: None, want: None, reverse: false }, budget, f)
     }
 
     fn rows_hinted(
@@ -218,7 +218,7 @@ pub fn session(
 pub fn run(session: &mut Session, sql: &str, max_rows: usize) -> Result<(ResultSet, bool), String> {
     let stmt = session.parse(sql)?;
     match stmt {
-        Stmt::Select(_) | Stmt::Explain(_) => {}
+        Stmt::Select(_) | Stmt::Explain { .. } => {}
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => {
             return Err("25006:cannot execute a write in a read-only transaction: memory is changed with memory_remember, not SQL".into());
         }
@@ -232,4 +232,11 @@ pub fn run(session: &mut Session, sql: &str, max_rows: usize) -> Result<(ResultS
     let more = rs.rows.len() > cap;
     rs.rows.truncate(cap);
     Ok((rs, more))
+}
+
+/// A single-precision trust or confidence as the double it prints as: `0.6f32` is `0.6`, not
+/// the widened `0.6000000238418579`, so that `WHERE trust = 0.6` selects the value the other
+/// tools show as `0.6` (issue 96).
+fn single(x: f32) -> f64 {
+    format!("{x}").parse().unwrap_or_else(|_| f64::from(x))
 }

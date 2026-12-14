@@ -116,7 +116,8 @@ curl -fsS "$OLIVIADB_URL/v1/memories/$id/" -H "Authorization: Token $OLIVIADB_KE
 ```
 
 Unlike Redis, these routes don't need a listener switch; the API profiles control
-access. For new agents, prefer [MCP](mcp.md). See the
+access. A person's Mem0 memories (`user_id`) are exported and erased with the person: see
+[what an erasure reaches](agent-memory.md#what-an-erasure-reaches). For new agents, prefer [MCP](mcp.md). See the
 [Mem0 route differences](network-api.md#mem0-compatible-api) before switching a client.
 
 ## Reference

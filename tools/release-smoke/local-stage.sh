@@ -21,7 +21,7 @@
 #   skills/oliviadb-main.tar.gz, skills/README.md   what the README's install command fetches
 #   pypi/        wheels and sdists (oliviadb, oliviadb-dli with this host's library, adapters)
 #   npm/         npm pack of the workspaces
-#   crates/      cargo package of oliviadb and oliviadb-dli, each unpacked to NAME-V/
+#   crates/      cargo package of oliviadb-derive (0.5.0), oliviadb and oliviadb-dli, each unpacked to NAME-V/
 #   m2/          a Maven repository: mvn install of every published module (with the release
 #                profile, unsigned) and the third-party artifacts they needed
 set -euo pipefail
@@ -67,7 +67,7 @@ have=$(sed -n 's/^version = "\(.*\)"/\1/p' "$CORE/Cargo.toml" | head -1)
 
 if want release || want pypi || want maven; then
   say "core binaries (release.yml, binaries job, this host)"
-  (cd "$CORE" && cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-dli-lib -p oliviadb-dli-jni)
+  (cd "$CORE" && cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp -p oliviadb-dli-lib -p oliviadb-dli-jni)
 fi
 
 if want release; then
@@ -76,7 +76,7 @@ if want release; then
   name=oliviadb-$TAG-$TARGET
   d=$STAGE/release/pkg/$name
   mkdir -p "$d"
-  for f in oliviadb oliviadb-server oliviadb-sql-server oliviadb-lsp; do cp "$TDIR/release/$f" "$d/"; done
+  for f in oliviadb oliviadb-server oliviadb-sql-server oliviadb-lsp oliviadb-mcp; do cp "$TDIR/release/$f" "$d/"; done
   for f in liboliviadb_dli.so liboliviadb_dli.dylib liboliviadb_dli.a liboliviadb_dli_jni.so liboliviadb_dli_jni.dylib; do
     [ -f "$TDIR/release/$f" ] && cp "$TDIR/release/$f" "$d/"
   done
@@ -134,8 +134,11 @@ if want crates; then
   need rust "$RUST"
   say "crates (cargo package)"
   rm -rf "$STAGE/crates" && mkdir -p "$STAGE/crates"
-  (cd "$RUST" && cargo package --locked -p oliviadb -p oliviadb-dli --target-dir "$STAGE/crates/target")
-  for c in oliviadb oliviadb-dli; do
+  # oliviadb-derive (0.5.0) first: oliviadb depends on it.
+  crates="oliviadb oliviadb-dli"
+  [ -d "$RUST/oliviadb-derive" ] && crates="oliviadb-derive $crates"
+  (cd "$RUST" && cargo package --locked $(for c in $crates; do printf ' -p %s' "$c"; done) --target-dir "$STAGE/crates/target")
+  for c in $crates; do
     tar -xzf "$STAGE/crates/target/package/$c-$VERSION.crate" -C "$STAGE/crates"
   done
   rm -rf "$STAGE/crates/target"

@@ -7,7 +7,7 @@
 //! second node with its key), the data subject's key, and the profile's transaction
 //! scope over every aggregate record the transaction writes (cascades included).
 
-use super::keys::{Ord, PStep, Src, Step, internal, inv};
+use super::keys::{MAX_ORDINAL, MAX_PATH_KEY, Ord, PStep, Src, Step, internal, inv};
 use super::{Agg, Native, Opened, TypeInfo, View, big, problem_of, store::Transaction, text_of};
 use crate::auth::Caller;
 use crate::{App, Problem};
@@ -49,9 +49,10 @@ pub struct WriteOp {
     pub cond: Option<BTreeMap<String, Json>>,
 }
 
-/// The names of a path's `$name` segments (a whole segment, `Account/A-1/Entry/$s`).
+/// The names of a path's `$name` parts: a whole segment (`Account/A-1/Entry/$s`) or one key
+/// part of a segment with several (`Account/A-1/Txn/2026-01-02T03:04:05Z,$s`, issue 131).
 fn refs(path: &str) -> Vec<&str> {
-    path.split('/').filter_map(|s| s.strip_prefix('$')).collect()
+    path.split('/').flat_map(|seg| seg.split(',')).filter_map(|s| s.strip_prefix('$')).collect()
 }
 
 fn ident(n: &str) -> bool {
@@ -62,16 +63,16 @@ fn ident(n: &str) -> bool {
 /// `None` (the check before the transaction runs) by `0`, so that the path can be parsed
 /// and the grant found: a bound value is a number, a key of an integer or decimal type.
 fn substitute(path: &str, bound: Option<&BTreeMap<String, String>>) -> Result<String, Problem> {
-    path.split('/')
-        .map(|seg| match seg.strip_prefix('$') {
-            None => Ok(seg.to_string()),
+    let part = |p: &str| -> Result<String, Problem> {
+        match p.strip_prefix('$') {
+            None => Ok(p.to_string()),
             Some(n) => match bound {
                 None => Ok("0".to_string()),
                 Some(m) => m.get(n).cloned().ok_or_else(|| inv(format!("${n}: no earlier operation of this transaction binds it (\"as\")"))),
             },
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|v| v.join("/"))
+        }
+    };
+    path.split('/').map(|seg| seg.split(',').map(part).collect::<Result<Vec<_>, _>>().map(|v| v.join(","))).collect::<Result<Vec<_>, _>>().map(|v| v.join("/"))
 }
 
 impl WriteOp {
@@ -85,9 +86,9 @@ impl WriteOp {
             None => None,
             Some(x) => Some(
                 x.as_int()
-                    .map(|i| i as u64)
+                    .and_then(|i| u64::try_from(i).ok())
                     .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
-                    .ok_or_else(|| inv("since: a version (a number, or a decimal string)"))?,
+                    .ok_or_else(|| inv("since: a non-negative version (an integer or a decimal string)"))?,
             ),
         };
         let add = match o.get("add") {
@@ -127,6 +128,9 @@ pub(crate) struct Batch {
     pub inserted: BTreeSet<String>,
     /// Values bound by `as` so far (name to the text used in a path).
     pub bound: BTreeMap<String, String>,
+    /// Nodes an `on delete cascade` rule deletes, as (grant path, request path, the rule's
+    /// field): each must be a node the profile may delete itself (issue 127).
+    pub cascaded: Vec<(String, String, String)>,
 }
 
 /// What a dry run of a transaction leaves: its results, records and the version it read.
@@ -135,6 +139,9 @@ pub(crate) type Dry = (Vec<Value>, BTreeSet<(String, String)>, u64);
 /// A step of the transaction that runs inside it, after its operations and the limits, so
 /// that what it writes commits or fails with them (applying a proposal marks it applied).
 pub(crate) type Hook<'a> = &'a dyn Fn(&mut dyn Transaction, &Batch) -> Result<(), Problem>;
+
+/// Stage a bulk checkpoint before the writes, or stop if this batch already committed.
+pub(super) type Gate<'a> = &'a dyn Fn(&mut dyn Transaction) -> Result<(), Problem>;
 
 /// The marker a dry run ends its transaction with, so that nothing is committed.
 pub(crate) const DRY: &str = "dry-run";
@@ -158,6 +165,18 @@ impl Native {
         ops: &[WriteOp],
         hook: Option<Hook<'_>>,
         dry: Option<&mut Option<Dry>>,
+    ) -> Result<(Value, u64), Problem> {
+        self.write_gated(app, v, ops, hook, dry, None)
+    }
+
+    pub(super) fn write_gated(
+        &self,
+        app: &App,
+        v: &View,
+        ops: &[WriteOp],
+        hook: Option<Hook<'_>>,
+        dry: Option<&mut Option<Dry>>,
+        gate: Option<Gate<'_>>,
     ) -> Result<(Value, u64), Problem> {
         if ops.is_empty() {
             return Err(inv("no operations"));
@@ -194,6 +213,9 @@ impl Native {
         Native::observe(app, v, &ops[0].path, &q);
         let limits = app.access.as_ref().map(|a| a.txn.clone()).unwrap_or_default();
         let r = self.transact(|tx| {
+            if let Some(gate) = gate {
+                gate(tx)?;
+            }
             let mut registered = vec![];
             // The schema the data is written with, so that a later schema keeps its codes.
             if !self.deployed_recorded.load(Ordering::Relaxed) {
@@ -212,7 +234,7 @@ impl Native {
                 };
                 if o.op == "read" {
                     // Results stay staged until the backend validates the entire attempt.
-                    let mut value = match self.get_with(app, caller, &o.path, &BTreeMap::new(), None, Some(tx)) {
+                    let mut value = match self.get_with(app, caller, &o.path, &BTreeMap::new(), None, Some(tx), None, None) {
                         Ok(rep) => rep.into_value(),
                         Err(p) if p.status == 404 => Value::Null,
                         Err(p) => return Err(p),
@@ -226,6 +248,23 @@ impl Native {
                     self.apply(v, tx, &mut b, &mut registered, o, agg, &steps, list)?;
                 }
             }
+            // A cascade deletes only what the profile could delete itself (spec/schema.md 6.2:
+            // a transaction writes nothing a single write of the profile could not).
+            for (gp, shown, rule) in &b.cascaded {
+                let d = v.guard.check(gp, &Access::Delete);
+                if !d.allowed {
+                    app.count_txn_refused(d.status);
+                    let mut p = problem_of(&d);
+                    p.detail = format!(
+                        "{}: profile {}: the delete cascades into {shown} ({rule}, on delete cascade), and the profile has no grant to delete it ({}); grant `delete` on it or delete the referring records first",
+                        oliviadb_mcp::REFUSED_BY_PROFILE,
+                        v.guard.profile.name,
+                        d.reason
+                    );
+                    return Err(p.with("target", shown.as_str()));
+                }
+                Native::observe(app, v, gp, &d);
+            }
             // The server's limits (spec server-limits.md 7), then the profile's scope
             // (spec/schema.md 6.2): records counted with cascades and reference rules.
             if b.records.len() > limits.max_records as usize {
@@ -234,7 +273,9 @@ impl Native {
                     413,
                     "txn-too-large",
                     format!("one transaction writes {} records; this server's txn_limits.max_records is {}", b.records.len(), limits.max_records),
-                ));
+                )
+                .with("limit", limits.max_records as u64)
+                .with("scope", "server"));
             }
             let bytes = tx.write_bytes();
             if bytes > limits.max_bytes {
@@ -243,7 +284,9 @@ impl Native {
                     413,
                     "txn-too-large",
                     format!("one transaction writes {bytes} bytes; this server's txn_limits.max_bytes is {}", limits.max_bytes),
-                ));
+                )
+                .with("limit", limits.max_bytes as u64)
+                .with("scope", "server"));
             }
             let d = v.guard.txn(&b.records.iter().cloned().collect::<Vec<_>>(), limits.default_records);
             if !d.allowed {
@@ -277,6 +320,10 @@ impl Native {
                         "records": records.iter().map(|(a, k)| json!([a, k])).collect::<Vec<_>>(),
                         "version": rep.version.to_string(),
                         "attempts": rep.attempts,
+                        // The write of an approved proposal: which one, and who approved it.
+                        "proposal": v.via.as_ref().map(|x| x.0.clone()),
+                        "approved_by": v.via.as_ref().map(|x| x.1.clone()),
+                        "approval_reason": v.via.as_ref().map(|x| x.2.clone()),
                     }));
                 }
                 // Layouts the transaction registered are known from now on.
@@ -340,6 +387,14 @@ impl Native {
             }
             x => return Err(inv(format!("op {x:?}: insert, update, put, delete, unchanged or check"))),
         };
+        // A position names whatever twin stands there when the transaction runs, not the one
+        // the caller read (or checked): a read-check-write guard cannot rest on it.
+        if matches!(o.op.as_str(), "unchanged" | "check") && steps.iter().any(|s| matches!(s.ord, Some(Ord::Pos(_)))) {
+            return Err(inv(format!(
+                "{} {}: a twin named by position (@n) is whatever stands there at commit; name it by its ordinal (~ordinal)",
+                o.op, o.path
+            )));
+        }
         if o.op != "insert" && o.op != "put" && (list.is_some() || steps.is_empty()) {
             return Err(inv(format!("{}: a write names one node (the path ends with its key)", o.path)));
         }
@@ -357,7 +412,7 @@ impl Native {
             for (n, f) in &o.bind {
                 match f {
                     Some(f) if add.contains_key(f) => {}
-                    Some(f) => return Err(inv(format!("as {n}: {f} is not a field of add"))),
+                    Some(f) => return Err(inv(format!("as {n}: {f} is not a field of add")).with("field", f.clone())),
                     None if add.len() == 1 => {}
                     None => return Err(inv(format!("as {n}: add has several fields, name the one: {{\"{n}\": \"field\"}}"))),
                 }
@@ -366,7 +421,7 @@ impl Native {
         if let (Some(f), Some(a)) = (&o.fields, &o.add)
             && let Some(both) = a.keys().find(|k| f.contains_key(*k))
         {
-            return Err(inv(format!("{both}: in fields and in add")));
+            return Err(inv(format!("{both}: in fields and in add")).with("field", both.clone()));
         }
         if o.op != "delete" && o.op != "unchanged" && o.op != "check" && o.fields.is_none() && o.add.is_none() {
             return Err(inv(format!("{} {}: fields missing", o.op, o.path)));
@@ -389,7 +444,7 @@ impl Native {
     }
 
     /// Whether a decision shows a field unmasked: what a caller may learn the value of.
-    fn field_shown(v: &View, agg: &Agg, ty: &TypeInfo, d: &Decision, f: &str) -> bool {
+    pub(super) fn field_shown(v: &View, agg: &Agg, ty: &TypeInfo, d: &Decision, f: &str) -> bool {
         !(d.fields.as_ref().is_some_and(|x| !x.iter().any(|n| n == f)) || d.except.iter().any(|e| e == f) || Native::mask_of(v, agg, ty, f).is_some())
     }
 
@@ -462,7 +517,12 @@ impl Native {
             };
             let d = v.guard.check(&agg.guard_path(psteps, list), &Access::Get);
             for (f, want) in o.cond.as_ref().unwrap() {
-                let info = ty.codec.fields().into_iter().find(|x| &x.name == f).ok_or_else(|| inv(format!("check {f}: no such field of {path}")))?;
+                let info = ty
+                    .codec
+                    .fields()
+                    .into_iter()
+                    .find(|x| &x.name == f)
+                    .ok_or_else(|| inv(format!("check {f}: no such field of {path}")).with("field", f.clone()))?;
                 // A precondition on a value the caller cannot read would tell it the value.
                 if !Self::field_shown(v, agg, ty, &d, f) {
                     return Err(Problem::new(
@@ -472,31 +532,19 @@ impl Native {
                     ));
                 }
                 let (cmp, val) = match want {
-                    Json::Obj(m) if m.len() == 1 && ["eq", "ne", "gt", "ge", "lt", "le"].contains(&m.keys().next().unwrap().as_str()) => {
+                    Json::Obj(m) if m.len() == 1 && super::query::COMPARISONS.contains(&m.keys().next().unwrap().as_str()) => {
                         let (c, x) = m.iter().next().unwrap();
                         (c.as_str(), x)
                     }
-                    Json::Obj(_) | Json::Arr(_) | Json::Null => return Err(inv(format!("check {f}: a value, or one of eq, ne, gt, ge, lt, le with a value"))),
+                    Json::Obj(_) | Json::Arr(_) => return Err(inv(format!("check {f}: a value, or one of eq, ne, gt, ge, lt, le with a value"))),
                     x => ("eq", x),
                 };
-                let have = fields.iter().find(|(n, _)| n == f).map(|(_, x)| x).ok_or_else(|| inv(format!("check {f}: {path} has no value of it")))?;
-                let (equal, order) = oliviadb_schema::codec::compare_value(&info.ty, have, val).map_err(|e| inv(format!("check {f}: {e}")))?;
-                use std::cmp::Ordering::{Greater, Less};
-                let holds = match cmp {
-                    "eq" => equal,
-                    "ne" => !equal,
-                    _ => {
-                        let o = order.ok_or_else(|| {
-                            inv(format!("check {f}: {cmp} compares numbers, strings, dates and timestamps; this field is only compared with eq or ne"))
-                        })?;
-                        match cmp {
-                            "gt" => o == Greater,
-                            "ge" => o != Less,
-                            "lt" => o == Less,
-                            _ => o != Greater,
-                        }
-                    }
-                };
+                let have = fields
+                    .iter()
+                    .find(|(n, _)| n == f)
+                    .map(|(_, x)| x)
+                    .ok_or_else(|| inv(format!("check {f}: {path} has no value of it")).with("field", f.clone()))?;
+                let holds = super::query::cmp_holds(&info.ty, have, cmp, val).map_err(|e| inv(format!("check {f}: {e}")).with("field", f.clone()))?;
                 if !holds {
                     return Err(Problem::new(412, "precondition-failed", format!("{path}: check failed: {f} is not {cmp} {}", text_of(val)))
                         .with("path", path.clone())
@@ -574,8 +622,8 @@ impl Native {
                 if let Some(add) = &o.add {
                     let types = ty.codec.fields();
                     for (f, d) in add {
-                        let t = types.iter().find(|x| &x.name == f).ok_or_else(|| inv(format!("add {f}: no such field of {path}")))?;
-                        let now = cur.get(f).ok_or_else(|| inv(format!("add {f}: {path} has no value of it")))?;
+                        let t = types.iter().find(|x| &x.name == f).ok_or_else(|| inv(format!("add {f}: no such field of {path}")).with("field", f.clone()))?;
+                        let now = cur.get(f).ok_or_else(|| inv(format!("add {f}: {path} has no value of it")).with("field", f.clone()))?;
                         let sum = oliviadb_schema::codec::add_value(&t.ty, now, d).map_err(|e| inv(format!("add {f}: {e}")))?;
                         added.push((f.clone(), sum.clone()));
                         cur.insert(f.clone(), sum);
@@ -590,6 +638,12 @@ impl Native {
                 {
                     let in_case: Vec<String> = ty.codec.fields().into_iter().filter(|f| f.in_case).map(|f| f.name).collect();
                     cur.retain(|f, _| given.contains_key(f) || !in_case.contains(f));
+                    // The discriminator was not changed, so the field the request gave belongs to
+                    // another case: say that (it names the field), not the field of the kept case
+                    // that the stripped node is now missing (issue 130).
+                    if ty.codec.encode(&cur).is_err() {
+                        return Err(field_problem(e));
+                    }
                 }
                 cur
             }
@@ -608,7 +662,7 @@ impl Native {
         };
         let mut new = new;
         let targets = self.check_refs(tx, agg, &tenant, &steps, &mut new)?;
-        let data = ty.codec.encode(&new).map_err(inv)?;
+        let data = ty.codec.encode(&new).map_err(field_problem)?;
         let shown: Vec<(String, Json)> = new.into_iter().collect();
         if !self.admits(v, ty, &shown) {
             return Err(Problem::new(
@@ -731,7 +785,7 @@ impl Native {
             ords.iter().position(|x| *x == o).ok_or_else(|| Problem::new(404, "not-found", "position: no such twin"))
         };
         let between = |lo: Option<&Vec<u8>>, hi: Option<&Vec<u8>>| oliviadb_core::pathkey::ordinal_between(lo.map(|x| x.as_slice()), hi.map(|x| x.as_slice()));
-        Ok(match position {
+        let ord = match position {
             None => between(ords.last(), None),
             Some(Json::Str(w)) if w == "last" => between(ords.last(), None),
             Some(Json::Str(w)) if w == "first" => between(None, ords.first()),
@@ -744,7 +798,9 @@ impl Native {
                 between(Some(&ords[i]), ords.get(i + 1))
             }
             _ => return Err(inv("position: \"first\", \"last\", {\"before\": ...} or {\"after\": ...}")),
-        })
+        };
+        ordinal_fits(&agg.types[s.ty].tpath, &ord)?;
+        Ok(ord)
     }
 
     /// Delete a node and its subtree, its index and reference entries, and apply the
@@ -797,9 +853,17 @@ impl Native {
                                 409,
                                 "conflict",
                                 format!("{} is referred to by {} ({field}, on delete restrict)", self.node_path(tenant, k), self.node_path(tenant, &referrer)),
-                            ));
+                            )
+                            .with("target", self.node_path(tenant, k))
+                            .with("existing", self.node_path(tenant, &referrer))
+                            .with("field", field.as_str()));
                         }
-                        OnDelete::Cascade => work.push((ra.name.clone(), referrer)),
+                        OnDelete::Cascade => {
+                            if let Ok(rs) = ra.steps_of(&referrer[ra.ns(tenant).len()..]) {
+                                b.cascaded.push((ra.guard_path_of(&rs), ra.path_text(&rs), format!("{}.{field}", ra.types[rty].name)));
+                            }
+                            work.push((ra.name.clone(), referrer));
+                        }
                         OnDelete::Keep => {}
                     }
                 }
@@ -847,5 +911,59 @@ impl Native {
             out.push((r.field.clone(), tk));
         }
         Ok(out)
+    }
+}
+
+/// Issue 126: ordinals grow where inserts crowd one place, and every key below the twin carries
+/// the ordinal. Past [`MAX_ORDINAL`] bytes the insert is refused, while the twin's subtree still
+/// fits in the path key bound (an eighth of it), instead of letting the keys become unusable at
+/// the bound itself.
+pub(crate) fn ordinal_fits(tpath: &str, ord: &[u8]) -> Result<(), Problem> {
+    if ord.len() > MAX_ORDINAL {
+        return Err(inv(format!(
+            "{tpath}: the new twin's ordinal would be {} bytes, at most {MAX_ORDINAL} (path keys are at most {MAX_PATH_KEY} bytes and every key below the twin carries it); insert at the end or the start of the list, or write the list again in the order it is read",
+            ord.len()
+        ))
+        .with("limit", MAX_ORDINAL as u64));
+    }
+    Ok(())
+}
+
+/// A codec refusal as the problem of the field it is about: `Type.field: ...`, `Type: field
+/// f missing`, `Type: field f belongs to a variant case ...` and `Type: no field f` carry `field`;
+/// an overflow ("at most N") carries `limit` (issues 130, 151). The text stays the detail.
+pub(crate) fn field_problem(e: String) -> Problem {
+    let word = |s: &str| s.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '#' | '@' | '$' | '-')).collect::<String>();
+    let field = if let Some((head, _)) = e.split_once(": ")
+        && let Some((ty, f)) = head.split_once('.')
+        && !ty.contains(' ')
+        && !f.contains(' ')
+    {
+        Some(f.to_string())
+    } else {
+        ["field ", "no field "].iter().find_map(|k| e.split_once(": ").and_then(|(_, rest)| rest.strip_prefix(k)).map(word)).filter(|w| !w.is_empty())
+    };
+    let limit = e.rsplit_once("at most ").map(|(_, n)| word(n)).and_then(|n| n.parse::<u64>().ok());
+    let mut p = inv(e);
+    if let Some(f) = field {
+        p = p.with("field", f);
+    }
+    if let Some(l) = limit {
+        p = p.with("limit", l);
+    }
+    p
+}
+
+#[cfg(test)]
+mod ordinal_tests {
+    use super::*;
+
+    #[test]
+    fn a_twin_ordinal_past_the_bound_is_refused_before_the_path_key_bound() {
+        // Issue 126; the bound is an eighth of spec/path-keys.md's 8,192 bytes (format 2, "Length").
+        assert!(ordinal_fits("Doc/Line", &[2u8; 1024]).is_ok());
+        let e = ordinal_fits("Doc/Line", &[2u8; 1025]).unwrap_err();
+        assert_eq!(e.status, 422);
+        assert!(e.detail.contains("Doc/Line") && e.detail.contains("1025 bytes") && e.detail.contains("at most 1024"), "{}", e.detail);
     }
 }

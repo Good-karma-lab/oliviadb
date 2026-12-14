@@ -185,6 +185,8 @@ pub struct FromItem {
     pub join: Option<(JoinKind, Option<Expr>)>,
     /// A derived table: `(SELECT ...) alias`.
     pub sub: Option<Box<Select>>,
+    /// `(VALUES (...), ...) alias(col, ...)`: the rows and the column names.
+    pub values: Option<(Vec<Vec<Expr>>, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +205,10 @@ pub struct Select {
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
     pub order: Vec<(Expr, bool)>,
+    /// `NULLS FIRST` (true) or `NULLS LAST` (false) of each ORDER BY item, when given; without
+    /// it NULLs sort as larger than any value: last when ascending, first when descending
+    /// (PostgreSQL, "Sorting Rows" in the SELECT reference).
+    pub nulls: Vec<Option<bool>>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     pub as_of: Option<AsOf>,
@@ -211,7 +217,10 @@ pub struct Select {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Select(Box<Select>),
-    Explain(Box<Select>),
+    Explain {
+        select: Box<Select>,
+        analyze: bool,
+    },
     Set(String, Option<String>),
     Show(String),
     Begin,
@@ -360,21 +369,27 @@ impl Parser {
             "select" => Stmt::Select(Box::new(self.select()?)),
             "explain" => {
                 self.i += 1;
-                // EXPLAIN [ANALYZE] [VERBOSE] or EXPLAIN (options)
-                if self.op("(") {
-                    while !self.op(")") {
-                        if self.at_end() {
-                            return Err(self.syntax());
-                        }
-                        self.i += 1;
+                // PostgreSQL EXPLAIN [ANALYZE] or EXPLAIN (ANALYZE [boolean]).
+                let analyze = if self.op("(") {
+                    if !self.kw("analyze") {
+                        return Err("0A000:EXPLAIN supports only the ANALYZE option".into());
                     }
-                }
-                self.kw("analyze");
-                self.kw("verbose");
+                    let on = if self.kw("false") || self.kw("off") {
+                        false
+                    } else {
+                        self.kw("true") || self.kw("on") || matches!(self.peek(), Some(Tok::Op(o)) if o == ")")
+                    };
+                    if !self.op(")") {
+                        return Err("0A000:EXPLAIN supports only the ANALYZE option".into());
+                    }
+                    on
+                } else {
+                    self.kw("analyze")
+                };
                 if !self.peek_kw("select") {
                     return Err("0A000:EXPLAIN takes a SELECT".into());
                 }
-                Stmt::Explain(Box::new(self.select()?))
+                Stmt::Explain { select: Box::new(self.select()?), analyze }
             }
             "set" => {
                 self.i += 1;
@@ -442,6 +457,7 @@ impl Parser {
             "insert" if self.writes => Stmt::Insert(Box::new(self.insert()?)),
             "update" if self.writes => Stmt::Update(Box::new(self.update()?)),
             "delete" if self.writes => Stmt::Delete(Box::new(self.delete()?)),
+            "copy" => return Err("0A000:COPY is not supported by the SQL projection (COPY ... TO STDOUT included); use SELECT".into()),
             w if WRITES.contains(&w) => {
                 return Err(format!("25006:cannot execute {} in a read-only transaction (the SQL projection is read-only)", w.to_uppercase()));
             }
@@ -675,6 +691,7 @@ impl Parser {
         }
         let having = if self.kw("having") { Some(self.expr()?) } else { None };
         let mut order = vec![];
+        let mut nulls = vec![];
         if self.kw("order") {
             self.expect_kw("by")?;
             loop {
@@ -685,11 +702,18 @@ impl Parser {
                     self.kw("asc");
                     false
                 };
-                if self.kw("nulls") && !self.kw("last") {
-                    self.expect_kw("first")?;
-                    return Err("0A000:NULLS FIRST is not supported".into());
-                }
+                let place = if self.kw("nulls") {
+                    if self.kw("first") {
+                        Some(true)
+                    } else {
+                        self.expect_kw("last")?;
+                        Some(false)
+                    }
+                } else {
+                    None
+                };
                 order.push((e, desc));
+                nulls.push(place);
                 if !self.op(",") {
                     break;
                 }
@@ -737,7 +761,7 @@ impl Parser {
         if self.peek_kw("union") || self.peek_kw("intersect") || self.peek_kw("except") {
             return Err("0A000:UNION, INTERSECT and EXCEPT are not supported".into());
         }
-        Ok(Select { distinct, items, from, where_, group_by, having, order, limit, offset, as_of })
+        Ok(Select { distinct, items, from, where_, group_by, having, order, nulls, limit, offset, as_of })
     }
 
     fn number(&mut self) -> Result<u64, String> {
@@ -759,11 +783,51 @@ impl Parser {
             if self.peek_kw("lateral") {
                 return Err("0A000:LATERAL is not supported".into());
             }
+            if self.kw("values") {
+                // PostgreSQL 16 documentation, 7.7 "VALUES Lists": rows of expressions, used
+                // in FROM with an alias and a column list (`s(name, tp, tpm)`).
+                let mut rows = vec![];
+                loop {
+                    self.expect_op("(")?;
+                    let mut r = vec![self.expr()?];
+                    while self.op(",") {
+                        r.push(self.expr()?);
+                    }
+                    self.expect_op(")")?;
+                    if rows.first().is_some_and(|f: &Vec<Expr>| f.len() != r.len()) {
+                        return Err("42601:VALUES lists must all be the same length".into());
+                    }
+                    rows.push(r);
+                    if !self.op(",") {
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+                self.kw("as");
+                let alias = self.ident().map_err(|_| "42601:a VALUES list in FROM must have an alias".to_string())?;
+                let mut names = vec![];
+                if self.op("(") {
+                    loop {
+                        names.push(self.ident()?);
+                        if !self.op(",") {
+                            break;
+                        }
+                    }
+                    self.expect_op(")")?;
+                }
+                for k in names.len()..rows[0].len() {
+                    names.push(format!("column{}", k + 1));
+                }
+                if names.len() > rows[0].len() {
+                    return Err(format!("42601:VALUES list \"{alias}\" has {} columns available but {} columns specified", rows[0].len(), names.len()));
+                }
+                return Ok(FromItem { schema: None, name: alias.clone(), alias: Some(alias), join, sub: None, values: Some((rows, names)) });
+            }
             let q = self.select()?;
             self.expect_op(")")?;
             self.kw("as");
             let alias = self.ident().map_err(|_| "42601:a subquery in FROM must have an alias".to_string())?;
-            return Ok(FromItem { schema: None, name: alias.clone(), alias: Some(alias), join, sub: Some(Box::new(q)) });
+            return Ok(FromItem { schema: None, name: alias.clone(), alias: Some(alias), join, sub: Some(Box::new(q)), values: None });
         }
         let mut name = self.ident()?;
         let mut schema = None;
@@ -790,7 +854,7 @@ impl Parser {
                 _ => None,
             }
         };
-        Ok(FromItem { schema, name, alias, join, sub: None })
+        Ok(FromItem { schema, name, alias, join, sub: None, values: None })
     }
 
     pub fn expr(&mut self) -> Result<Expr, String> {
@@ -968,6 +1032,12 @@ impl Parser {
         loop {
             if self.op("::") {
                 e = Expr::Cast(Box::new(e), self.type_name()?);
+            } else if self.op("[") {
+                // `(array)[n]`: an element, counting from 1 (PostgreSQL 16 documentation,
+                // 8.15.3 "Accessing Arrays").
+                let n = self.expr()?;
+                self.expect_op("]")?;
+                e = Expr::Func("__subscript".into(), vec![e, n], false, false);
             } else if self.kw("collate") {
                 // A collation: texts compare by code points whatever it names.
                 self.ident()?;
@@ -984,6 +1054,17 @@ impl Parser {
         let mut n = self.ident()?;
         if self.op(".") {
             n = self.ident()?;
+        }
+        // timestamp [with|without time zone]
+        if n == "timestamp" || n == "time" {
+            if self.kw("with") {
+                self.expect_kw("time")?;
+                self.expect_kw("zone")?;
+                n = format!("{n}tz");
+            } else if self.kw("without") {
+                self.expect_kw("time")?;
+                self.expect_kw("zone")?;
+            }
         }
         if n == "character" || n == "double" {
             if self.kw("varying") {
@@ -1071,10 +1152,17 @@ impl Parser {
                     Ok(Expr::Func(w, vec![], false, false))
                 }
                 // Typed literals: DATE '...', TIMESTAMP '...'.
-                "date" | "timestamp" | "numeric" | "decimal" | "integer" | "int" | "bigint" | "text" | "varchar"
-                    if matches!(self.peek(), Some(Tok::Str(_))) =>
+                "date" | "timestamp" | "timestamptz" | "numeric" | "decimal" | "integer" | "int" | "bigint" | "smallint" | "float8" | "bool" | "boolean"
+                | "text" | "varchar"
+                    if matches!(self.peek(), Some(Tok::Str(_))) || (w == "timestamp" && (self.peek_kw("with") || self.peek_kw("without"))) =>
                 {
-                    let Some(Tok::Str(s)) = self.peek().cloned() else { unreachable!() };
+                    let w = if w == "timestamp" && (self.peek_kw("with") || self.peek_kw("without")) {
+                        self.i -= 1;
+                        self.type_name()?
+                    } else {
+                        w
+                    };
+                    let Some(Tok::Str(s)) = self.peek().cloned() else { return Err(self.syntax()) };
                     self.i += 1;
                     Ok(Expr::Cast(Box::new(Expr::Lit(Val::Text(s))), w))
                 }
@@ -1088,6 +1176,21 @@ impl Parser {
     }
 
     fn name_rest(&mut self, w: String) -> Result<Expr, String> {
+        // EXTRACT(field FROM source): the field is a name or a string.
+        if w == "extract"
+            && matches!(self.peek(), Some(Tok::Op(o)) if o == "(")
+            && self.t.get(self.i + 2).is_some_and(|t| matches!(t, Tok::Ident(k) if k == "from"))
+        {
+            self.i += 1;
+            let field = match self.peek().cloned() {
+                Some(Tok::Ident(f)) | Some(Tok::Str(f)) => f,
+                _ => return Err(self.syntax()),
+            };
+            self.i += 2;
+            let src = self.expr()?;
+            self.expect_op(")")?;
+            return Ok(Expr::Func("extract".into(), vec![Expr::Lit(Val::Text(field)), src], false, false));
+        }
         if self.op("(") {
             let mut args = vec![];
             let mut star = false;

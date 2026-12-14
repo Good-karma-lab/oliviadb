@@ -36,6 +36,12 @@ pub mod op {
     pub const DLI_LAYOUT: u8 = 0x39;
     pub const DLI_LAYOUT_NUMBER: u8 = 0x3A;
     pub const DLI_CALL_AHEAD: u8 = 0x3B;
+    pub const DLI_CALL_GROUP: u8 = 0x41;
+    pub const DLI_GROUP_RESULT: u8 = 0x42;
+    pub const DLI_CALL_GROUP_SYNC: u8 = 0x43;
+    pub const DLI_GROUP_SYNC_RESULT: u8 = 0x44;
+    pub const DLI_CALL_READS: u8 = 0x45;
+    pub const DLI_READS_RESULT: u8 = 0x46;
     pub const DLI_RESULTS: u8 = 0x3C;
     pub const DLI_SETTLE: u8 = 0x3D;
     pub const DLI_WATCH: u8 = 0x3E;
@@ -54,13 +60,26 @@ pub struct Settings {
     /// The most GN/GNP calls the server may run ahead of a program (spec/dli-programs.md
     /// 3.6); 0 turns read-ahead off. `None`: the default, [`READ_AHEAD`].
     pub read_ahead: Option<u16>,
+    /// `record_prefetch` (`OLIVIADB_DLI_RECORD_PREFETCH=0` turns it off): after a GU on a
+    /// PCB where the program was seen to read the segment's dependents at once, ask the
+    /// server for the whole database record in the GU's answer (spec/dli-programs.md 3.6).
+    /// `None`: on.
+    pub record_prefetch: Option<bool>,
+    /// `pattern` (`OLIVIADB_DLI_PATTERN=0` turns it off): learn the shape of the retrieval
+    /// calls a program repeats on a PCB and send it with the first call of a repetition, so
+    /// the server runs the rest ahead (spec/dli-programs.md 3.6, "Patterns"). `None`: on.
+    pub pattern: Option<bool>,
+    /// `defer_repl` (`OLIVIADB_DLI_DEFER_REPL=1`): a REPL right after a successful GHU, GHN or
+    /// GHNP answers blank at once and is sent with the program's next call (docs/integration.md,
+    /// "Deferred REPL"). Off by default: the REPL's own status then comes with a later call.
+    pub defer_repl: bool,
 }
 
 /// Options of HELLO and READY: (name, value).
 type Options = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The read-ahead a client asks for unless told otherwise.
-pub const READ_AHEAD: u16 = 64;
+pub const READ_AHEAD: u16 = 1024;
 
 /// DLI_SETTLE's and DLI_CALL_AHEAD's `served` when every result of the last read-ahead was
 /// given to the program (or there was none).
@@ -78,11 +97,14 @@ impl Settings {
             server_name: v("OLIVIADB_DLI_SERVER_NAME"),
             store: v("OLIVIADB_DLI_STORE"),
             read_ahead: v("OLIVIADB_DLI_READ_AHEAD").and_then(|x| x.parse().ok()),
+            record_prefetch: v("OLIVIADB_DLI_RECORD_PREFETCH").map(|x| !matches!(x.as_str(), "0" | "off" | "false" | "no")),
+            pattern: v("OLIVIADB_DLI_PATTERN").map(|x| !matches!(x.as_str(), "0" | "off" | "false" | "no")),
+            defer_repl: v("OLIVIADB_DLI_DEFER_REPL").is_some_and(|x| matches!(x.as_str(), "1" | "true" | "yes")),
         })
     }
 
     /// `address` with the options of a JSON object (`key`, `key_file`, `ca_file`,
-    /// `server_name`, `store`, `read_ahead`), or with the environment's when `options` is `None`.
+    /// `server_name`, `store`, `read_ahead`, `record_prefetch`, `pattern`, `defer_repl`), or with the environment's when `options` is `None`.
     pub fn with_options(address: &str, options: Option<&str>) -> Result<Settings, String> {
         let mut s = match options {
             None => {
@@ -102,6 +124,9 @@ impl Settings {
                 "ca_file" => s.ca_file = Some(t),
                 "server_name" => s.server_name = Some(t),
                 "store" => s.store = Some(t),
+                "record_prefetch" => s.record_prefetch = Some(!matches!(t.as_str(), "0" | "off" | "false" | "no")),
+                "pattern" => s.pattern = Some(!matches!(t.as_str(), "0" | "off" | "false" | "no")),
+                "defer_repl" => s.defer_repl = matches!(t.as_str(), "1" | "true" | "yes"),
                 "read_ahead" => s.read_ahead = Some(t.parse().map_err(|_| format!("options.read_ahead: 0 to 65535, not {t:?}"))?),
                 o => return Err(format!("options: unknown option {o:?}")),
             }
@@ -151,6 +176,14 @@ struct Conn {
     stream: u32,
     /// READY's `dli_read_ahead`: the most calls the server runs ahead (0: none).
     read_ahead: u16,
+    call_group: bool,
+    /// READY echoed `dli_call_group=2`: a group may end with a commit point.
+    group_sync: bool,
+    /// READY echoed `dli_call_reads=1`: independent reads over distinct PCBs in one request.
+    call_reads: bool,
+    /// READY echoed `dli_pattern=1`: DLI_CALL_AHEAD may carry a call pattern.
+    pattern: bool,
+    max_frame: u32,
     /// Shuts the socket down from another thread (ends a read in progress).
     close: Box<dyn Fn() + Send + Sync>,
 }
@@ -173,16 +206,27 @@ impl Conn {
         } else {
             tls(set)?
         };
-        let mut c = Conn { s, stream: 1, read_ahead: 0, close };
+        let mut c = Conn { s, stream: 1, read_ahead: 0, call_group: false, group_sync: false, call_reads: false, pattern: false, max_frame: 0, close };
         let ahead = if control { 0 } else { set.read_ahead.unwrap_or(READ_AHEAD) };
         let mut b = 1u16.to_be_bytes().to_vec();
         b.extend_from_slice(&1u16.to_be_bytes());
-        put_varint(&mut b, if ahead > 0 { 2 } else { 1 });
+        let want_pattern = !control && ahead > 0 && set.pattern.unwrap_or(true);
+        put_varint(&mut b, 1 + 2 * u64::from(!control) + u64::from(ahead > 0) + u64::from(want_pattern));
         put_lp(&mut b, b"dli_session");
         put_lp(&mut b, session.as_bytes());
+        if !control {
+            put_lp(&mut b, b"dli_call_group");
+            put_lp(&mut b, b"2");
+            put_lp(&mut b, b"dli_call_reads");
+            put_lp(&mut b, b"1");
+        }
         if ahead > 0 {
             put_lp(&mut b, b"dli_read_ahead");
             put_lp(&mut b, ahead.to_string().as_bytes());
+        }
+        if want_pattern {
+            put_lp(&mut b, b"dli_pattern");
+            put_lp(&mut b, b"1");
         }
         match c.ask(op::HELLO, &b) {
             Ok((op::READY, body)) => {
@@ -191,7 +235,7 @@ impl Conn {
                 let opts = (|| -> Result<Options, ()> {
                     r.u16()?;
                     r.lp()?;
-                    r.u32()?;
+                    c.max_frame = r.u32()?;
                     let mut o = vec![];
                     for _ in 0..r.varint()? {
                         o.push((r.lp()?.to_vec(), r.lp()?.to_vec()));
@@ -202,6 +246,10 @@ impl Conn {
                 if let Some((_, v)) = opts.iter().find(|(k, _)| k == b"dli_read_ahead") {
                     c.read_ahead = std::str::from_utf8(v).ok().and_then(|t| t.parse::<u16>().ok()).unwrap_or(0).min(ahead);
                 }
+                c.call_group = opts.iter().any(|(k, v)| k == b"dli_call_group" && (v == b"1" || v == b"2"));
+                c.group_sync = opts.iter().any(|(k, v)| k == b"dli_call_group" && v == b"2");
+                c.call_reads = opts.iter().any(|(k, v)| k == b"dli_call_reads" && v == b"1");
+                c.pattern = want_pattern && c.read_ahead > 0 && opts.iter().any(|(k, v)| k == b"dli_pattern" && v == b"1");
             }
             Ok((_, body)) => return Err(format!("HELLO: {}", problem(&body))),
             Err(f) => return Err(format!("HELLO: {}", f.text())),
@@ -291,6 +339,16 @@ pub fn ahead_give(st: &AheadState) -> bool {
             Err(x) => cur = x,
         }
     }
+}
+
+/// How many results were given, the read-ahead left open.
+pub fn ahead_given(st: &AheadState) -> u16 {
+    (st.load(std::sync::atomic::Ordering::SeqCst) & 0xFFFF) as u16
+}
+
+/// Whether the read-ahead is closed (taken back by the server).
+pub fn ahead_closed(st: &AheadState) -> bool {
+    st.load(std::sync::atomic::Ordering::SeqCst) & CLOSED != 0
 }
 
 /// Close the read-ahead: how many results were given.
@@ -578,6 +636,11 @@ impl Remote {
         self.conn.as_ref().map_or(0, |c| c.read_ahead)
     }
 
+    /// Whether the server takes call patterns with a DLI_CALL_AHEAD.
+    pub fn pattern(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.pattern)
+    }
+
     /// DLI_CALL_AHEAD (spec/dli-programs.md 3.6): a call, saying how many results of the
     /// program's last read-ahead it was given ([`Remote::served`]), asking for up to `ahead`
     /// more results of the same call. The call's result and those.
@@ -591,11 +654,17 @@ impl Remote {
         mask: &[u8],
         areas: &[&[u8]],
         ahead: u16,
+        pattern: Option<(bool, &[u8])>,
     ) -> Result<(Result_, Vec<Result_>), Fail> {
         let served = self.served.remove(&prog).unwrap_or(ALL_SERVED);
         let mut b = call_body(prog, pcb, func, seq, mask, areas);
         b.extend_from_slice(&served.to_be_bytes());
         b.extend_from_slice(&ahead.to_be_bytes());
+        if let Some((new, bytes)) = pattern {
+            // The call pattern (`Pattern::encode`): whether it is new to the server, and its bytes.
+            b.push(u8::from(new));
+            put_lp(&mut b, bytes);
+        }
         let body = self.expect(op::DLI_CALL_AHEAD, &b, op::DLI_RESULTS)?;
         let bad = |_| Fail::Refused("a malformed DLI_RESULTS".into());
         let mut r = Rd::new(&body);
@@ -605,6 +674,129 @@ impl Remote {
             more.push(parse_result(r.lp().map_err(bad)?)?);
         }
         Ok((first, more))
+    }
+
+    /// A REPL that keeps the program's read-ahead of a hold walk (spec/dli-programs.md 3.6, "A
+    /// read-ahead across a REPL"): `given` results of the read-ahead were given to the program.
+    /// The REPL's result, and whether the server kept the read-ahead.
+    pub fn call_keep(&mut self, prog: u32, pcb: u16, func: &[u8], mask: &[u8], areas: &[&[u8]], given: u16) -> Result<(Result_, bool), Fail> {
+        self.served.remove(&prog);
+        let mut b = call_body(prog, pcb, func, 0, mask, areas);
+        b.extend_from_slice(&given.to_be_bytes());
+        b.extend_from_slice(&ALL_SERVED.to_be_bytes());
+        let body = self.expect(op::DLI_CALL_AHEAD, &b, op::DLI_RESULTS)?;
+        let bad = |_| Fail::Refused("a malformed DLI_RESULTS".into());
+        let mut r = Rd::new(&body);
+        let first = parse_result(r.lp().map_err(bad)?)?;
+        let none = r.varint().map_err(bad)?;
+        let kept = none == 0 && r.u8().map_err(bad)? == 1;
+        Ok((first, kept))
+    }
+
+    /// DLI_CALL_GROUP (spec/dli-programs.md 3.7). Never replay a group after an error.
+    pub fn call_group(&mut self, prog: u32, pcb: u16, mask: &[u8], calls: &[super::GroupCall]) -> Result<Vec<Result_>, Fail> {
+        self.group(prog, pcb, mask, calls, false).map(|(r, _)| r)
+    }
+
+    /// DLI_CALL_GROUP_SYNC (3.7, "A group that ends with a commit point"): the group and, when
+    /// every member returned blank, the commit point (as [`Remote::end`] with 2 makes it).
+    /// The results and whether the commit point was made. A loss is as a commit point's: ask
+    /// [`Remote::outcome`], never repeat the group.
+    pub fn call_group_sync(&mut self, prog: u32, pcb: u16, mask: &[u8], calls: &[super::GroupCall]) -> Result<(Vec<Result_>, bool), Fail> {
+        let c = self.conn.as_ref().ok_or_else(|| Fail::Lost("not connected".into()))?;
+        if !c.group_sync {
+            return Err(Fail::Refused("the server did not negotiate dli_call_group=2".into()));
+        }
+        self.group(prog, pcb, mask, calls, true)
+    }
+
+    fn group(&mut self, prog: u32, pcb: u16, mask: &[u8], calls: &[super::GroupCall], sync: bool) -> Result<(Vec<Result_>, bool), Fail> {
+        let c = self.conn.as_ref().ok_or_else(|| Fail::Lost("not connected".into()))?;
+        if !c.call_group {
+            return Err(Fail::Refused("the server did not negotiate dli_call_group".into()));
+        }
+        let max_frame = c.max_frame as usize;
+        let served = self.served.get(&prog).copied().unwrap_or(ALL_SERVED);
+        let mut b = prog.to_be_bytes().to_vec();
+        b.extend_from_slice(&pcb.to_be_bytes());
+        b.extend_from_slice(&served.to_be_bytes());
+        put_lp(&mut b, mask);
+        put_varint(&mut b, calls.len() as u64);
+        for call in calls {
+            b.extend_from_slice(&call.func);
+            put_varint(&mut b, call.areas.len() as u64);
+            for area in &call.areas {
+                put_lp(&mut b, area);
+            }
+            if b.len() + 10 > max_frame {
+                return Err(Fail::Refused("DLI_CALL_GROUP: request exceeds max_frame; use a smaller group".into()));
+            }
+        }
+        let (o, answer) = if sync {
+            // The commit point's number is taken only when the request is sent.
+            let seq = self.next_seq();
+            b.extend_from_slice(&seq.to_be_bytes());
+            (op::DLI_CALL_GROUP_SYNC, op::DLI_GROUP_SYNC_RESULT)
+        } else {
+            (op::DLI_CALL_GROUP, op::DLI_GROUP_RESULT)
+        };
+        let body = self.expect(o, &b, answer)?;
+        self.served.remove(&prog);
+        let bad = |_| Fail::Refused("a malformed DLI_GROUP_RESULT".into());
+        let mut r = Rd::new(&body);
+        let count = r.varint().map_err(bad)? as usize;
+        if count == 0 || count > calls.len() {
+            return Err(bad(()));
+        }
+        let results = (0..count).map(|_| parse_result(r.lp().map_err(bad)?)).collect::<Result<Vec<_>, _>>()?;
+        let committed = if sync { r.u8().map_err(bad)? == 1 } else { false };
+        if r.p != body.len() || (count < calls.len() && results[count - 1].rc == 0) || (committed && (count < calls.len() || results.iter().any(|x| x.rc != 0)))
+        {
+            return Err(bad(()));
+        }
+        Ok((results, committed))
+    }
+
+    /// DLI_CALL_READS (spec/dli-programs.md 3.8): independent GU/GN/GNP calls through distinct
+    /// database PCBs in one request. Each member is the PCB, the function, the PCB's mask and
+    /// the areas; the results come back in member order, the last one the stopping result when
+    /// the program ended abnormally or the server refused a member. Retrievals change no data,
+    /// but a lost connection leaves the PCBs' positions unknown: never repeat it.
+    pub fn call_reads(&mut self, prog: u32, calls: &[super::ReadCall]) -> Result<Vec<Result_>, Fail> {
+        let c = self.conn.as_ref().ok_or_else(|| Fail::Lost("not connected".into()))?;
+        if !c.call_reads {
+            return Err(Fail::Refused("the server did not negotiate dli_call_reads".into()));
+        }
+        let max_frame = c.max_frame as usize;
+        let served = self.served.get(&prog).copied().unwrap_or(ALL_SERVED);
+        let mut b = prog.to_be_bytes().to_vec();
+        b.extend_from_slice(&served.to_be_bytes());
+        put_varint(&mut b, calls.len() as u64);
+        for call in calls {
+            b.extend_from_slice(&(call.pcb as u16).to_be_bytes());
+            b.extend_from_slice(&call.func);
+            put_lp(&mut b, &call.mask);
+            put_varint(&mut b, call.areas.len() as u64);
+            for area in &call.areas {
+                put_lp(&mut b, area);
+            }
+        }
+        if b.len() + 10 > max_frame {
+            return Err(Fail::Refused("DLI_CALL_READS: request exceeds max_frame; use fewer members".into()));
+        }
+        let body = self.expect(op::DLI_CALL_READS, &b, op::DLI_READS_RESULT)?;
+        self.served.remove(&prog);
+        let bad = |_| Fail::Refused("a malformed DLI_READS_RESULT".into());
+        let mut r = Rd::new(&body);
+        let count = r.varint().map_err(bad)? as usize;
+        if count == 0 || count > calls.len() {
+            return Err(bad(()));
+        }
+        let results = (0..count).map(|_| parse_result(r.lp().map_err(bad)?)).collect::<Result<Vec<_>, _>>()?;
+        if r.p != body.len() || (count < calls.len() && results[count - 1].rc != -1 && results[count - 1].rc != -2) {
+            return Err(bad(()));
+        }
+        Ok(results)
     }
 
     /// The program was given only the first `given` results of its last read-ahead: the

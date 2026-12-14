@@ -68,6 +68,8 @@ pub struct Session {
     /// Entries the last SELECT read from the data (the budget's `read`): what a plan that
     /// reads by key keeps small (tests assert it).
     pub last_read: Cell<u64>,
+    /// An operator-granted right; SQL SET cannot change it.
+    pub can_profile: bool,
 }
 
 /// An error with its SQLSTATE: `CODE:message`.
@@ -126,6 +128,20 @@ impl Scope {
             }
         }
         SqlType::Text
+    }
+}
+
+/// The expressions an expression is made of (a subquery's own are not among them).
+fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Col(..) | Expr::Lit(_) | Expr::Param(_) | Expr::Sub(_) | Expr::Exists(_) => vec![],
+        Expr::Bin(_, a, b) | Expr::Like(a, b, ..) => vec![a, b],
+        Expr::Not(a) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::Cast(a, _) | Expr::InSub(a, ..) => vec![a],
+        Expr::In(a, l, _) => std::iter::once(&**a).chain(l.iter()).collect(),
+        Expr::Between(a, b, c, _) => vec![a, b, c],
+        Expr::Func(_, args, ..) => args.iter().collect(),
+        Expr::Case(b, arms, el) => b.iter().map(|x| &**x).chain(arms.iter().flat_map(|(x, y)| [x, y])).chain(el.iter().map(|x| &**x)).collect(),
+        Expr::RowNumber(p, o) => p.iter().chain(o.iter().map(|x| &x.0)).collect(),
     }
 }
 
@@ -279,6 +295,15 @@ struct Ctx<'a> {
 /// The longest LIKE pattern accepted (characters).
 const MAX_LIKE_PATTERN: usize = 4000;
 
+/// The elements of an array in PostgreSQL's text form `{a,b,"c d"}`, without the quotes.
+fn array_elements(t: &str) -> Vec<String> {
+    let inner = t.trim().trim_start_matches('{').trim_end_matches('}');
+    if inner.is_empty() {
+        return vec![];
+    }
+    inner.split(',').map(|x| x.trim().trim_matches('"').to_string()).collect()
+}
+
 /// LIKE: `%` any run, `_` one character, `\` escapes the next. Linear matching without
 /// recursion: on a mismatch, resume after the last `%` one character further on.
 fn like(s: &str, p: &str, ci: bool) -> Result<bool, String> {
@@ -322,6 +347,48 @@ fn like(s: &str, p: &str, ci: bool) -> Result<bool, String> {
     Ok(j == p.len())
 }
 
+/// The type a cast or a typed literal names.
+fn type_by_name(t: &str) -> Option<SqlType> {
+    Some(match t {
+        "int" | "int4" | "integer" => SqlType::Int4,
+        "int2" | "smallint" => SqlType::Int2,
+        "int8" | "bigint" => SqlType::Int8,
+        "numeric" | "decimal" => SqlType::Numeric(0, 0),
+        "float8" | "float4" | "real" | "double" => SqlType::Float8,
+        "bool" | "boolean" => SqlType::Bool,
+        "date" => SqlType::Date,
+        "timestamptz" => SqlType::Timestamptz,
+        "timestamp" => SqlType::Timestamp,
+        "text" | "varchar" | "char" | "bpchar" | "name" | "character" => SqlType::Text,
+        _ => return None,
+    })
+}
+
+/// The type of arithmetic on two typed operands, as PostgreSQL resolves operators
+/// (documentation 10.2 "Operators"): a double precision operand makes double precision, a
+/// numeric one numeric, else the wider integer. A side whose type is not known (a literal
+/// text, a parameter) takes the other's.
+fn promote(a: Option<SqlType>, b: Option<SqlType>) -> Option<SqlType> {
+    let rank = |t: SqlType| match t {
+        SqlType::Int2 => 1,
+        SqlType::Int4 => 2,
+        _ => 3,
+    };
+    match (a, b) {
+        (Some(x), Some(y)) if x.is_numeric() && y.is_numeric() => Some(if x == SqlType::Float8 || y == SqlType::Float8 {
+            SqlType::Float8
+        } else if matches!(x, SqlType::Numeric(..)) || matches!(y, SqlType::Numeric(..)) {
+            SqlType::Numeric(0, 0)
+        } else if rank(x) >= rank(y) {
+            x
+        } else {
+            y
+        }),
+        (Some(x), None) | (None, Some(x)) if x.is_numeric() => Some(x),
+        _ => None,
+    }
+}
+
 fn num(v: &Val) -> Result<Option<Dec>, String> {
     if v.is_null() {
         return Ok(None);
@@ -343,12 +410,31 @@ fn cast(v: Val, ty: &str) -> Result<Val, String> {
     Ok(match ty {
         "int" | "int4" | "integer" | "int8" | "bigint" | "int2" | "smallint" => {
             let d = num(&v)?.unwrap();
-            Val::Int(Dec { m: d.divide(Dec { m: 1, s: 0 }, 0).ok_or("22003:out of range")?.m, s: 0 }.to_i64().ok_or("22003:integer out of range")?)
+            let i = Dec { m: d.divide(Dec { m: 1, s: 0 }, 0).ok_or("22003:out of range")?.m, s: 0 }.to_i64().ok_or("22003:bigint out of range")?;
+            // PostgreSQL 16 documentation, 8.1 "Numeric Types", Table 8.2: the ranges.
+            match ty {
+                "int2" | "smallint" if i16::try_from(i).is_err() => return Err("22003:smallint out of range".into()),
+                "int" | "int4" | "integer" if i32::try_from(i).is_err() => return Err("22003:integer out of range".into()),
+                _ => {}
+            }
+            Val::Int(i)
         }
-        "numeric" | "decimal" | "float8" | "float4" | "real" => Val::Num(num(&v)?.unwrap()),
+        "numeric" | "decimal" => Val::Num(num(&v)?.unwrap()),
+        "float8" | "float4" | "real" | "double" => {
+            Val::Float(v.as_float().ok_or_else(|| format!("22P02:invalid input syntax for type double precision: \"{}\"", v.as_text().unwrap_or_default()))?)
+        }
+        // Dates and timestamps are values written in PostgreSQL's output form (module
+        // `datetime`: the input forms, the errors).
+        "date" => Val::Text(crate::datetime::fmt_date(crate::datetime::parse_date(&v.as_text().unwrap_or_default())?)),
+        "timestamptz" => Val::Text(crate::datetime::fmt_timestamptz(crate::datetime::parse_timestamptz(&v.as_text().unwrap_or_default())?)),
+        "timestamp" => Val::Text(crate::datetime::fmt_timestamp(crate::datetime::parse_timestamp(&v.as_text().unwrap_or_default())?)),
         "text" | "varchar" | "char" | "bpchar" | "name" | "character" => Val::Text(v.as_text().unwrap_or_default()),
         "bool" | "boolean" => Val::Bool(v.truth().ok_or("22P02:invalid input syntax for type boolean")?),
-        "regclass" | "regtype" | "regproc" | "oid" | "regnamespace" => v,
+        "oid" => match &v {
+            Val::Text(t) => Val::Int(t.trim().parse().map_err(|_| format!("22P02:invalid input syntax for type oid: \"{t}\""))?),
+            _ => v,
+        },
+        "regclass" | "regtype" | "regproc" | "regnamespace" => v,
         t => return Err(format!("0A000:casts to {t} are not supported")),
     })
 }
@@ -357,7 +443,7 @@ impl Ctx<'_> {
     fn eval(&self, e: &Expr) -> Result<Val, String> {
         Ok(match e {
             Expr::Lit(v) => v.clone(),
-            Expr::Param(n) => self.params.get(n - 1).cloned().ok_or_else(|| format!("08P01:there is no parameter ${n}"))?,
+            Expr::Param(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned().ok_or_else(|| format!("08P01:there is no parameter ${n}"))?,
             Expr::Col(q, n) => {
                 let (_, slot) = self.sc.resolve(q, n)?;
                 self.row.get(slot).cloned().unwrap_or(Val::Null)
@@ -377,8 +463,9 @@ impl Ctx<'_> {
                     return Ok(Val::Null);
                 }
                 let mut null = false;
-                for x in list {
-                    let x = self.eval(x)?;
+                for xe in list {
+                    let x = self.eval(xe)?;
+                    let (v, x) = if x.is_null() { (v.clone(), x) } else { self.coerce(a, xe, v.clone(), x)? };
                     match v.compare(&x) {
                         Some(Ordering::Equal) => return Ok(Val::Bool(!neg)),
                         None => null = true,
@@ -393,7 +480,12 @@ impl Ctx<'_> {
             },
             Expr::Between(a, lo, hi, neg) => {
                 let v = self.eval(a)?;
-                match (v.compare(&self.eval(lo)?), v.compare(&self.eval(hi)?)) {
+                let bound = |e: &Expr| -> Result<(Val, Val), String> {
+                    let x = self.eval(e)?;
+                    if v.is_null() || x.is_null() { Ok((v.clone(), x)) } else { self.coerce(a, e, v.clone(), x) }
+                };
+                let ((vl, l), (vh, h)) = (bound(lo)?, bound(hi)?);
+                match (vl.compare(&l), vh.compare(&h)) {
                     (Some(x), Some(y)) => Val::Bool((x != Ordering::Less && y != Ordering::Greater) != *neg),
                     _ => Val::Null,
                 }
@@ -495,6 +587,7 @@ impl Ctx<'_> {
         if x.is_null() || y.is_null() {
             return Ok(Val::Null);
         }
+        let (x, y) = if matches!(o, "=" | "<>" | "<" | "<=" | ">" | ">=") { self.coerce(a, b, x, y)? } else { (x, y) };
         let c = || x.compare(&y).ok_or_else(|| format!("42883:cannot compare {} with {}", x.as_text().unwrap_or_default(), y.as_text().unwrap_or_default()));
         Ok(match o {
             "=" => Val::Bool(c()? == Ordering::Equal),
@@ -513,6 +606,9 @@ impl Ctx<'_> {
             }
             _ => {
                 let ints = matches!(x, Val::Int(_)) && matches!(y, Val::Int(_));
+                if let (true, Val::Int(i), Val::Int(j)) = (ints, &x, &y) {
+                    return self.int_arith(o, *i, *j, a, b);
+                }
                 let (p, q) = (num(&x)?.unwrap(), num(&y)?.unwrap());
                 let r = match o {
                     "+" => p.plus(q),
@@ -531,6 +627,48 @@ impl Ctx<'_> {
                 };
                 int_or_num(r.ok_or("22003:numeric value out of range")?, ints)
             }
+        })
+    }
+
+    /// Integer arithmetic in the width PostgreSQL gives the operands' types: an overflow is
+    /// 22003 (numeric_value_out_of_range) naming the type, never a wider value.
+    fn int_arith(&self, o: &str, i: i64, j: i64, a: &Expr, b: &Expr) -> Result<Val, String> {
+        let r = match o {
+            "+" => i.checked_add(j),
+            "-" => i.checked_sub(j),
+            "*" => i.checked_mul(j),
+            "/" | "%" if j == 0 => return Err("22012:division by zero".into()),
+            "/" => i.checked_div(j),
+            "%" => i.checked_rem(j),
+            _ => return Err(format!("42883:operator {o} is not supported")),
+        };
+        let r = match promote(self.sty(a), self.sty(b)) {
+            Some(SqlType::Int2) => r.filter(|v| i16::try_from(*v).is_ok()).ok_or("22003:smallint out of range")?,
+            Some(SqlType::Int4) => r.filter(|v| i32::try_from(*v).is_ok()).ok_or("22003:integer out of range")?,
+            _ => r.ok_or("22003:bigint out of range")?,
+        };
+        Ok(Val::Int(r))
+    }
+
+    fn sty(&self, e: &Expr) -> Option<SqlType> {
+        self.session.static_type(e, self.sc)
+    }
+
+    /// A text literal or parameter compared with a date or timestamp is read as that type
+    /// before the comparison (PostgreSQL 16 documentation, 10.2 "Operators": an unknown-type
+    /// literal takes the other operand's type); a date against a timestamp compares as
+    /// timestamps. A text that does not read as the type is 22007 or 22008.
+    fn coerce(&self, a: &Expr, b: &Expr, x: Val, y: Val) -> Result<(Val, Val), String> {
+        let (ta, tb) = (self.sty(a), self.sty(b));
+        let unknown = |e: &Expr, v: &Val| matches!(e, Expr::Lit(_) | Expr::Param(_)) && matches!(v, Val::Text(_));
+        Ok(match (ta, tb) {
+            (Some(t), _) if t.is_temporal() && unknown(b, &y) => (x, cast(y, t.typname())?),
+            (_, Some(t)) if t.is_temporal() && unknown(a, &x) => (cast(x, t.typname())?, y),
+            (Some(s), Some(t)) if s.is_temporal() && t.is_temporal() && s != t => {
+                let to = if s == SqlType::Timestamptz || t == SqlType::Timestamptz { "timestamptz" } else { "timestamp" };
+                (cast(x, to)?, cast(y, to)?)
+            }
+            _ => (x, y),
         })
     }
 
@@ -677,6 +815,49 @@ impl Ctx<'_> {
             "current_setting" => Val::Text(s.show(&text(0).unwrap_or_default())?),
             "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => Val::Bool(true),
             "pg_get_userbyid" => Val::Text("oliviadb".into()),
+            // 9.4 "String Functions and Operators": replace(string, from, to).
+            "replace" => match a.as_slice() {
+                [Val::Text(t), Val::Text(f), Val::Text(r)] if !f.is_empty() => Val::Text(t.replace(f.as_str(), r)),
+                [Val::Text(t), Val::Text(_), Val::Text(_)] => Val::Text(t.clone()),
+                _ => Val::Null,
+            },
+            // PostgreSQL 16 documentation, 9.27 "System Information Functions": the schemas
+            // searched, with the implicit pg_catalog first when asked for (true).
+            "current_schemas" => {
+                let mut v: Vec<String> = if a.first().and_then(Val::truth).unwrap_or(false) { vec!["pg_catalog".into()] } else { vec![] };
+                v.extend(s.search_path());
+                Val::Text(format!("{{{}}}", v.join(",")))
+            }
+            // 8.15.3 "Accessing Arrays": `array[n]` counts from 1; outside the bounds is NULL.
+            "__subscript" => match (&a[0], a[1].as_dec().and_then(Dec::to_i64)) {
+                (Val::Text(t), Some(n)) if n >= 1 => array_elements(t).into_iter().nth(n as usize - 1).map_or(Val::Null, Val::Text),
+                _ => Val::Null,
+            },
+            // 9.19 "Array Functions": array_to_string(NULL, ...) is NULL.
+            "array_to_string" => match (&a[0], a.get(1)) {
+                (Val::Text(t), Some(sep)) => Val::Text(array_elements(t).join(&sep.as_text().unwrap_or_default())),
+                _ => Val::Null,
+            },
+            // 9.19 "Array Functions", array_length(anyarray, int): the length of the requested
+            // dimension, "NULL instead of 0 for empty or missing array dimensions". Arrays here
+            // have one dimension.
+            "array_length" => match (&a[0], a.get(1).and_then(|v| v.as_dec()).and_then(Dec::to_i64)) {
+                (Val::Text(t), Some(1)) => match array_elements(t).len() {
+                    0 => Val::Null,
+                    n => Val::Num(Dec { m: n as i128, s: 0 }),
+                },
+                _ => Val::Null,
+            },
+            // 9.27: pg_encoding_to_char(6) is UTF8 (the projection's only encoding).
+            "pg_encoding_to_char" => match a.first().and_then(|v| v.as_dec()).and_then(Dec::to_i64) {
+                Some(6) => Val::Text("UTF8".into()),
+                Some(0) => Val::Text("SQL_ASCII".into()),
+                _ => Val::Text(String::new()),
+            },
+            // The projection has no functions of its own: pg_proc is empty, so these are never
+            // reached for a row; they exist for clients that name them.
+            "pg_get_function_result" | "pg_get_function_arguments" => Val::Null,
+            "pg_function_is_visible" => Val::Bool(true),
             "pg_get_indexdef" | "pg_get_constraintdef" => match a.first().and_then(|v| v.as_dec()).and_then(Dec::to_i64) {
                 Some(oid) if name == "pg_get_indexdef" => crate::pgcat::indexdef(s, oid as u32).map_or(Val::Null, Val::Text),
                 Some(oid) => crate::pgcat::constraintdef(s, oid as u32).map_or(Val::Null, Val::Text),
@@ -686,6 +867,25 @@ impl Ctx<'_> {
             "format_type" => match (a.first().and_then(|v| v.as_dec()).and_then(Dec::to_i64), a.get(1).and_then(|v| v.as_dec()).and_then(Dec::to_i64)) {
                 (Some(oid), m) => Val::Text(crate::pgcat::format_type(oid as u32, m.unwrap_or(-1) as i32)),
                 _ => Val::Null,
+            },
+            "date_trunc" => match a.as_slice() {
+                [Val::Null, _] | [_, Val::Null] => Val::Null,
+                [f, t] => {
+                    let us = crate::datetime::parse_timestamptz(&t.as_text().unwrap_or_default())?;
+                    Val::Text(crate::datetime::fmt_timestamptz(crate::datetime::trunc(&f.as_text().unwrap_or_default().to_lowercase(), us)?))
+                }
+                _ => return Err("0A000:date_trunc(field, timestamp) is supported; the time zone argument is not".into()),
+            },
+            "extract" | "date_part" => match a.as_slice() {
+                [Val::Null, _] | [_, Val::Null] => Val::Null,
+                [f, t] => {
+                    let us = crate::datetime::parse_timestamptz(&t.as_text().unwrap_or_default())?;
+                    let (m, sc) = crate::datetime::extract(&f.as_text().unwrap_or_default().to_lowercase(), us)?;
+                    let d = Dec { m, s: sc };
+                    // extract returns numeric, date_part double precision (PostgreSQL 16, 9.9.1).
+                    if name == "extract" { Val::Num(d) } else { Val::Float(d.to_f64()) }
+                }
+                _ => return Err(format!("42883:{name}(field, timestamp) takes two arguments")),
             },
             "now" | "current_timestamp" | "localtimestamp" | "statement_timestamp" | "transaction_timestamp" => Val::Text(now_text()),
             "current_date" => Val::Text(now_text()[..10].to_string()),
@@ -827,6 +1027,7 @@ impl Session {
             in_txn: false,
             failed: false,
             last_read: Cell::new(0),
+            can_profile: false,
         }
     }
 
@@ -837,7 +1038,7 @@ impl Session {
 
     /// Parse a statement as this session takes it (writes when its source takes them).
     pub fn parse(&self, q: &str) -> Result<Stmt, String> {
-        crate::sql::parse_writes(q, self.writes())
+        crate::sql::parse_writes(&crate::pgcat::normalize(q), self.writes())
     }
 
     /// The transaction status of ReadyForQuery: idle, in a block, or in a failed block.
@@ -1003,8 +1204,18 @@ impl Session {
                 let v = self.show(name)?;
                 Ok(Outcome::Rows(ResultSet { cols: vec![(name.to_ascii_lowercase(), SqlType::Text)], rows: vec![vec![Val::Text(v)]], tag: "SHOW".into() }))
             }
-            Stmt::Explain(s) => {
-                let lines = self.explain(s, params)?;
+            Stmt::Explain { select: s, analyze } => {
+                let mut lines = self.explain(s, params)?;
+                if *analyze {
+                    self.data.begin(self.as_of(s)?.is_some())?;
+                    let (result, stats) = oliviadb_observe::profile(|| self.select(s, params));
+                    lines.push(format!("Actual output rows: {}", result?.rows.len()));
+                    lines.push(format!("Entries examined: {}", self.last_read.get()));
+                    lines.push(format!("Storage reads: {}; bytes: {}", stats.reads, stats.bytes));
+                    for phase in oliviadb_observe::PHASES {
+                        lines.push(format!("{}: {} ns", phase.name(), stats.nanos(phase)));
+                    }
+                }
                 Ok(Outcome::Rows(ResultSet {
                     cols: vec![("QUERY PLAN".into(), SqlType::Text)],
                     rows: lines.into_iter().map(|l| vec![Val::Text(l)]).collect(),
@@ -1025,7 +1236,7 @@ impl Session {
 
     /// The base table a write names.
     fn write_table(&self, schema: &Option<String>, name: &str) -> Result<Table, String> {
-        let fi = FromItem { schema: schema.clone(), name: name.to_string(), alias: None, join: None, sub: None };
+        let fi = FromItem { schema: schema.clone(), name: name.to_string(), alias: None, join: None, sub: None, values: None };
         match self.find_table(&fi)? {
             Some(i) => Ok(self.tables[i].clone()),
             None => Err(format!("42P01:relation \"{}{name}\" does not exist", schema.as_ref().map(|s| format!("{s}.")).unwrap_or_default())),
@@ -1037,7 +1248,7 @@ impl Session {
     }
 
     fn plain_select(items: Vec<Item>, from: Vec<FromItem>, where_: Option<Expr>) -> Select {
-        Select { distinct: false, items, from, where_, group_by: vec![], having: None, order: vec![], limit: None, offset: None, as_of: None }
+        Select { distinct: false, items, from, where_, group_by: vec![], having: None, order: vec![], nulls: vec![], limit: None, offset: None, as_of: None }
     }
 
     /// INSERT ... VALUES: each row an ISRT (docs/sql.md, "Writes as DL/I calls").
@@ -1084,7 +1295,14 @@ impl Session {
         let a = alias.clone().unwrap_or_else(|| t.name.clone());
         let mut items: Vec<Item> = t.columns.iter().map(|c| Item::Expr(Expr::Col(Some(a.clone()), c.name.clone()), None)).collect();
         items.extend(extra.into_iter().map(|e| Item::Expr(e, None)));
-        let from = vec![FromItem { schema: schema.clone().or_else(|| Some(t.schema.clone())), name: t.name.clone(), alias: Some(a), join: None, sub: None }];
+        let from = vec![FromItem {
+            schema: schema.clone().or_else(|| Some(t.schema.clone())),
+            name: t.name.clone(),
+            alias: Some(a),
+            join: None,
+            sub: None,
+            values: None,
+        }];
         let sel = Self::plain_select(items, from, where_.clone());
         // Checks per statement, as for a SELECT; whether it reads an older version.
         self.data.begin(self.as_of(&sel)?.is_some())?;
@@ -1161,7 +1379,18 @@ impl Session {
             if srcs.iter().any(|b: &Bound| b.qual == qual) {
                 return Err(format!("42712:table name \"{qual}\" specified more than once"));
             }
-            let (source, cols) = if let Some(q) = &fi.sub {
+            let (source, cols) = if let Some((vrows, names)) = &fi.values {
+                let none = Scope { srcs: vec![], width: 0 };
+                let c = Ctx { sc: &none, row: &[], group: None, params, session: self };
+                let mut rows = vec![];
+                for r in vrows {
+                    rows.push(r.iter().map(|e| c.eval(e)).collect::<Result<Vec<_>, _>>()?);
+                }
+                // A column's type is that of its first row's expression.
+                let cols: Vec<(String, SqlType)> =
+                    names.iter().enumerate().map(|(k, n)| (n.clone(), self.static_type(&vrows[0][k], &none).unwrap_or(SqlType::Text))).collect();
+                (Source::Virtual((cols.clone(), rows)), cols)
+            } else if let Some(q) = &fi.sub {
                 let rs = self.select(q, params)?;
                 let cols = rs.cols.clone();
                 (Source::Virtual((rs.cols, rs.rows)), cols)
@@ -1252,6 +1481,37 @@ impl Session {
         Ok(out)
     }
 
+    /// An `IN (...)` condition on a key column of user table source `i` that no equality
+    /// already fixes, and whose list depends only on earlier sources: the column's slot and
+    /// the list. The data are then read by one lookup per value (a statement with `IN` over
+    /// a key is the union of its `=` lookups: PostgreSQL 16 documentation, 9.25.1 `IN`).
+    fn in_list<'e>(&self, sc: &Scope, i: usize, t: &Table, keys: &HashMap<usize, Expr>, conds: &'e [Expr]) -> Option<(usize, &'e [Expr])> {
+        for c in conds {
+            let Expr::In(a, list, false) = c else { continue };
+            let Expr::Col(q, n) = &**a else { continue };
+            let Ok((si, slot)) = sc.resolve(q, n) else { continue };
+            let col = slot.checked_sub(sc.srcs[i].offset)?;
+            if si != i || keys.contains_key(&col) || !t.columns[col].plain() || !(0..t.path.len()).any(|l| t.key_cols(l).contains(&col)) {
+                continue;
+            }
+            let mut r = vec![];
+            if !(list.iter().all(|e| refs(e, sc, &mut r).is_ok() && !has_agg(e)) && r.iter().all(|&x| x < i)) {
+                continue;
+            }
+            // Only when a value fixes one more level of the key than the conditions do
+            // (a part of a composite key does not: the table would be scanned once per value).
+            let levels = |ks: &HashMap<usize, Expr>| {
+                self.fixed(t, ks, &mut |_| Ok(Val::Int(1))).ok().flatten().map_or(0, |f| f.iter().filter(|x| x.key.is_some()).count())
+            };
+            let mut with = keys.clone();
+            with.insert(col, Expr::Lit(Val::Int(1)));
+            if levels(&with) > levels(keys) {
+                return Some((col, list));
+            }
+        }
+        None
+    }
+
     /// The fixed key prefix of a table for key expressions (values evaluated by `val`).
     fn fixed(&self, t: &Table, keys: &HashMap<usize, Expr>, val: &mut dyn FnMut(&Expr) -> Result<Val, String>) -> Result<Option<Vec<Fixed>>, String> {
         let mut out = vec![];
@@ -1328,18 +1588,42 @@ impl Session {
         if !t.columns[kc].plain() || !ordered_type(&t.columns[kc].ty) {
             return h;
         }
+        // The bounds the conditions give the key column, as (below?, the other side,
+        // inclusive): `col > x`, `col >= x`, `x < col`, `x <= col` bound it from below;
+        // `col < x`, `col <= x`, `x > col`, `x >= col` from above; `col BETWEEN x AND y` is
+        // `col >= x AND col <= y` (PostgreSQL 16 documentation, 9.2 "Comparison Functions and
+        // Operators").
+        let mut bounds: Vec<(bool, &Expr, bool)> = vec![];
+        let is_key = |e: &Expr| match e {
+            Expr::Col(q, n) => sc.resolve(q, n).is_ok_and(|(si, slot)| si == i && slot - sc.srcs[i].offset == kc),
+            _ => false,
+        };
         for c in conds {
-            let Expr::Bin(o, a, b) = c else { continue };
-            let (col, other, inclusive) = match (o.as_str(), &**a, &**b) {
-                (">", Expr::Col(..), _) => (&**a, &**b, false),
-                (">=", Expr::Col(..), _) => (&**a, &**b, true),
-                ("<", _, Expr::Col(..)) => (&**b, &**a, false),
-                ("<=", _, Expr::Col(..)) => (&**b, &**a, true),
-                _ => continue,
-            };
-            let Expr::Col(q, n) = col else { continue };
-            let Ok((si, slot)) = sc.resolve(q, n) else { continue };
-            if si != i || slot - sc.srcs[i].offset != kc {
+            match c {
+                Expr::Bin(o, a, b) => {
+                    let (below, other, inclusive) = match (o.as_str(), is_key(a), is_key(b)) {
+                        (">", true, _) => (true, &**b, false),
+                        (">=", true, _) => (true, &**b, true),
+                        ("<", _, true) => (true, &**a, false),
+                        ("<=", _, true) => (true, &**a, true),
+                        ("<", true, _) => (false, &**b, false),
+                        ("<=", true, _) => (false, &**b, true),
+                        (">", _, true) => (false, &**a, false),
+                        (">=", _, true) => (false, &**a, true),
+                        _ => continue,
+                    };
+                    bounds.push((below, other, inclusive));
+                }
+                Expr::Between(a, lo, hi, false) if is_key(a) => {
+                    bounds.push((true, &**lo, true));
+                    bounds.push((false, &**hi, true));
+                }
+                _ => {}
+            }
+        }
+        for (below, other, inclusive) in bounds {
+            let slot = if below { &mut h.lower } else { &mut h.upper };
+            if slot.is_some() {
                 continue;
             }
             let mut r = vec![];
@@ -1350,8 +1634,7 @@ impl Session {
                 && !v.is_null()
                 && let Some(text) = v.as_text()
             {
-                h.lower = Some(Lower { col: kc, text, inclusive });
-                break;
+                *slot = Some(Lower { col: kc, text, inclusive });
             }
         }
         h
@@ -1360,15 +1643,21 @@ impl Session {
     /// Whether a one-table statement's ORDER BY is the order its rows come in from a data
     /// source that reads in key order: ascending key columns (text, integers), from the
     /// first one that no equality fixes, in the order of the key. Its first rows are then
-    /// the first rows read.
-    fn ordered_by_key(&self, s: &Select, sc: &Scope, post: &[Vec<Expr>]) -> bool {
-        let [b] = &sc.srcs[..] else { return false };
-        let Source::User(ti) = &b.source else { return false };
+    /// the first rows read. `Some(true)`: all of them descending, and the data reads the
+    /// table backwards ([`Data::key_reverse`]): the first rows are the first rows read
+    /// backwards.
+    fn ordered_by_key(&self, s: &Select, sc: &Scope, post: &[Vec<Expr>]) -> Option<bool> {
+        let [b] = &sc.srcs[..] else { return None };
+        let Source::User(ti) = &b.source else { return None };
         let t = &self.tables[*ti];
-        if !self.data.key_ordered() || s.order.is_empty() || t.kind != TableKind::Base {
-            return false;
+        if !self.data.key_ordered_table(t) || s.order.is_empty() || t.kind != TableKind::Base {
+            return None;
         }
-        let Ok(keys) = self.key_exprs(sc, 0, &post[0]) else { return false };
+        let keys = self.key_exprs(sc, 0, &post[0]).ok()?;
+        // An IN list reads its values one lookup at a time, in the list's order.
+        if self.in_list(sc, 0, t, &keys, &post[0]).is_some() {
+            return None;
+        }
         // The key columns in key order; a level whose key a column does not show ends it.
         let mut seq: Vec<usize> = vec![];
         for lvl in 0..t.path.len() {
@@ -1379,17 +1668,20 @@ impl Session {
             seq.extend(cols);
         }
         let mut want = vec![];
+        let descending = s.order.first().is_some_and(|o| o.1);
         for (e, desc) in &s.order {
-            let Expr::Col(q, n) = e else { return false };
-            let Ok((0, slot)) = sc.resolve(q, n) else { return false };
-            if *desc {
-                return false;
+            let Expr::Col(q, n) = e else { return None };
+            let Ok((0, slot)) = sc.resolve(q, n) else { return None };
+            // Every column the same way: a mix is neither the key's order nor its reverse.
+            if *desc != descending {
+                return None;
             }
             want.push(slot - b.offset);
         }
         let skip = seq.iter().take_while(|c| keys.contains_key(c) && !want.contains(c)).count();
         let rest = &seq[skip..];
-        want.len() <= rest.len() && rest[..want.len()] == want[..] && want.iter().all(|&c| t.columns[c].plain() && ordered_type(&t.columns[c].ty))
+        let ok = want.len() <= rest.len() && rest[..want.len()] == want[..] && want.iter().all(|&c| t.columns[c].plain() && ordered_type(&t.columns[c].ty));
+        (ok && (!descending || self.data.key_reverse(t))).then_some(descending)
     }
 
     fn budget(&self) -> Budget {
@@ -1398,7 +1690,13 @@ impl Session {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let by = match (self.limits.timeout_ms, set) {
+            (Some(a), Some(b)) if b <= a => "the session's statement_timeout",
+            (None, Some(_)) => "the session's statement_timeout",
+            _ => "the user's timeout_ms limit",
+        };
         Budget {
+            timeout_by: by,
             deadline: ms.map(|m| Instant::now() + Duration::from_millis(m)),
             scan_limit: self.limits.scan_rows,
             scanned: Cell::new(0),
@@ -1418,6 +1716,7 @@ impl Session {
         versions: &[u64],
         params: &[Val],
         stop: Option<usize>,
+        reverse: bool,
         budget: &Budget,
     ) -> Result<Vec<Vec<Val>>, String> {
         let mut out = vec![];
@@ -1432,7 +1731,7 @@ impl Session {
             out.push(row);
             return Ok(out);
         }
-        let mut lv = Levels { s: self, sc, on, post, versions, params, stop, budget, out: &mut out };
+        let mut lv = Levels { s: self, sc, on, post, versions, params, stop, reverse, budget, out: &mut out };
         lv.level(0, &mut row)?;
         Ok(out)
     }
@@ -1502,8 +1801,91 @@ impl Session {
         })())
     }
 
+    /// Column names of `e` against the scopes (innermost first): a name no scope has is
+    /// 42703, found when the statement is planned, as PostgreSQL does, not when a row is
+    /// evaluated (PostgreSQL 16 documentation, Appendix A, 42703 undefined_column; 4.2.1
+    /// "Column References"). `aliases` are the select list's names, which GROUP BY and
+    /// ORDER BY may use bare. A subquery without derived tables is checked with its outer
+    /// scopes; one with derived tables is checked when it runs.
+    fn check_columns(&self, e: &Expr, scopes: &[&Scope], aliases: &[String], params: &[Val]) -> Result<(), String> {
+        match e {
+            Expr::Col(q, n) => {
+                let mut first = None;
+                for sc in scopes {
+                    match sc.resolve(q, n) {
+                        Ok(_) => return Ok(()),
+                        Err(m) if m.starts_with("42702") => return Err(m),
+                        Err(m) => {
+                            first.get_or_insert(m);
+                        }
+                    }
+                }
+                if q.is_none() && aliases.iter().any(|a| a == n) {
+                    return Ok(());
+                }
+                return Err(first.unwrap_or_else(|| format!("42703:column \"{n}\" does not exist")));
+            }
+            Expr::Sub(q) | Expr::Exists(q) | Expr::InSub(_, q, _) => {
+                if let Expr::InSub(a, ..) = e {
+                    self.check_columns(a, scopes, aliases, params)?;
+                }
+                self.check_select(q, scopes, params)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        for c in children(e) {
+            self.check_columns(c, scopes, aliases, params)?;
+        }
+        Ok(())
+    }
+
+    fn check_select(&self, s: &Select, outer: &[&Scope], params: &[Val]) -> Result<(), String> {
+        if s.from.iter().any(|f| f.sub.is_some()) {
+            return Ok(());
+        }
+        let sc = self.bind(s, params)?;
+        let mut scopes: Vec<&Scope> = vec![&sc];
+        scopes.extend(outer);
+        self.check_select_in(s, &scopes, params)
+    }
+
+    fn check_select_in(&self, s: &Select, scopes: &[&Scope], params: &[Val]) -> Result<(), String> {
+        let mut aliases = vec![];
+        for it in &s.items {
+            if let Item::Expr(e, a) = it {
+                aliases.push(a.clone().unwrap_or_else(|| default_name(e)));
+            }
+        }
+        for it in &s.items {
+            match it {
+                Item::Expr(e, _) => self.check_columns(e, scopes, &[], params)?,
+                Item::Star(Some(q)) if !scopes[0].srcs.iter().any(|b| b.qual == *q) => {
+                    return Err(format!("42P01:missing FROM-clause entry for table \"{q}\""));
+                }
+                Item::Star(_) => {}
+            }
+        }
+        for e in s.where_.iter().chain(s.having.iter()) {
+            self.check_columns(e, scopes, &[], params)?;
+        }
+        for e in s.group_by.iter().chain(s.order.iter().map(|o| &o.0)) {
+            if matches!(e, Expr::Lit(Val::Int(_))) {
+                continue;
+            }
+            self.check_columns(e, scopes, &aliases, params)?;
+        }
+        for fi in &s.from {
+            if let Some((_, Some(on))) = &fi.join {
+                self.check_columns(on, scopes, &[], params)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn select(&self, s: &Select, params: &[Val]) -> Result<ResultSet, String> {
         let sc = self.bind(s, params)?;
+        self.check_select_in(s, &[&sc], params)?;
         let (on, post) = self.place(s, &sc)?;
         let (versions, _) = self.versions(s, &sc)?;
         let budget = self.budget();
@@ -1551,10 +1933,141 @@ impl Session {
             }
         };
         let (limit, offset) = (lim(&s.limit)?, lim(&s.offset)?.unwrap_or(0));
-        let first_rows = !aggregate && !s.distinct && (s.order.is_empty() || self.ordered_by_key(s, &sc, &post));
+        let by_key = if s.order.is_empty() { Some(false) } else { self.ordered_by_key(s, &sc, &post) };
+        let first_rows = !aggregate && !s.distinct && by_key.is_some();
         let stop = if first_rows { limit.map(|l| l + offset) } else { None };
-        let rows = if stop == Some(0) { vec![] } else { self.rows(&sc, &on, &post, &versions, params, stop, &budget)? };
+        // Backwards only when the first rows are all that is read: without a limit the
+        // rows are sorted as any others.
+        let reverse = first_rows && stop.is_some() && by_key == Some(true);
+        let rows = if stop == Some(0) { vec![] } else { self.rows(&sc, &on, &post, &versions, params, stop, reverse, &budget)? };
         self.last_read.set(budget.read.get());
+        let has_window = out_exprs.iter().any(|(_, e)| matches!(e, Expr::RowNumber(..)));
+        // Fast path for non-aggregate, non-window SELECT without HAVING (including point
+        // lookups, keyset pages, and simple scans): avoids single-row group Vec allocations,
+        // per-cell Scope::resolve calls, per-cell Val clones, and redundant sorting when the
+        // data source already returned rows in ORDER BY order.
+        if !aggregate && !has_window && s.having.is_none() {
+            enum OutCol<'a> {
+                Slot(usize),
+                Expr(&'a Expr),
+            }
+            let mut plan: Vec<OutCol<'_>> = Vec::with_capacity(out_exprs.len());
+            let mut all_slots = true;
+            let mut slot_uses = vec![0usize; sc.width];
+            for (_, e) in &out_exprs {
+                if let Expr::Col(q, n) = e
+                    && let Ok((_, slot)) = sc.resolve(q, n)
+                {
+                    if slot < slot_uses.len() {
+                        slot_uses[slot] += 1;
+                    }
+                    plan.push(OutCol::Slot(slot));
+                } else {
+                    all_slots = false;
+                    plan.push(OutCol::Expr(e));
+                }
+            }
+            let already_sorted = s.order.is_empty() || (!s.distinct && first_rows && (by_key == Some(false) || reverse) && s.nulls.iter().all(|n| n.is_none()));
+            let out_rows: Vec<Vec<Val>> = if already_sorted && !s.distinct {
+                let unique_slots = all_slots && slot_uses.iter().all(|&u| u <= 1);
+                let identity = unique_slots && plan.len() == sc.width && plan.iter().enumerate().all(|(j, p)| matches!(p, OutCol::Slot(slot) if *slot == j));
+                let slice = rows.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX));
+                if identity {
+                    slice.collect()
+                } else if unique_slots {
+                    let mut out = Vec::with_capacity(slice.size_hint().0);
+                    for mut r in slice {
+                        let mut vals = Vec::with_capacity(plan.len());
+                        for p in &plan {
+                            if let OutCol::Slot(slot) = *p {
+                                vals.push(r.get_mut(slot).map(|v| std::mem::replace(v, Val::Null)).unwrap_or(Val::Null));
+                            }
+                        }
+                        out.push(vals);
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(slice.size_hint().0);
+                    for r in slice {
+                        let c = Ctx { sc: &sc, row: &r, group: None, params, session: self };
+                        let mut vals = Vec::with_capacity(plan.len());
+                        for p in &plan {
+                            match *p {
+                                OutCol::Slot(slot) => vals.push(r.get(slot).cloned().unwrap_or(Val::Null)),
+                                OutCol::Expr(e) => vals.push(c.eval(e)?),
+                            }
+                        }
+                        out.push(vals);
+                    }
+                    out
+                }
+            } else {
+                let mut result: Vec<(Vec<Val>, Vec<Val>)> = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let c = Ctx { sc: &sc, row: r, group: None, params, session: self };
+                    let mut vals = Vec::with_capacity(plan.len());
+                    for p in &plan {
+                        match *p {
+                            OutCol::Slot(slot) => vals.push(r.get(slot).cloned().unwrap_or(Val::Null)),
+                            OutCol::Expr(e) => vals.push(c.eval(e)?),
+                        }
+                    }
+                    let mut keys = Vec::with_capacity(s.order.len());
+                    for (e, _) in &s.order {
+                        keys.push(match e {
+                            Expr::Lit(Val::Int(n)) => {
+                                vals.get((*n as usize).wrapping_sub(1)).cloned().ok_or_else(|| format!("42P10:ORDER BY position {n} is not in select list"))?
+                            }
+                            Expr::Col(None, n) if out_exprs.iter().any(|(a, _)| a == n) && sc.resolve(&None, n).is_err() => {
+                                vals[out_exprs.iter().position(|(a, _)| a == n).unwrap()].clone()
+                            }
+                            e => c.eval(e)?,
+                        });
+                    }
+                    result.push((vals, keys));
+                }
+                if s.distinct {
+                    let mut seen = std::collections::HashSet::new();
+                    result.retain(|(v, _)| seen.insert(format!("{v:?}")));
+                }
+                if !s.order.is_empty() && !already_sorted {
+                    result.sort_by(|a, b| {
+                        for (i, (_, desc)) in s.order.iter().enumerate() {
+                            let o = a.1[i].sort_cmp(&b.1[i]);
+                            let o = match (s.nulls.get(i).copied().flatten(), a.1[i].is_null() != b.1[i].is_null()) {
+                                (Some(first), true) => {
+                                    if a.1[i].is_null() == first {
+                                        Ordering::Less
+                                    } else {
+                                        Ordering::Greater
+                                    }
+                                }
+                                _ if *desc => o.reverse(),
+                                _ => o,
+                            };
+                            if o != Ordering::Equal {
+                                return o;
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
+                result.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).map(|r| r.0).collect()
+            };
+            let cols: Vec<(String, SqlType)> = out_exprs
+                .iter()
+                .enumerate()
+                .map(|(j, (n, e))| {
+                    let ty = match plan[j] {
+                        OutCol::Slot(slot) => sc.ty(slot),
+                        OutCol::Expr(_) => self.type_of(e, &sc, &out_rows, j),
+                    };
+                    (n.clone(), ty)
+                })
+                .collect();
+            let n = out_rows.len();
+            return Ok(ResultSet { cols, rows: out_rows, tag: format!("SELECT {n}") });
+        }
         // Groups: every row its own, or by the GROUP BY values.
         let groups: Vec<Vec<Vec<Val>>> = if aggregate {
             let mut g: Vec<(Vec<Val>, Vec<Vec<Val>>)> = vec![];
@@ -1659,7 +2172,18 @@ impl Session {
             result.sort_by(|a, b| {
                 for (i, (_, desc)) in s.order.iter().enumerate() {
                     let o = a.1[i].sort_cmp(&b.1[i]);
-                    let o = if *desc { o.reverse() } else { o };
+                    let o = match (s.nulls.get(i).copied().flatten(), a.1[i].is_null() != b.1[i].is_null()) {
+                        // NULLS FIRST or LAST said where the NULLs go, whatever the direction.
+                        (Some(first), true) => {
+                            if a.1[i].is_null() == first {
+                                Ordering::Less
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        _ if *desc => o.reverse(),
+                        _ => o,
+                    };
                     if o != Ordering::Equal {
                         return o;
                     }
@@ -1668,8 +2192,7 @@ impl Session {
             });
         }
         let rows: Vec<Vec<Val>> = result.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).map(|r| r.0).collect();
-        let cols: Vec<(String, SqlType)> =
-            out_exprs.iter().map(|(n, e)| (n.clone(), self.type_of(e, &sc, &rows, out_exprs.iter().position(|x| x.0 == *n).unwrap_or(0)))).collect();
+        let cols: Vec<(String, SqlType)> = out_exprs.iter().enumerate().map(|(j, (n, e))| (n.clone(), self.type_of(e, &sc, &rows, j))).collect();
         let n = rows.len();
         Ok(ResultSet { cols, rows, tag: format!("SELECT {n}") })
     }
@@ -1685,38 +2208,155 @@ impl Session {
         }
     }
 
-    fn type_of(&self, e: &Expr, sc: &Scope, rows: &[Vec<Val>], col: usize) -> SqlType {
-        match e {
-            Expr::Col(q, n) => sc.resolve(q, n).map(|(_, slot)| sc.ty(slot)).unwrap_or(SqlType::Text),
-            Expr::Func(n, args, ..) => match n.as_str() {
-                "count" | "pg_backend_pid" | "oliviadb_version" | "oliviadb_position" => SqlType::Int8,
-                "length" | "char_length" | "octet_length" | "character_length" => SqlType::Int4,
-                "sum" | "avg" | "round" => SqlType::Numeric(0, 0),
-                "cosine_distance" => SqlType::Float8,
-                "min" | "max" | "coalesce" | "abs" | "nullif" => args.first().map_or(SqlType::Text, |a| self.type_of(a, sc, rows, col)),
-                "bool_and" | "bool_or" | "every" | "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => SqlType::Bool,
-                _ => SqlType::Text,
+    /// The types PostgreSQL gives the parameters of a SELECT that compare with a column (`col = $1`,
+    /// `col BETWEEN $1 AND $2`, `col IN ($1, ...)`) and that the client left unspecified (0):
+    /// Describe announces them and a client sends the value in that type, in binary for
+    /// numeric, date and timestamptz (PostgreSQL 16 documentation, 10.2 "Operators" and the
+    /// protocol's "Parse": a parameter with no type is inferred). A column of a character
+    /// type gives text, `LIMIT`/`OFFSET` bigint.
+    pub fn infer_param_types(&self, st: &Stmt, types: &mut [u32]) {
+        let Stmt::Select(s) = st else { return };
+        if s.from.iter().any(|f| f.sub.is_some()) {
+            return;
+        }
+        let Ok(sc) = self.bind(s, &[]) else { return };
+        let oid_of = |t: SqlType| match t {
+            SqlType::Varchar(_) => 25,
+            t => t.oid(),
+        };
+        let mut set = |p: &Expr, other: &Expr, types: &mut [u32]| {
+            if let (Expr::Param(n), Some(t)) = (p, self.static_type(other, &sc))
+                && let Some(slot) = n.checked_sub(1).and_then(|i| types.get_mut(i))
+                && *slot == 0
+            {
+                *slot = oid_of(t);
+            }
+        };
+        fn walk(e: &Expr, set: &mut dyn FnMut(&Expr, &Expr, &mut [u32]), types: &mut [u32]) {
+            match e {
+                Expr::Bin(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=") => {
+                    set(a, b, types);
+                    set(b, a, types);
+                }
+                Expr::Between(a, lo, hi, _) => {
+                    set(lo, a, types);
+                    set(hi, a, types);
+                }
+                Expr::In(a, list, _) => {
+                    for x in list {
+                        set(x, a, types);
+                    }
+                }
+                _ => {}
+            }
+            for c in children(e) {
+                walk(c, set, types);
+            }
+        }
+        for e in s.where_.iter().chain(s.having.iter()) {
+            walk(e, &mut set, types);
+        }
+        for f in &s.from {
+            if let Some((_, Some(on))) = &f.join {
+                walk(on, &mut set, types);
+            }
+        }
+        for e in s.limit.iter().chain(s.offset.iter()) {
+            if let Expr::Param(n) = e
+                && let Some(slot) = n.checked_sub(1).and_then(|i| types.get_mut(i))
+                && *slot == 0
+            {
+                *slot = SqlType::Int8.oid();
+            }
+        }
+    }
+
+    /// The type an expression has by the types of what it is made of, without reading rows:
+    /// literals by their form (`10` int4, `10.0` numeric), casts by their target, arithmetic
+    /// by PostgreSQL's operator rules, aggregates by their argument (PostgreSQL 16
+    /// documentation, 9.21 "Aggregate Functions"). `None`: not known (a text literal, a
+    /// parameter, an unknown function).
+    fn static_type(&self, e: &Expr, sc: &Scope) -> Option<SqlType> {
+        let st = |x: &Expr| self.static_type(x, sc);
+        Some(match e {
+            Expr::Col(q, n) => return sc.resolve(q, n).ok().map(|(_, slot)| sc.ty(slot)),
+            Expr::Lit(v) => match v {
+                Val::Int(i) if i32::try_from(*i).is_ok() => SqlType::Int4,
+                Val::Int(_) => SqlType::Int8,
+                Val::Num(_) => SqlType::Numeric(0, 0),
+                Val::Float(_) => SqlType::Float8,
+                Val::Bool(_) => SqlType::Bool,
+                Val::Bytes(_) => SqlType::Bytea,
+                Val::Char(t) => SqlType::Bpchar(t.chars().count()),
+                Val::Text(_) | Val::Null => return None,
             },
-            Expr::Cast(_, t) => match t.as_str() {
-                "int" | "int4" | "integer" | "int2" | "smallint" => SqlType::Int4,
-                "int8" | "bigint" => SqlType::Int8,
-                "numeric" | "decimal" | "float8" | "float4" | "real" => SqlType::Numeric(0, 0),
-                "bool" | "boolean" => SqlType::Bool,
-                _ => SqlType::Text,
-            },
+            Expr::Param(_) => return None,
+            Expr::Cast(_, t) => return type_by_name(t),
+            Expr::Neg(a) => return st(a),
+            Expr::Not(_) | Expr::IsNull(..) | Expr::In(..) | Expr::Like(..) | Expr::Between(..) | Expr::Exists(_) | Expr::InSub(..) => SqlType::Bool,
+            Expr::RowNumber(..) => SqlType::Int8,
             Expr::Bin(o, a, b) => match o.as_str() {
                 "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" | "~" | "~*" | "!~" | "!~*" => SqlType::Bool,
                 "||" => SqlType::Text,
-                _ => {
-                    let (x, y) = (self.type_of(a, sc, rows, col), self.type_of(b, sc, rows, col));
-                    if matches!(x, SqlType::Int4 | SqlType::Int8) && matches!(y, SqlType::Int4 | SqlType::Int8) {
-                        SqlType::Int8
-                    } else {
-                        SqlType::Numeric(0, 0)
-                    }
-                }
+                _ => return promote(st(a), st(b)),
             },
-            Expr::Not(_) | Expr::IsNull(..) | Expr::In(..) | Expr::Like(..) | Expr::Between(..) => SqlType::Bool,
+            Expr::Func(n, args, ..) => match n.as_str() {
+                "count" | "pg_backend_pid" | "oliviadb_version" | "oliviadb_position" => SqlType::Int8,
+                "length" | "char_length" | "octet_length" | "character_length" => SqlType::Int4,
+                "sum" => match args.first().and_then(st) {
+                    Some(SqlType::Int2 | SqlType::Int4) => SqlType::Int8,
+                    Some(SqlType::Float8) => SqlType::Float8,
+                    _ => SqlType::Numeric(0, 0),
+                },
+                "avg" => match args.first().and_then(st) {
+                    Some(SqlType::Float8) => SqlType::Float8,
+                    _ => SqlType::Numeric(0, 0),
+                },
+                "round" => match args.first().and_then(st) {
+                    Some(SqlType::Float8) => SqlType::Float8,
+                    _ => SqlType::Numeric(0, 0),
+                },
+                "cosine_distance" | "date_part" => SqlType::Float8,
+                "extract" => SqlType::Numeric(0, 0),
+                "date_trunc" | "now" | "current_timestamp" | "statement_timestamp" | "transaction_timestamp" => SqlType::Timestamptz,
+                "current_date" => SqlType::Date,
+                "min" | "max" | "abs" | "nullif" => return args.first().and_then(st),
+                "coalesce" => return args.iter().find_map(st),
+                "bool_and" | "bool_or" | "every" | "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => SqlType::Bool,
+                _ => return None,
+            },
+            Expr::Case(_, arms, els) => {
+                let ts: Vec<Option<SqlType>> = arms.iter().map(|a| &a.1).chain(els.iter().map(|x| &**x)).map(st).collect();
+                let first = ts.first().copied().flatten()?;
+                return ts.iter().try_fold(first, |acc, t| match (*t)? {
+                    t if t == acc => Some(acc),
+                    t => promote(Some(acc), Some(t)),
+                });
+            }
+            Expr::Sub(q) => {
+                // A scalar subquery has the type of its select list's first item.
+                if q.from.iter().any(|f| f.sub.is_some()) {
+                    return None;
+                }
+                let inner = self.bind(q, &[]).ok()?;
+                return match q.items.first()? {
+                    Item::Expr(x, _) => self.static_type(x, &inner),
+                    Item::Star(_) => None,
+                };
+            }
+        })
+    }
+
+    fn type_of(&self, e: &Expr, sc: &Scope, rows: &[Vec<Val>], col: usize) -> SqlType {
+        if let Some(t) = self.static_type(e, sc) {
+            return t;
+        }
+        match e {
+            Expr::Col(..) | Expr::Func(..) => SqlType::Text,
+            Expr::Cast(..) => SqlType::Text,
+            Expr::Bin(o, ..) if !matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" | "~" | "~*" | "!~" | "!~*" | "||") => {
+                SqlType::Numeric(0, 0)
+            }
             Expr::Neg(a) => self.type_of(a, sc, rows, col),
             _ => {
                 // Literals, parameters, CASE: by the values.
@@ -1753,9 +2393,12 @@ impl Session {
 
     /// EXPLAIN: the plan, without running it.
     pub fn explain(&self, s: &Select, params: &[Val]) -> Result<Vec<String>, String> {
+        if !self.can_profile {
+            return Err("42501:EXPLAIN requires the profile right".into());
+        }
         let sc = self.bind(s, params)?;
         let (on, post) = self.place(s, &sc)?;
-        let (_, version) = self.versions(s, &sc)?;
+        let historical = self.as_of(s)?.is_some();
         let mut lines = vec![];
         let n = sc.srcs.len();
         let mut indent = String::new();
@@ -1776,24 +2419,36 @@ impl Session {
                 Source::User(ti) => {
                     let t = &self.tables[*ti];
                     let conds: Vec<Expr> = if b.kind == JoinKind::Left { on[i].clone() } else { post[i].clone() };
-                    let keys = self.key_exprs(&sc, i, &conds)?;
-                    let mut shown = vec![];
-                    let mut probe = |e: &Expr| -> Result<Val, String> {
-                        shown.push(show_expr(e));
-                        Ok(Val::Int(1))
+                    let mut keys = self.key_exprs(&sc, i, &conds)?;
+                    // `col IN (...)` on a key: one lookup per value, shown as `= ANY`.
+                    let in_col = self.in_list(&sc, i, t, &keys, &conds).map(|(c, list)| {
+                        keys.insert(c, Expr::Lit(Val::Int(1)));
+                        (c, format!("{} = ANY ({})", t.columns[c].name, list.iter().map(show_expr).collect::<Vec<_>>().join(", ")))
+                    });
+                    let show_key = |c: usize, keys: &HashMap<usize, Expr>| match &in_col {
+                        Some((ic, text)) if *ic == c => text.clone(),
+                        _ => format!("{} = {}", t.columns[c].name, show_expr(&keys[&c])),
                     };
-                    let fixed = self.fixed(t, &keys, &mut probe)?.unwrap_or_default();
+                    // For structural key pushdown, unknown expressions (e.g. join columns)
+                    // stand in for a valid bound. Index selection below uses real constants only.
+                    let fixed = self.fixed(t, &keys, &mut |_| Ok(Val::Int(1)))?.unwrap_or_default();
+                    let mut constant = |e: &Expr| match e {
+                        Expr::Lit(v) => Ok(v.clone()),
+                        Expr::Param(p) => p.checked_sub(1).and_then(|i| params.get(i)).cloned().ok_or_else(|| "unbound parameter".into()),
+                        _ => Err("not a literal or bound parameter".into()),
+                    };
+                    let hint = self.hint(&sc, i, t, &fixed, &keys, &conds, None, &mut constant);
                     let mut cols = vec![];
                     for (lvl, f) in fixed.iter().enumerate() {
                         if f.key.is_some() {
                             for c in t.key_cols(lvl) {
-                                cols.push(format!("{} = {}", t.columns[c].name, show_expr(&keys[&c])));
+                                cols.push(show_key(c, &keys));
                             }
                         }
                         if f.nth.is_some()
                             && let Some(c) = t.seq_col(lvl)
                         {
-                            cols.push(format!("{} = {}", t.columns[c].name, show_expr(&keys[&c])));
+                            cols.push(show_key(c, &keys));
                         }
                     }
                     let what = if t.kind == TableKind::View { "rows of the variant of" } else { "" };
@@ -1805,13 +2460,38 @@ impl Session {
                             if what.is_empty() { String::new() } else { format!(" ({what} {})", t.segname) }
                         ));
                         lines.push(format!("{pre}  Index Cond: ({})", cols.join(" AND ")));
+                    } else if let Some(index) = self.data.explain_index(t, &hint) {
+                        lines.push(format!("{pre}Index Scan using {index} on {}{alias}", t.qualified()));
                     } else {
                         unkeyed = true;
                         lines.push(format!("{pre}Seq Scan on {}{alias}", t.qualified()));
                         if let Some(v) = &t.variant {
-                            lines.push(format!("{pre}  Variant: {} IN ({}) or recorded by the writer", v.field, v.values.join(", ")));
+                            lines.push(format!("{pre}  Variant: {} (values omitted)", v.field));
                         }
                     }
+                    let aggregates = s.items.iter().any(|it| matches!(it, Item::Expr(e, _) if has_agg(e)));
+                    if n == 1
+                        && s.limit.is_some()
+                        && !s.distinct
+                        && !aggregates
+                        && s.group_by.is_empty()
+                        && s.having.is_none()
+                        && self.ordered_by_key(s, &sc, &post) == Some(true)
+                    {
+                        lines.push(format!("{pre}  Key order: backwards (ORDER BY the key DESC with a LIMIT reads from the last key)"));
+                    }
+                    if let Some(lower) = hint.lower.as_ref().filter(|_| self.data.key_ordered_table(t)) {
+                        lines.push(format!("{pre}  Key lower bound pushed on {}", t.columns[lower.col].name));
+                    }
+                    if let Some(upper) = hint.upper.as_ref().filter(|_| self.data.key_ordered_table(t)) {
+                        lines.push(format!("{pre}  Key upper bound pushed on {}", t.columns[upper.col].name));
+                    }
+                    if in_col.is_some() {
+                        lines.push(format!("{pre}  Lookups: one per value of the IN list"));
+                    }
+                    let one = fixed.len() == t.path.len() && fixed.iter().zip(&t.unique).all(|(f, unique)| *unique || f.nth.is_some());
+                    let estimate = if one { "at most 1 per probe" } else { "unknown (no cardinality statistics)" };
+                    lines.push(format!("{pre}  Estimated rows: {estimate}"));
                     if self.data.row_rule(t) {
                         lines.push(format!("{pre}  Row predicate: the profile's ROWS"));
                     }
@@ -1822,8 +2502,7 @@ impl Session {
                 lines.push(format!("{pre}  Filter: ({})", f.join(" AND ")));
             }
         }
-        let _ = params;
-        lines.push(format!("Reads: {version}"));
+        lines.push(if historical { "Reads: historical snapshot".into() } else { "Reads: current snapshot".into() });
         if unkeyed {
             lines.push(format!(
                 "Limits: a scan without a key reads at most {} rows; time limit {}",
@@ -1844,8 +2523,99 @@ struct Levels<'a> {
     versions: &'a [u64],
     params: &'a [Val],
     stop: Option<usize>,
+    reverse: bool,
     budget: &'a Budget,
     out: &'a mut Vec<Vec<Val>>,
+}
+
+#[derive(Clone, Copy)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    fn from_str(s: &str) -> Option<CmpOp> {
+        Some(match s {
+            "=" => CmpOp::Eq,
+            "<>" => CmpOp::Ne,
+            "<" => CmpOp::Lt,
+            "<=" => CmpOp::Le,
+            ">" => CmpOp::Gt,
+            ">=" => CmpOp::Ge,
+            _ => return None,
+        })
+    }
+
+    fn flip(self) -> CmpOp {
+        match self {
+            CmpOp::Eq => CmpOp::Eq,
+            CmpOp::Ne => CmpOp::Ne,
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+        }
+    }
+
+    fn holds(self, o: Ordering) -> bool {
+        match self {
+            CmpOp::Eq => o == Ordering::Equal,
+            CmpOp::Ne => o != Ordering::Equal,
+            CmpOp::Lt => o == Ordering::Less,
+            CmpOp::Le => o != Ordering::Greater,
+            CmpOp::Gt => o == Ordering::Greater,
+            CmpOp::Ge => o != Ordering::Less,
+        }
+    }
+}
+
+/// A compiled single-table filter conjunct avoiding per-row `Scope::resolve` and `Val::clone`.
+enum FastPred<'a> {
+    Cmp { slot: usize, op: CmpOp, rhs: Val },
+    General(&'a Expr),
+}
+
+fn compile_preds<'a>(s: &Session, sc: &Scope, params: &[Val], conds: &'a [Expr]) -> Result<Vec<FastPred<'a>>, String> {
+    let mut out = Vec::with_capacity(conds.len());
+    let const_val = |e: &Expr| -> Result<Option<Val>, String> {
+        match e {
+            Expr::Lit(v) => Ok(Some(v.clone())),
+            Expr::Param(n) => Ok(Some(n.checked_sub(1).and_then(|i| params.get(i)).cloned().ok_or_else(|| format!("08P01:there is no parameter ${n}"))?)),
+            _ => Ok(None),
+        }
+    };
+    for e in conds {
+        if let Expr::Bin(op, a, b) = e
+            && let Some(cmp) = CmpOp::from_str(op)
+        {
+            let pair = if let Expr::Col(q, n) = &**a
+                && let Some(rhs) = const_val(b)?
+            {
+                Some((q, n, cmp, b.as_ref(), rhs))
+            } else if let Expr::Col(q, n) = &**b
+                && let Some(rhs) = const_val(a)?
+            {
+                Some((q, n, cmp.flip(), a.as_ref(), rhs))
+            } else {
+                None
+            };
+            if let Some((q, n, cmp, other_expr, rhs)) = pair
+                && let Ok((_, slot)) = sc.resolve(q, n)
+                && !sc.ty(slot).is_temporal()
+                && !s.static_type(other_expr, sc).is_some_and(SqlType::is_temporal)
+            {
+                out.push(FastPred::Cmp { slot, op: cmp, rhs });
+                continue;
+            }
+        }
+        out.push(FastPred::General(e));
+    }
+    Ok(out)
 }
 
 impl Levels<'_> {
@@ -1854,6 +2624,32 @@ impl Levels<'_> {
         for e in conds {
             if c.eval(e)?.truth() != Some(true) {
                 return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn pass_fast(&self, row: &[Val], preds: &[FastPred<'_>]) -> Result<bool, String> {
+        for p in preds {
+            match p {
+                FastPred::Cmp { slot, op, rhs } => {
+                    let x = row.get(*slot).unwrap_or(&Val::Null);
+                    if x.is_null() || rhs.is_null() {
+                        return Ok(false);
+                    }
+                    let ord = x
+                        .compare(rhs)
+                        .ok_or_else(|| format!("42883:cannot compare {} with {}", x.as_text().unwrap_or_default(), rhs.as_text().unwrap_or_default()))?;
+                    if !op.holds(ord) {
+                        return Ok(false);
+                    }
+                }
+                FastPred::General(e) => {
+                    let c = Ctx { sc: self.sc, row, group: None, params: self.params, session: self.s };
+                    if c.eval(e)?.truth() != Some(true) {
+                        return Ok(false);
+                    }
+                }
             }
         }
         Ok(true)
@@ -1898,27 +2694,67 @@ impl Levels<'_> {
             Source::User(ti) => {
                 let t = &s.tables[*ti];
                 let conds: &[Expr] = if b.kind == JoinKind::Left { &self.on[i] } else { &self.post[i] };
-                let keys = s.key_exprs(sc, i, conds)?;
-                let fixed = {
+                let base = s.key_exprs(sc, i, conds)?;
+                // `col IN (a, b, ...)` on a key column: one pass per distinct non-NULL value.
+                let mut variants: Vec<Option<(usize, Expr)>> = vec![None];
+                if let Some((col, list)) = s.in_list(sc, i, t, &base, conds) {
                     let snapshot = row.clone();
-                    let params = self.params;
-                    let mut val = |e: &Expr| Ctx { sc, row: &snapshot, group: None, params, session: s }.eval(e);
-                    s.fixed(t, &keys, &mut val)?
-                };
-                if let Some(fixed) = fixed {
-                    let budget = self.budget;
-                    let version = self.versions[i];
-                    let hint = {
+                    let c = Ctx { sc, row: &snapshot, group: None, params: self.params, session: s };
+                    let mut seen = std::collections::HashSet::new();
+                    variants.clear();
+                    for e in list {
+                        let v = c.eval(e)?;
+                        if !v.is_null() && seen.insert(v.as_text().unwrap_or_default()) {
+                            variants.push(Some((col, Expr::Lit(v))));
+                        }
+                    }
+                }
+                let single_table = self.sc.srcs.len() == 1 && self.on[0].is_empty();
+                let fast_post = if single_table { Some(compile_preds(s, sc, self.params, &self.post[0])?) } else { None };
+                for variant in variants {
+                    let mut keys = base.clone();
+                    if let Some((col, e)) = variant {
+                        keys.insert(col, e);
+                    }
+                    let fixed = {
                         let snapshot = row.clone();
                         let params = self.params;
                         let mut val = |e: &Expr| Ctx { sc, row: &snapshot, group: None, params, session: s }.eval(e);
-                        s.hint(sc, i, t, &fixed, &keys, conds, self.stop, &mut val)
+                        s.fixed(t, &keys, &mut val)?
                     };
-                    s.data.rows_hinted(t, version, &fixed, &hint, budget, &mut |cand| {
-                        let more = self.emit(i, cand, row, true, &mut matched)?;
-                        go = more;
-                        Ok(more)
-                    })?;
+                    if let Some(fixed) = fixed {
+                        let budget = self.budget;
+                        let version = self.versions[i];
+                        let hint = {
+                            let snapshot = row.clone();
+                            let params = self.params;
+                            let mut val = |e: &Expr| Ctx { sc, row: &snapshot, group: None, params, session: s }.eval(e);
+                            let mut h = s.hint(sc, i, t, &fixed, &keys, conds, self.stop, &mut val);
+                            h.reverse = self.reverse && i == 0;
+                            h
+                        };
+                        if let Some(preds) = &fast_post {
+                            s.data.rows_hinted_owned(t, version, &fixed, &hint, budget, &mut |cand| {
+                                matched = true;
+                                if !self.pass_fast(&cand, preds)? {
+                                    return Ok(true);
+                                }
+                                self.out.push(cand);
+                                let more = self.stop.is_none_or(|st| self.out.len() < st);
+                                go = more;
+                                Ok(more)
+                            })?;
+                        } else {
+                            s.data.rows_hinted(t, version, &fixed, &hint, budget, &mut |cand| {
+                                let more = self.emit(i, cand, row, true, &mut matched)?;
+                                go = more;
+                                Ok(more)
+                            })?;
+                        }
+                    }
+                    if !go {
+                        break;
+                    }
                 }
             }
         }
@@ -1933,10 +2769,11 @@ impl Levels<'_> {
     }
 }
 
-/// Key columns whose order in the key is the order SQL gives their values: text (by bytes)
-/// and integers.
+/// Key columns whose order in the key is the order SQL gives their values: text (by bytes;
+/// a `character(n)` value is compared without its trailing blanks, PostgreSQL 16
+/// documentation 8.3, and its key is padded with blanks to the same width) and integers.
 fn ordered_type(t: &SqlType) -> bool {
-    matches!(t, SqlType::Varchar(_) | SqlType::Text | SqlType::Int2 | SqlType::Int4 | SqlType::Int8)
+    matches!(t, SqlType::Varchar(_) | SqlType::Bpchar(_) | SqlType::Text | SqlType::Int2 | SqlType::Int4 | SqlType::Int8)
 }
 
 pub fn parse_as_of(v: &str) -> Result<AsOf, String> {
@@ -1972,8 +2809,7 @@ pub fn show_expr(e: &Expr) -> String {
     match e {
         Expr::Col(Some(q), n) => format!("{q}.{n}"),
         Expr::Col(None, n) => n.clone(),
-        Expr::Lit(Val::Text(t)) => format!("'{}'", t.replace('\'', "''")),
-        Expr::Lit(v) => v.as_text().unwrap_or_else(|| "NULL".into()),
+        Expr::Lit(_) => "?".into(),
         Expr::Param(n) => format!("${n}"),
         Expr::Bin(o, a, b) => format!("{} {} {}", show_expr(a), if o == "and" || o == "or" { o.to_uppercase() } else { o.clone() }, show_expr(b)),
         Expr::Not(a) => format!("NOT {}", show_expr(a)),

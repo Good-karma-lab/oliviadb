@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use oliviadb_core::clock::{LOGICAL_BITS, ManualClock};
+use oliviadb_core::vfs::OsVfs;
+use oliviadb_core::{Db, Options};
+use oliviadb_ops::pitr::{self, Inventory};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        // The clock alone can repeat between tests started together; the counter cannot.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("oliviadb-pitr-{}-{nonce}-{n}", std::process::id()));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self, n: &str) -> PathBuf {
+        self.0.join(n)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(p: &Path, opts: Options) -> Db {
+    Db::open(OsVfs::arc(), p.to_str().unwrap(), opts, Arc::new(ManualClock::new(12))).unwrap()
+}
+fn put(key: &[u8], value: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    (key.to_vec(), Some(value.to_vec()))
+}
+fn inventory(p: PathBuf) -> Inventory {
+    Inventory { store: Some(p), ..Inventory::default() }
+}
+
+#[test]
+fn replay_matches_reference_after_rollover_reopen_and_gc() {
+    let scratch = Scratch::new();
+    let source = scratch.path("source");
+    let base = scratch.path("base");
+    let archive = scratch.path("log");
+    let inv = inventory(source.clone());
+    let reference = scratch.path("reference");
+    let opts = Options { memtable_bytes: 4096, sync: false, background: true, ..Options::default() };
+    for p in [&source, &reference] {
+        let mut db = open(p, opts.clone());
+        db.commit(&[put(b"remove", b"obsolete"), put(b"keep", b"base")]).unwrap();
+        db.sync_log().unwrap();
+    }
+    let baseline = pitr::begin(&inv, &base).unwrap();
+    let at = pitr::timestamp_version((baseline >> LOGICAL_BITS) + 2).unwrap();
+    {
+        let mut db = open(&source, opts.clone());
+        let mut test_oracle = open(&reference, opts.clone());
+        for n in 0..45 {
+            let key = format!("fixture-{n:03}");
+            let batch = [put(key.as_bytes(), &[n; 1024]), put(b"keep", &[n])];
+            let version = db.commit(&batch).unwrap();
+            assert!(version > baseline && version < at);
+            test_oracle.commit(&batch).unwrap();
+        }
+        db.apply_replicated(at, &[(b"remove".to_vec(), None), put(b"last-included", b"yes")]).unwrap();
+        test_oracle.commit(&[(b"remove".to_vec(), None), put(b"last-included", b"yes")]).unwrap();
+        db.sync_log().unwrap();
+        test_oracle.sync_log().unwrap();
+        db.flush().unwrap();
+        assert!(db.wal_sequence() > 2);
+    }
+    {
+        let mut db = open(&source, opts);
+        let newer = db.commit(&[put(b"keep", b"too new"), put(b"remove", b"resurrected")]).unwrap();
+        assert!(newer > at);
+        db.set_gc_watermark(newer).unwrap();
+        db.compact_full().unwrap();
+        assert_eq!(db.get(b"keep", u64::MAX).unwrap().as_deref(), Some(b"too new".as_slice()));
+        assert!(pitr::archive(&inv, &base, &archive).unwrap_err().contains("open"));
+        assert!(!archive.exists());
+    }
+    let (sealed, bytes) = pitr::archive(&inv, &base, &archive).unwrap();
+    assert!(at < sealed && bytes > 45 * 1024);
+    pitr::end(&inv, &base).unwrap();
+    // No original source is consulted during recovery, after normal reopen has retired WALs.
+    let db = open(&source, Options::default());
+    assert!(fs::read_dir(&source).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("wal-")).count() < 3);
+    drop(db);
+    let restored = scratch.path("restored");
+    assert_eq!(pitr::restore(&base, &archive, &restored, at, None).unwrap(), 46);
+    let expected = inventory(reference.clone());
+    assert_eq!(pitr::verify(&restored, &expected).unwrap(), (at, 47));
+    open(&reference, Options::default()).commit(&[put(b"unexpected", b"not at the cut")]).unwrap();
+    assert!(pitr::verify(&restored, &expected).unwrap_err().contains("differs"));
+    assert!(pitr::restore(&base, &archive, &restored, at, None).unwrap_err().contains("exists"));
+    for v in [baseline - 1, sealed + 1] {
+        assert!(pitr::restore(&base, &archive, &scratch.path("outside"), v, None).unwrap_err().contains("outside sealed coverage"));
+    }
+}
+
+#[test]
+fn archive_rejects_mixed_baselines_missing_logs_and_changed_bytes() {
+    let scratch = Scratch::new();
+    let src = scratch.path("src");
+    let inv = inventory(src.clone());
+    let other = scratch.path("other");
+    let wrong = inventory(other.clone());
+    let base = scratch.path("base");
+    let other_base = scratch.path("other-base");
+    let log = scratch.path("log");
+    let dst = scratch.path("new");
+    for s in [&src, &other] {
+        open(s, Options::default()).commit(&[put(b"a", b"base")]).unwrap();
+    }
+    pitr::begin(&inv, &base).unwrap();
+    pitr::begin(&wrong, &other_base).unwrap();
+    assert!(pitr::archive(&wrong, &base, &log).unwrap_err().contains("not retaining WAL for this baseline"));
+    let (at, seq) = {
+        let mut db = open(&src, Options::default());
+        let seq = db.wal_sequence();
+        let at = db.commit(&[put(b"a", b"new")]).unwrap();
+        db.flush().unwrap();
+        (at, seq)
+    };
+    pitr::archive(&inv, &base, &log).unwrap();
+    assert!(pitr::restore(&other_base, &log, &dst, at, None).unwrap_err().contains("does not match"));
+    let entry = format!("wal-{seq:08}.log");
+    let path = log.join("0").join(&entry);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(pitr::restore(&base, &log, &dst, at, None).unwrap_err().contains("checksum"));
+    assert!(!dst.exists());
+    fs::remove_file(src.join(&entry)).unwrap();
+    assert!(pitr::archive(&inv, &base, &scratch.path("gap")).unwrap_err().contains(&entry));
+    assert!(!scratch.path("gap").exists());
+    let seq = open(&src, Options::default()).wal_sequence();
+    fs::remove_file(src.join(format!("wal-{seq:08}.log"))).unwrap();
+    assert!(pitr::archive(&inv, &base, &scratch.path("missing-active")).unwrap_err().contains("gap in active WAL"));
+}
+
+#[test]
+fn a_cut_replays_every_tree_and_recovers_cross_store_units() {
+    let scratch = Scratch::new();
+    let sys = scratch.path("sys");
+    let mapped = scratch.path("mapped");
+    let server = scratch.path("server");
+    let mut paths: Vec<_> = oliviadb_ops::backup::SERVER_TREES.iter().map(|n| server.join(n)).collect();
+    paths.extend([sys.clone(), mapped.clone()]);
+    for p in &paths {
+        open(p, Options::default()).commit(&[put(b"k", b"base")]).unwrap();
+    }
+    let keys = scratch.path("key-state-fixture");
+    fs::create_dir_all(keys.join("memory/keys")).unwrap();
+    // Format-only test material; no running server ever uses it.
+    fs::write(keys.join("master.key"), [0; 32]).unwrap();
+    fs::write(keys.join("memory/keys/6162"), b"not a key").unwrap();
+    fs::write(keys.join("memory/keys/6162.destroyed"), b"").unwrap();
+    let inv = Inventory { server: Some(server), store: Some(sys.clone()), maps: vec![("MAP".to_string(), mapped.clone())] };
+    let base = scratch.path("base");
+    let log = scratch.path("log");
+    let base_v = pitr::begin(&inv, &base).unwrap();
+    let prep = b"\x00\x00xtx:pitr-fixture";
+    let decide = b"\x00\x00xdc:pitr-fixture";
+    // From spec/storage-format.md, Units of work across trees: one before-image of k.
+    let undo = b"\x00\x00\x00\x01\x00\x00\x00\x01k\x01\x00\x00\x00\x04base";
+    let und = base_v + 9;
+    let dec = und + 1;
+    for (i, p) in paths.iter().enumerate() {
+        let mut db = open(p, Options::default());
+        db.apply_replicated(base_v + 1, &[put(b"all-trees", &[i as u8])]).unwrap();
+    }
+    let mut a = open(&sys, Options::default());
+    let mut b = open(&mapped, Options::default());
+    a.apply_replicated(und - 1, &[put(b"k", b"updated"), put(prep, undo)]).unwrap();
+    b.apply_replicated(und, &[put(b"k", b"updated"), put(prep, undo)]).unwrap();
+    a.apply_replicated(dec, &[put(decide, b"c")]).unwrap();
+    a.apply_replicated(dec + 1, &[(prep.to_vec(), None)]).unwrap();
+    b.apply_replicated(dec + 2, &[(prep.to_vec(), None)]).unwrap();
+    a.apply_replicated(dec + 3, &[(decide.to_vec(), None)]).unwrap();
+    drop((a, b));
+    pitr::archive(&inv, &base, &log).unwrap();
+    assert!(pitr::restore(&base, &log, &scratch.path("no-keys"), und, None).unwrap_err().contains("--keys-from is required"));
+    for (at, expected) in [(und, b"base".as_slice()), (dec, b"updated".as_slice())] {
+        let restored = scratch.path(&at.to_string());
+        pitr::restore(&base, &log, &restored, at, Some(&keys)).unwrap();
+        let mut dirs: Vec<_> = oliviadb_ops::backup::SERVER_TREES.iter().map(|n| restored.join(n)).collect();
+        dirs.extend([restored.join("dli/0"), restored.join("dli/1")]);
+        for (i, p) in dirs.iter().enumerate() {
+            let db = open(p, Options::default());
+            assert_eq!(db.get(b"all-trees", u64::MAX).unwrap(), Some(vec![i as u8]));
+            assert_eq!(db.get(b"k", u64::MAX).unwrap().as_deref(), Some(if i < 3 { b"base" } else { expected }));
+            assert_eq!(db.get(prep, u64::MAX).unwrap(), None);
+        }
+        assert!(!restored.join("memory/keys/6162").exists());
+        assert!(restored.join("memory/keys/6162.destroyed").is_file());
+    }
+}
+
+#[test]
+fn timestamp_end_is_inclusive_and_checked() {
+    let scale = 1u64 << LOGICAL_BITS;
+    assert_eq!(pitr::timestamp_version(12).unwrap(), 13 * scale - 1);
+    assert_eq!(pitr::timestamp_version(u64::MAX >> LOGICAL_BITS).unwrap(), u64::MAX);
+    assert!(pitr::timestamp_version((u64::MAX >> LOGICAL_BITS) + 1).is_err());
+}
+
+/// Opt-in local throughput test. Measures represented WAL bytes, not output size.
+#[test]
+#[ignore = "PITR throughput measurement"]
+fn recover_wal_throughput() {
+    let scratch = Scratch::new();
+    let path = scratch.path("src");
+    let base = scratch.path("base");
+    let log = scratch.path("log");
+    let inv = inventory(path.clone());
+    drop(open(&path, Options::default()));
+    pitr::begin(&inv, &base).unwrap();
+    let mut db = open(&path, Options { sync: false, ..Options::default() });
+    for i in 0u32..256 {
+        let mut batch = Vec::new();
+        for j in 0u32..128 {
+            let k = (i * 128 + j).to_be_bytes().to_vec();
+            batch.push((k, Some(vec![j as u8; 4096])));
+        }
+        db.commit(&batch).unwrap();
+    }
+    let at = db.sync_log().unwrap();
+    drop(db);
+    let start = Instant::now();
+    let (_, bytes) = pitr::archive(&inv, &base, &log).unwrap();
+    let capture = start.elapsed().as_secs_f64();
+    let dest = scratch.path("dst");
+    let start = Instant::now();
+    assert_eq!(pitr::restore(&base, &log, &dest, at, None).unwrap(), 256);
+    let replay = start.elapsed().as_secs_f64();
+    assert_eq!(pitr::verify(&dest, &inv).unwrap().1, 32768);
+    for (phase, seconds) in [("archive", capture), ("restore", replay)] {
+        let gb = bytes as f64 / 1e9;
+        println!("{phase}: {bytes} WAL bytes in {seconds:.3} s; {:.1} MB/s, {:.2} s/GB", 1000. * gb / seconds, seconds / gb);
+    }
+}
+
+#[test]
+fn sorted_bulk_load_under_wal_retention_recovers_exactly() {
+    use oliviadb_dli::System;
+    use oliviadb_dli::pcb::Runtime;
+    use oliviadb_dli::unload::LoadOptions;
+
+    const DBD: &str = "         DBD   NAME=PARTS,ACCESS=(HIDAM,VSAM)
+         SEGM  NAME=PART,PARENT=0,BYTES=8
+         FIELD NAME=(ID,SEQ,U),BYTES=4,START=1,TYPE=C
+         DBDGEN
+         FINISH
+         END
+";
+    let extract = |ids: &[u32]| -> String {
+        let mut s = String::from("{\"oliviadb_extract\":1,\"dbd\":\"PARTS\"}\n");
+        for id in ids {
+            let payload = format!("{id:04}DATA");
+            let hex: String = payload.bytes().map(|b| format!("{b:02X}")).collect();
+            s.push_str(&format!("{{\"dbd\":\"PARTS\",\"segment\":\"PART\",\"data\":\"x:{hex}\"}}\n"));
+        }
+        s
+    };
+
+    let scratch = Scratch::new();
+    let live = scratch.path("live");
+    let base = scratch.path("baseline");
+    let ref_backup = scratch.path("ref-backup");
+    let reference = scratch.path("reference");
+    let log_at_ref = scratch.path("log-at-ref");
+    let log = scratch.path("log");
+    let inv = inventory(live.clone());
+
+    // Initial seed before PITR begins.
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), Options::default()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+        let (_, n, _) = sys.load_text_with(extract(&[1]).as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 10, sorted: Some(true) }).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    let base_v = pitr::begin(&inv, &base).unwrap();
+
+    // Sorted bulk load while WAL retention is active.
+    let loaded_ids: Vec<u32> = (100..250).collect();
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), Options::default()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+        let (_, n, stats) = sys.load_text_with(extract(&loaded_ids).as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 25, sorted: Some(true) }).unwrap();
+        assert_eq!(n, loaded_ids.len() as u64);
+        assert!(stats.peak_bytes > 0, "expected sorted mode to build SSTables directly");
+    }
+
+    let (after_load, _) = pitr::archive(&inv, &base, &log_at_ref).unwrap();
+    assert!(after_load > base_v);
+    oliviadb_ops::backup::backup(std::slice::from_ref(&live), &ref_backup).unwrap();
+    oliviadb_ops::backup::restore(&ref_backup, std::slice::from_ref(&reference), None).unwrap();
+
+    // Write more after the load: both normal commits (including modifying/adding keys) and another sorted load, then compact.
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), Options::default()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+        let (_, n, _) = sys.load_text_with(extract(&[500, 501, 502]).as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 10, sorted: Some(false) }).unwrap();
+        assert_eq!(n, 3);
+        let (_, n, _) = sys.load_text_with(extract(&[900, 901]).as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 10, sorted: Some(true) }).unwrap();
+        assert_eq!(n, 2);
+        sys.db_mut(0).compact_full().unwrap();
+    }
+
+    let (sealed, _) = pitr::archive(&inv, &base, &log).unwrap();
+    assert!(sealed > after_load);
+
+    // Restore to the version after the sorted load and before the later writes, and compare exactly.
+    let restored = scratch.path("restored-after-load");
+    pitr::restore(&base, &log, &restored, after_load, None).unwrap();
+    let (v, records) = pitr::verify(&restored, &inventory(reference.clone())).unwrap();
+    assert_eq!(v, after_load);
+    assert!(records >= 151, "expected seed + 150 loaded segments + catalog, got {records}");
+
+    // Also verify restoring to the latest sealed version matches live exactly.
+    let restored_latest = scratch.path("restored-latest");
+    pitr::restore(&base, &log, &restored_latest, sealed, None).unwrap();
+    pitr::verify(&restored_latest, &inv).unwrap();
+
+    // And restoring to the baseline excludes the sorted load.
+    let restored_base = scratch.path("restored-base");
+    pitr::restore(&base, &log, &restored_base, base_v, None).unwrap();
+    let base_store = scratch.path("base-ref");
+    oliviadb_ops::backup::copy_tree(&base.join("0"), &base_store, false).unwrap();
+    pitr::verify(&restored_base, &inventory(base_store)).unwrap();
+
+    pitr::end(&inv, &base).unwrap();
+}
+
+#[test]
+fn sorted_bulk_load_multi_chunk_wal_with_prealloc_and_interleaved_layouts_recovers_exactly() {
+    use oliviadb_core::layout::Layout;
+    use oliviadb_dli::System;
+    use oliviadb_dli::pcb::Runtime;
+    use oliviadb_dli::unload::LoadOptions;
+
+    const DBD: &str = "         DBD   NAME=BIGP,ACCESS=(HIDAM,VSAM)
+         SEGM  NAME=REC,PARENT=0,BYTES=8192
+         FIELD NAME=(ID,SEQ,U),BYTES=6,START=1,TYPE=C
+         DBDGEN
+         FINISH
+         END
+";
+    // Build two distinct layouts so the second layout definition appears mid-load after
+    // the first chunk has already started the sorted Loader, exercising register_layout
+    // advancing last_ts mid-load AND multi-chunk (>4 MiB) WAL splitting with log_prealloc.
+    let (lay1, _) =
+        Layout::parse(r#"{"fields":[{"encoding":"char(1208)","length":6,"name":"ID","number":1,"offset":0}],"length":8192,"node_type":"REC"}"#).unwrap();
+    let (lay2, _) = Layout::parse(
+        r#"{"fields":[{"encoding":"char(1208)","length":6,"name":"ID","number":1,"offset":0},{"encoding":"char(1208)","length":4,"name":"TAG","number":2,"offset":6}],"length":8192,"node_type":"REC"}"#,
+    )
+    .unwrap();
+    let mut text = String::from("{\"oliviadb_extract\":1,\"dbd\":\"BIGP\"}\n");
+    text.push_str(&format!("{{\"layout\":\"{}\",\"definition\":{}}}\n", lay1.id(), lay1.content.canonical()));
+    let pad = "A".repeat(8182);
+    // 600 records * 8192 bytes ~= 4.9 MiB > 4 MiB BULK_WAL_RECORD_BYTES -> multiple WAL records.
+    for i in 0u32..600 {
+        if i == 100 {
+            text.push_str(&format!("{{\"layout\":\"{}\",\"definition\":{}}}\n", lay2.id(), lay2.content.canonical()));
+        }
+        let lay_id = if i < 100 { lay1.id() } else { lay2.id() };
+        let payload = format!("{i:06}TAG1{pad}");
+        let hex: String = payload.bytes().map(|b| format!("{b:02X}")).collect();
+        text.push_str(&format!("{{\"dbd\":\"BIGP\",\"segment\":\"REC\",\"layout\":\"{lay_id}\",\"data\":\"x:{hex}\"}}\n"));
+    }
+
+    let scratch = Scratch::new();
+    let live = scratch.path("live");
+    let base = scratch.path("baseline");
+    let ref_backup = scratch.path("ref-backup");
+    let reference = scratch.path("reference");
+    let log_at_ref = scratch.path("log-at-ref");
+    let log = scratch.path("log");
+    let inv = inventory(live.clone());
+
+    // Open with DL/I store_options (which enables log_prealloc > 0).
+    let dli_opts = || oliviadb_dli::store_options(None);
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), dli_opts()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+    }
+    let base_v = pitr::begin(&inv, &base).unwrap();
+
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), dli_opts()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+        let (_, n, stats) = sys.load_text_with(text.as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 50, sorted: Some(true) }).unwrap();
+        assert_eq!(n, 600);
+        assert!(stats.peak_bytes > 0);
+    }
+    // Reopening the live store must not replay the bulk-load WAL into memory.
+    {
+        let db = open(&live, dli_opts());
+        assert_eq!(db.recovery().commits, 0);
+    }
+
+    let (after_load, _) = pitr::archive(&inv, &base, &log_at_ref).unwrap();
+    assert!(after_load > base_v);
+    oliviadb_ops::backup::backup(std::slice::from_ref(&live), &ref_backup).unwrap();
+    oliviadb_ops::backup::restore(&ref_backup, std::slice::from_ref(&reference), None).unwrap();
+
+    // Write another record after the load.
+    {
+        let mut sys = System::open(OsVfs::arc(), live.to_str().unwrap(), dli_opts()).unwrap();
+        sys.define_dbd(DBD).unwrap();
+        let tail_payload = format!("000999TAIL{pad}");
+        let hex: String = tail_payload.bytes().map(|b| format!("{b:02X}")).collect();
+        let extra = format!("{{\"oliviadb_extract\":1,\"dbd\":\"BIGP\"}}\n{{\"dbd\":\"BIGP\",\"segment\":\"REC\",\"data\":\"x:{hex}\"}}\n");
+        let (_, n, _) = sys.load_text_with(extra.as_bytes(), Runtime::ASCII_BE, &LoadOptions { chunk: 10, sorted: Some(false) }).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    let (sealed, _) = pitr::archive(&inv, &base, &log).unwrap();
+    assert!(sealed > after_load);
+
+    let restored = scratch.path("restored");
+    let applied = pitr::restore(&base, &log, &restored, after_load, None).unwrap();
+    assert!(applied >= 4, "expected layout commits + >=2 bulk-load WAL chunks, got {applied}");
+    pitr::verify(&restored, &inventory(reference)).unwrap();
+    pitr::end(&inv, &base).unwrap();
+}
+
+/// A sorted bulk load logged in several WAL chunks is one version: a point-in-time target
+/// just before it restores none of it, any target from its version on restores all of it
+/// (also one between the chunks' versions and the load's sealed `last_ts`), never a prefix.
+/// The expected contents follow from what the test writes.
+#[test]
+fn a_target_inside_a_chunked_bulk_load_restores_all_or_none_of_it() {
+    let scratch = Scratch::new();
+    let live = scratch.path("live");
+    let base = scratch.path("base");
+    let log = scratch.path("log");
+    let inv = inventory(live.clone());
+    let opts = Options { sync: false, ..Options::default() };
+    {
+        let mut db = open(&live, opts.clone());
+        db.commit(&[put(b"seed", b"base")]).unwrap();
+        db.flush().unwrap();
+        db.sync_log().unwrap();
+    }
+    let baseline = pitr::begin(&inv, &base).unwrap();
+    // Five entries of 2.2 MB: one WAL chunk (4 MiB target) each.
+    let keys: Vec<Vec<u8>> = (0..5).map(|i| format!("k{i}").into_bytes()).collect();
+    let (load_ts, sealed_ts);
+    {
+        let mut db = open(&live, opts.clone());
+        assert!(db.retains_wal());
+        load_ts = db.next_version() + 10;
+        sealed_ts = load_ts + 100;
+        let mut bl = db.bulk_load_disjoint().unwrap();
+        for k in &keys {
+            bl.add(k, load_ts, Some(&vec![7u8; 2_200_000])).unwrap();
+        }
+        db.finish_bulk_load(bl, sealed_ts, 0).unwrap();
+    }
+    pitr::archive(&inv, &base, &log).unwrap();
+    let held = |target: u64, name: &str| -> usize {
+        let out = scratch.path(name);
+        pitr::restore(&base, &log, &out, target, None).unwrap();
+        // A store-only restore puts the tree at dli/0.
+        let db = open(&out.join("dli").join("0"), opts.clone());
+        assert_eq!(db.get(b"seed", u64::MAX).unwrap().as_deref(), Some(b"base".as_slice()), "{name}: seed");
+        keys.iter().filter(|k| db.get(k, u64::MAX).unwrap().is_some()).count()
+    };
+    assert!(baseline < load_ts);
+    assert_eq!(held(load_ts - 1, "before"), 0, "a target before the load restores none of it");
+    assert_eq!(held(load_ts, "at"), 5, "the load's version restores all of it");
+    assert_eq!(held(load_ts + 1, "after-one"), 5, "a version between the load and its seal restores all of it");
+    assert_eq!(held(sealed_ts, "sealed"), 5);
+}

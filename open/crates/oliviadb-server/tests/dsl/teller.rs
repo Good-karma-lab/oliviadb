@@ -47,8 +47,21 @@ fn main() {
     // prefix: the first key part.
     let p = db.list(txns()).prefix(T1).send().unwrap();
     assert_eq!(amounts(&p), ["-4.50", "-3.00"]);
-    // More than the grant's limit is refused.
-    assert_eq!(db.list(txns()).limit(101).send().unwrap_err().status(), Some(403));
+    // count (native-protocol.md 4.6): the nodes the profile shows, summed over pages of `limit` examined.
+    assert_eq!(db.list(txns()).count().unwrap(), 3);
+    // Past the first page the count reads at the first page's version (as_of), which this
+    // profile (consistency strong) does not allow: 403, not a wrong number.
+    assert_eq!(db.list(txns()).limit(2).count().unwrap_err().status(), Some(403));
+    // where: the nodes of a page that hold the value; the other transaction is the M2 one.
+    let m1 = db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M1"))).send().unwrap();
+    assert_eq!(amounts(&m1), ["-4.50", "-3.00"]);
+    assert_eq!(db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M2"))).count().unwrap(), 1);
+    // A page of `limit` examined: the first page examines the newest one only (M2), so it has no
+    // match and still continues.
+    let first = db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M1"))).limit(1).send().unwrap();
+    assert!(first.nodes.is_empty() && first.next.is_some());
+    // More than the grant's limit is refused by the SDK (Error::Config), not sent.
+    assert!(matches!(db.list(txns()).limit(101).send().unwrap_err(), oliviadb::Error::Config(_)), "refused before anything is sent");
 
     // update Customer/{id}/Account/{n} fields(status): the patch has no other field.
     db.update(Customer::key("C1").account("A1"), AccountPatch::new().set_status(AccountStatus::Closed)).unwrap();
@@ -66,7 +79,7 @@ fn main() {
     assert_eq!(db.insert(Customer::key("C2").notes(), NewNote { text: "x".into() }).send().unwrap_err().status(), Some(404));
 
     // lookup card_by_pan -> Customer: the record's root as the get grant shows it.
-    assert_eq!(db.lookup(Index::card_by_pan("4111111111111111")).send().unwrap().map(|c| c.name), Some("Ada Lovelace".into()));
+    assert_eq!(db.lookup(Index::card_by_pan("4111111111111111")).send().unwrap().and_then(|h| h.root).map(|c| c.name), Some("Ada Lovelace".into()));
     assert_eq!(db.lookup(Index::card_by_pan("5500000000000004")).send().unwrap(), None, "another branch's card");
     println!("dsl teller: ok");
 }

@@ -26,6 +26,12 @@
 //!   together; a refused connection, a timeout, `429` and `500`, `502`, `503`, `504` are tried
 //!   again up to `retries` times (default 2) after 250 ms, 500 ms, 1 s ... (at most 4 s; a
 //!   `Retry-After` of up to 10 s is waited instead); other answers are not.
+//! * A request has a total time budget, `budget_ms` (default 20 000, below the 30 s of most
+//!   agent frameworks' HTTP clients): the tries and the waits between them together never
+//!   run past it, and a request that has spent it fails as unavailable naming the budget.
+//!   `408` is tried again like `429`; any other `4xx` and an answer with another number of
+//!   dimensions will not change by retrying, so the memory call fails as not retryable
+//!   (502, `model-refused`) with a text for the operator.
 //! * `batch` texts to a request (default 64 for the embedder, 100 passages for the
 //!   reranker); `concurrency` requests at a time per model (default 4), a request waits for a
 //!   free one for at most `timeout_ms`.
@@ -89,6 +95,8 @@ pub struct ExternalModel {
     pub api_key_env: Option<String>,
     pub batch: usize,
     pub timeout: Duration,
+    /// The most a request takes in all, tries and waits included.
+    pub budget: Duration,
     pub retries: u32,
     pub concurrency: usize,
     pub send_masked: bool,
@@ -102,8 +110,21 @@ impl ExternalModel {
     /// configuration file's directory.
     pub fn parse(what: &str, v: &serde_json::Map<String, Value>, base: &std::path::Path) -> Result<ExternalModel, String> {
         let embedder = what == "embedder";
-        let keys: &[&str] =
-            &["provider", "url", "model", "dims", "api_key_env", "batch", "timeout_ms", "retries", "concurrency", "send_masked", "insecure_http", "ca_file"];
+        let keys: &[&str] = &[
+            "provider",
+            "url",
+            "model",
+            "dims",
+            "api_key_env",
+            "batch",
+            "timeout_ms",
+            "budget_ms",
+            "retries",
+            "concurrency",
+            "send_masked",
+            "insecure_http",
+            "ca_file",
+        ];
         for k in v.keys() {
             if !keys.contains(&k.as_str()) || (!embedder && k == "dims") {
                 return Err(format!(
@@ -163,6 +184,7 @@ impl ExternalModel {
             api_key_env: s("api_key_env")?,
             batch: n("batch", if embedder { 64 } else { 100 }, 1, 2048)? as usize,
             timeout: Duration::from_millis(n("timeout_ms", 10_000, 100, 600_000)?),
+            budget: Duration::from_millis(n("budget_ms", 20_000, 1_000, 600_000)?),
             retries: n("retries", 2, 0, 10)? as u32,
             concurrency: n("concurrency", 4, 1, 256)? as usize,
             send_masked: flag("send_masked")?,
@@ -181,13 +203,14 @@ impl ExternalModel {
         let key = self.api_key_env.as_deref().map_or("no key".to_string(), |e| format!("key from ${e}"));
         let dims = if self.dims > 0 { format!(", {} dimensions", self.dims) } else { String::new() };
         format!(
-            "{} at {} ({key}{dims}, batch {}, {} at a time, timeout {} ms, {} retries{})",
+            "{} at {} ({key}{dims}, batch {}, {} at a time, timeout {} ms, {} retries, budget {} ms{})",
             self.id(),
             self.url,
             self.batch,
             self.concurrency,
             self.timeout.as_millis(),
             self.retries,
+            self.budget.as_millis(),
             if self.send_masked { ", text masked before it is sent" } else { "" }
         )
     }
@@ -284,6 +307,7 @@ pub struct Client {
     limit: Limiter,
     masker: Option<Arc<dyn TextMasker>>,
     what: &'static str,
+    health: Mutex<oliviadb_memory::text::ModelHealth>,
 }
 
 impl std::fmt::Debug for Client {
@@ -318,7 +342,16 @@ impl Client {
             return Err(format!("models.{what}.send_masked: needs the personal-data masker (\"masker\": true in the models block)"));
         }
         let tls = if url.tls { Some(client_tls(cfg.ca_file.as_deref()).map_err(|e| format!("models.{what}: {e}"))?) } else { None };
-        Ok(Client { cfg: cfg.clone(), url, key, tls, limit: Limiter { free: Mutex::new(cfg.concurrency), cv: Condvar::new() }, masker, what })
+        Ok(Client {
+            cfg: cfg.clone(),
+            url,
+            key,
+            tls,
+            limit: Limiter { free: Mutex::new(cfg.concurrency), cv: Condvar::new() },
+            masker,
+            what,
+            health: Mutex::new(oliviadb_memory::text::ModelHealth { model: cfg.id(), ..Default::default() }),
+        })
     }
 
     /// The text as it is sent: masked under `send_masked`.
@@ -337,15 +370,18 @@ impl Client {
         }
     }
 
-    /// POST `body`, tried again as the block says; the answer's JSON.
+    /// POST `body`, tried again as the block says, all within `budget_ms`; the answer's JSON.
     fn post(&self, body: &Value) -> Result<Value, Failure> {
         let bytes = serde_json::to_vec(body).unwrap();
+        let begun = Instant::now();
+        let deadline = begun + self.cfg.budget;
         let mut attempt = 0;
         loop {
             let started = Instant::now();
+            let until = (started + self.cfg.timeout).min(deadline);
             let r = {
-                let _slot = self.limit.take(started + self.cfg.timeout).map_err(Failure::transient)?;
-                self.once(&bytes, started + self.cfg.timeout)
+                let _slot = self.limit.take(until).map_err(Failure::transient)?;
+                self.once(&bytes, until)
             };
             let (retry, wait, err) = match r {
                 Ok((200..=299, _, b)) => {
@@ -353,21 +389,49 @@ impl Client {
                 }
                 Ok((status, retry_after, b)) => {
                     let text = self.scrub(&String::from_utf8_lossy(&b[..b.len().min(300)]));
-                    let again = matches!(status, 429 | 500 | 502 | 503 | 504);
+                    let again = matches!(status, 408 | 429 | 500 | 502 | 503 | 504);
                     (again, retry_after, format!("{} answered {status}: {}", self.cfg.url, text.trim()))
                 }
                 Err(e) => (true, None, self.scrub(&e)),
             };
+            let tries = if attempt > 0 { format!(" (after {} tries)", attempt + 1) } else { String::new() };
             if !retry || attempt >= self.cfg.retries {
-                let tries = if attempt > 0 { format!(" (after {} tries)", attempt + 1) } else { String::new() };
                 return Err(Failure { transient: retry, msg: format!("{err}{tries}") });
             }
             let backoff = Duration::from_millis(250u64 << attempt.min(4)).min(Duration::from_secs(4));
             let wait = wait.map(|w| w.min(Duration::from_secs(10))).unwrap_or(backoff + jitter(backoff));
+            // A wait that would run past the budget is not started: the request ends now.
+            if Instant::now() + wait >= deadline {
+                return Err(Failure::transient(format!(
+                    "{err}{tries}; the budget of {} ms (models.{}.budget_ms) for one request is spent",
+                    self.cfg.budget.as_millis(),
+                    self.what
+                )));
+            }
             attempt += 1;
             crate::elog!("oliviadb-server: models.{}: {err}; try {} of {} in {} ms", self.what, attempt + 1, self.cfg.retries + 1, wait.as_millis());
             std::thread::sleep(wait);
         }
+    }
+
+    /// Count the outcome of one request of the model (after its retries) for the health report.
+    fn note<T>(&self, r: Result<T, Failure>) -> Result<T, Failure> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut h = self.health.lock().unwrap();
+        h.calls += 1;
+        match &r {
+            Ok(_) => {
+                h.consecutive_failures = 0;
+                h.last_ok_at_ms = Some(now);
+            }
+            Err(f) => {
+                h.failures += 1;
+                h.consecutive_failures += 1;
+                h.last_error = Some(f.msg.chars().take(500).collect());
+                h.last_error_at_ms = Some(now);
+            }
+        }
+        r
     }
 
     /// One request: status, `Retry-After`, body.
@@ -435,6 +499,11 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// The text a memory call fails with: a lasting failure starts with
+    /// [`oliviadb_memory::text::MODEL_REFUSED`] so the server answers it as not retryable.
+    fn text(self) -> String {
+        if self.transient { self.msg } else { format!("{}: {}", oliviadb_memory::text::MODEL_REFUSED, self.msg) }
+    }
     fn transient(msg: String) -> Failure {
         Failure { transient: true, msg }
     }
@@ -520,6 +589,15 @@ impl From<std::io::Error> for Answer {
 /// An HTTP/1.1 answer: status, `Retry-After` (seconds), body (by `Content-Length`, chunked,
 /// or to the end of the connection).
 fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Vec<u8>), Answer> {
+    read_answer_limited(s, url, MAX_ANSWER).map(|(st, ra, _, body)| (st, ra, body))
+}
+
+/// [`read_answer`] with a bound `max` on the body, and the freshness the answer states
+/// (RFC 9111 section 5.2.2.1 `max-age`, less `Age`, section 5.1; `Duration::ZERO` for
+/// `no-store` or `no-cache`; None when it states none).
+type Limited = (u16, Option<Duration>, Option<Duration>, Vec<u8>);
+
+fn read_answer_limited(s: &mut dyn Read, url: &str, max: usize) -> Result<Limited, Answer> {
     let bad = |m: &str| Answer::Bad(format!("{url}: {m}"));
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 16384];
@@ -542,6 +620,7 @@ fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Ve
     let status_line = lines.next().unwrap_or("");
     let status: u16 = status_line.split(' ').nth(1).and_then(|x| x.parse().ok()).ok_or_else(|| bad("not an HTTP answer"))?;
     let (mut len, mut chunked, mut retry_after) = (None, false, None);
+    let (mut max_age, mut age, mut no_cache) = (None::<u64>, 0u64, false);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
@@ -549,13 +628,24 @@ fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Ve
             "content-length" => len = Some(v.parse::<usize>().map_err(|_| bad("a bad Content-Length"))?),
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "retry-after" => retry_after = v.parse::<u64>().ok().map(Duration::from_secs),
+            "age" => age = v.parse::<u64>().unwrap_or(0),
+            "cache-control" => {
+                for d in v.split(',') {
+                    let d = d.trim().to_ascii_lowercase();
+                    if d == "no-store" || d == "no-cache" {
+                        no_cache = true;
+                    } else if let Some(n) = d.strip_prefix("max-age=") {
+                        max_age = n.trim_matches('"').parse::<u64>().ok();
+                    }
+                }
+            }
             _ => {}
         }
     }
     let mut more = |rest: &mut Vec<u8>, at_least: usize| -> Result<bool, Answer> {
         while rest.len() < at_least {
-            if rest.len() > MAX_ANSWER {
-                return Err(bad("an answer of more than 256 MiB"));
+            if rest.len() > max {
+                return Err(bad("an answer of more than the allowed size"));
             }
             let n = s.read(&mut chunk)?;
             if n == 0 {
@@ -580,8 +670,8 @@ fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Ve
             };
             let size_text = String::from_utf8_lossy(&rest[at..line_end]).to_string();
             let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16).map_err(|_| bad("a bad chunk size"))?;
-            if size > MAX_ANSWER || out.len() + size > MAX_ANSWER {
-                return Err(bad("an answer of more than 256 MiB"));
+            if size > max || out.len() + size > max {
+                return Err(bad("an answer of more than the allowed size"));
             }
             let data = line_end + 2;
             if size == 0 {
@@ -595,8 +685,8 @@ fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Ve
         }
         out
     } else if let Some(n) = len {
-        if n > MAX_ANSWER {
-            return Err(bad("an answer of more than 256 MiB"));
+        if n > max {
+            return Err(bad("an answer of more than the allowed size"));
         }
         if !more(&mut rest, n)? {
             return Err(bad("the connection closed before the whole answer"));
@@ -607,12 +697,13 @@ fn read_answer(s: &mut dyn Read, url: &str) -> Result<(u16, Option<Duration>, Ve
         more(&mut rest, usize::MAX)?;
         rest
     };
-    Ok((status, retry_after, body))
+    let fresh = if no_cache { Some(Duration::ZERO) } else { max_age.map(|m| Duration::from_secs(m.saturating_sub(age))) };
+    Ok((status, retry_after, fresh, body))
 }
 
 /// TLS of the clients: the system's trusted certificates (`SSL_CERT_FILE`, `SSL_CERT_DIR`
 /// as OpenSSL reads them), and those of `ca_file`.
-fn client_tls(ca_file: Option<&std::path::Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn client_tls(ca_file: Option<&std::path::Path>) -> Result<Arc<rustls::ClientConfig>, String> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
     let mut roots = rustls::RootCertStore::empty();
@@ -651,8 +742,10 @@ impl OpenAiEmbedder {
     fn request(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, Failure> {
         let c = &self.client;
         let input: Vec<String> = texts.iter().map(|t| c.outgoing(t)).collect();
-        let v = c.post(&json!({"model": c.cfg.model, "input": input, "encoding_format": "float"}))?;
-        self.vectors(&v, texts.len()).map_err(Failure::lasting)
+        c.note(
+            c.post(&json!({"model": c.cfg.model, "input": input, "encoding_format": "float"}))
+                .and_then(|v| self.vectors(&v, texts.len()).map_err(Failure::lasting)),
+        )
     }
 
     /// The vectors of an answer to `n` texts, in their order.
@@ -707,11 +800,17 @@ impl Embedder for OpenAiEmbedder {
     fn model_id(&self) -> &str {
         &self.id
     }
+    fn health(&self) -> Option<oliviadb_memory::text::ModelHealth> {
+        Some(self.client.health.lock().unwrap().clone())
+    }
+    fn sends_masked(&self) -> bool {
+        self.client.cfg.send_masked && self.client.masker.is_some()
+    }
     fn dims(&self) -> usize {
         self.client.cfg.dims
     }
     fn try_embed(&self, s: &str) -> Result<Vec<f32>, String> {
-        self.request(&[s]).map(|mut v| v.remove(0)).map_err(|f| f.msg)
+        self.request(&[s]).map(|mut v| v.remove(0)).map_err(Failure::text)
     }
     fn try_embed_query(&self, s: &str) -> Result<Vec<f32>, String> {
         self.try_embed(s)
@@ -719,7 +818,7 @@ impl Embedder for OpenAiEmbedder {
     fn try_embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
         let mut out = Vec::with_capacity(texts.len());
         for c in texts.chunks(self.client.cfg.batch) {
-            out.extend(self.request(c).map_err(|f| f.msg)?);
+            out.extend(self.request(c).map_err(Failure::text)?);
         }
         Ok(out)
     }
@@ -736,24 +835,31 @@ impl CohereReranker {
         Ok(CohereReranker { client: Client::new("reranker", cfg, masker)?, id: cfg.id() })
     }
 
-    fn request(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>, String> {
+    fn request(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>, Failure> {
         let c = &self.client;
         let docs: Vec<String> = passages.iter().map(|p| c.outgoing(p)).collect();
-        let v = c
-            .post(&json!({"model": c.cfg.model, "query": c.outgoing(query), "documents": docs, "top_n": passages.len(), "return_documents": false}))
-            .map_err(|f| f.msg)?;
-        let results = v["results"].as_array().ok_or_else(|| format!("{}: no \"results\" in the answer", c.cfg.url))?;
-        let mut out: Vec<Option<f32>> = vec![None; passages.len()];
+        c.note(
+            c.post(&json!({"model": c.cfg.model, "query": c.outgoing(query), "documents": docs, "top_n": passages.len(), "return_documents": false}))
+                .and_then(|v| self.scores(&v, passages.len())),
+        )
+    }
+
+    fn scores(&self, v: &Value, n: usize) -> Result<Vec<f32>, Failure> {
+        let c = &self.client;
+        let results = v["results"].as_array().ok_or_else(|| Failure::lasting(format!("{}: no \"results\" in the answer", c.cfg.url)))?;
+        let mut out: Vec<Option<f32>> = vec![None; n];
         for r in results {
             let (Some(i), Some(s)) = (r["index"].as_u64(), r["relevance_score"].as_f64()) else {
-                return Err(format!("{}: a result without \"index\" and \"relevance_score\"", c.cfg.url));
+                return Err(Failure::lasting(format!("{}: a result without \"index\" and \"relevance_score\"", c.cfg.url)));
             };
             match out.get_mut(i as usize) {
                 Some(slot @ None) => *slot = Some(s as f32),
-                _ => return Err(format!("{}: an answer whose indexes do not match the {} passages sent", c.cfg.url, passages.len())),
+                _ => return Err(Failure::lasting(format!("{}: an answer whose indexes do not match the {} passages sent", c.cfg.url, n))),
             }
         }
-        out.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| format!("{}: {} passages sent, {} scores returned", c.cfg.url, passages.len(), results.len()))
+        out.into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Failure::lasting(format!("{}: {} passages sent, {} scores returned", c.cfg.url, n, results.len())))
     }
 }
 
@@ -765,13 +871,80 @@ impl Reranker for CohereReranker {
     fn model_id(&self) -> &str {
         &self.id
     }
+    fn health(&self) -> Option<oliviadb_memory::text::ModelHealth> {
+        Some(self.client.health.lock().unwrap().clone())
+    }
     fn try_score(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>, String> {
         let mut out = Vec::with_capacity(passages.len());
         for c in passages.chunks(self.client.cfg.batch) {
-            out.extend(self.request(query, c)?);
+            out.extend(self.request(query, c).map_err(Failure::text)?);
         }
         Ok(out)
     }
+}
+
+/// What a `GET` answered: the status, the freshness the answer states (see
+/// [`read_answer_limited`]) and the body.
+pub struct HttpAnswer {
+    pub status: u16,
+    pub fresh_for: Option<Duration>,
+    pub body: Vec<u8>,
+}
+
+/// Check that `url` is one [`http_get`] may fetch: `https://`, or `http://` to a loopback
+/// address (a test, a sidecar on the same host); never a user or password in it.
+pub fn check_fetch_url(url: &str) -> Result<(), String> {
+    let u = Url::parse(url)?;
+    if !u.tls && !u.loopback() {
+        return Err(format!("{url:?}: https:// (plain http only to a loopback address)"));
+    }
+    Ok(())
+}
+
+/// One `GET` of `url` within `timeout`, no redirects followed, a body of at most `max_body`
+/// bytes. `tls`: the client configuration of an `https://` URL ([`client_tls`]).
+pub fn http_get(url: &str, tls: Option<&Arc<rustls::ClientConfig>>, timeout: Duration, max_body: usize) -> Result<HttpAnswer, String> {
+    let u = Url::parse(url)?;
+    let until = Instant::now() + timeout;
+    let left = || until.saturating_duration_since(Instant::now());
+    let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port).to_socket_addrs().map_err(|e| format!("{url}: {e}"))?.collect();
+    let mut tcp = None;
+    let mut last = format!("{url}: no address");
+    for a in addrs {
+        if left().is_zero() {
+            return Err(format!("{url} did not answer within {} ms", timeout.as_millis()));
+        }
+        match TcpStream::connect_timeout(&a, left()) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = format!("{url}: {e}"),
+        }
+    }
+    let tcp = tcp.ok_or(last)?;
+    let head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: oliviadb-server/{}\r\n\r\n",
+        u.path,
+        u.host_header(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let io = |e: std::io::Error| format!("{url}: {e}");
+    let mut stream: Box<dyn ReadWrite> = if u.tls {
+        let cfg = tls.ok_or_else(|| format!("{url}: no TLS client configuration"))?;
+        let name = rustls::pki_types::ServerName::try_from(u.host.clone()).map_err(|e| format!("{url}: {e}"))?;
+        let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| format!("{url}: {e}"))?;
+        Box::new(Deadline { inner: rustls::StreamOwned::new(conn, tcp), until })
+    } else {
+        Box::new(Deadline { inner: tcp, until })
+    };
+    stream.write_all(head.as_bytes()).map_err(io)?;
+    stream.flush().map_err(io)?;
+    let (status, _, fresh_for, body) = read_answer_limited(&mut *stream, url, max_body).map_err(|e| match e {
+        Answer::Io(e) => io(e),
+        Answer::Bad(m) => m,
+    })?;
+    Ok(HttpAnswer { status, fresh_for, body })
 }
 
 #[cfg(test)]

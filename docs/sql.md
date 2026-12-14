@@ -48,7 +48,7 @@ For a store that no server holds, the projection is a server of its own, `olivia
 |---|---|---|
 | The network server (schema-described data, and DBD/PSB-described data beside DL/I programs) | `"sql": {"listen": "127.0.0.1:5433", "users": [...]}` in `config.json` | leave out `sql` |
 | One machine | run `oliviadb-sql-server --config sql.json` (the file below) | stop the process |
-| The container image | on by default: port 5432, the demo bank's databases (`OLIVIADB_REPLICA`, `OLIVIADB_LIBRARY` and `OLIVIADB_AGENT_PSB` choose others), user `OLIVIADB_SQL_USER` (default `oliviadb`) with the password `OLIVIADB_SQL_PASSWORD` or the generated `/data/sql-password` | `OLIVIADB_SQL=0` ([the container image](docker.md)) |
+| The container image | on with the demo or custom SQL paths: port 5432, the demo bank's databases (`OLIVIADB_REPLICA`, `OLIVIADB_LIBRARY` and `OLIVIADB_AGENT_PSB` choose others), user `OLIVIADB_SQL_USER` (default `oliviadb`) with the password `OLIVIADB_SQL_PASSWORD` or the generated `/data/sql-password` | `OLIVIADB_SQL=0` ([the container image](docker.md)) |
 | An HA pair (Enterprise) | `oliviadb-ha-node ... --sql sql.json` on each node: the standby serves, the primary refuses sessions while it has a standby | leave out `--sql` |
 
 The configuration file of `oliviadb-sql-server` is JSON; paths in it are relative to the file:
@@ -60,6 +60,7 @@ The configuration file of `oliviadb-sql-server` is JSON; paths in it are relativ
 | `databases` | the DBDs served | those the users' PSBs name |
 | `users` | each `{"name", "password", "psb", "attrs", "scan_rows", "timeout_ms"}`: the password as a SCRAM-SHA-256 verifier (`oliviadb-sql-server --scram`, below), the profile PSB, the user's attributes for row rules (`$USER.<attribute>`), the user's [limits](#limits) | required |
 | `tls` | `{"cert", "key"}` (PEM files): TLS for clients that ask for it | none |
+| `require_tls` | refuse a connection that has not negotiated TLS (SQLSTATE 28000, before any password exchange): libpq's `sslmode=disable`, or a negotiation stripped on the way, cannot carry query results in clear. `false` admits plaintext beside TLS | `true` when `tls` is set; `true` without `tls` is refused at start |
 | `key_file` | 32 bytes: the key of TOKEN masks (the agent API's key file gives the same tokens) | a new random key at each start |
 | `max_connections`, `max_connections_per_address` | sessions in all (one more is refused with SQLSTATE 53300), and from one client address | 100; 0 (no limit per address) |
 | `auth_timeout_ms`, `idle_timeout_ms` | time a client has to authenticate; time an authenticated session may stay idle | 60 000; 0 (no limit) |
@@ -318,6 +319,12 @@ The `sql` section of the network server's configuration:
 | `users` | each `{"name", "password", "tenant", "principal", "attrs", "scan_rows", "timeout_ms"}`: the password as a SCRAM-SHA-256 verifier (`oliviadb-sql-server --scram`), the tenant and principal the user reads as (the schema's profile for that principal applies), the attributes its `rows` rules read (`$user.<attribute>`), the user's [limits](#limits); or, for data described by a DBD/PSB, `"psb"` (the agent PSB's file) in place of `tenant` and `principal` ([beside DL/I programs](#beside-dli-programs)) | required |
 | `key_file` | 32 bytes: the key of TOKEN masks of users with a `psb` | a new random key at each start |
 | `max_connections`, `max_connections_per_address`, `auth_timeout_ms`, `idle_timeout_ms` | as for `oliviadb-sql-server` | as there |
+| `require_tls` | as for `oliviadb-sql-server`; the certificate is the server's `tls` | `true` when the server has a certificate |
+
+A user's `principal` must match a profile of the schema: a user whose principal matches
+none is refused when the server starts (naming the user and the principal; on a `staging`
+server a warning on standard error) and at login, instead of seeing an empty catalog. This
+catches a typo in the configuration.
 
 The server's `tls` certificate serves the projection too. `OLIVIADB_SQL_LOG=1` logs statements.
 
@@ -668,14 +675,14 @@ Served by `oliviadb-server` with an `sql` section (`oliviadb_server::sql`), on t
 | schema | aggregate (lower case) |
 | table | node type (its name; its type path with `_` when two types share a name) |
 | column | key part or field (lower case, other characters as `_`) |
-| primary key | the key parts of the type's ancestors (`<type>_<part>`) and its own, plus `seq` (`<type>_seq`) for types whose twins share a key |
+| primary key | the key parts of the type's ancestors (`<type>_<part>`) and its own, plus `seq` (`<type>_seq`) for types whose twins share a key; the occurrence number counts the twins from 1. When a key part of the type is itself called `seq`, the occurrence column is `<type>_seq` (and `<type>_<type>_seq` among the key columns of its children's tables), so no table has two columns of one name |
 | foreign key | the ancestors' key columns, referencing the parent's table |
 
 * **Types**: `string(n)` `character varying(n)`; `decimal(p,s)` `numeric(p,s)`; `int8`, `int16`,
   `uint8` `smallint`; `int32`, `uint16` `integer`; `int64`, `uint32` `bigint`; `uint64`
-  `numeric(20,0)`; `date` `date`; `timestamp` `timestamp with time zone` (shown in UTC,
+  `numeric(20,0)`; `date` `date` (compared with text as a date, see [SQL](#sql)); `timestamp` `timestamp with time zone` (shown in UTC,
   `2026-03-01 10:00:00+00`); `bool` `boolean`; `float64` `double precision` (written as
-  PostgreSQL 16 writes it: `1.2e-05`, `1e+15`); `bytes(n)` `bytea`; `enum` (its member's name),
+  PostgreSQL 16 writes it: `1.2e-05`, `1e+15`); `bytes(n)` `bytea`; `enum` (the code the schema stores for the member, `open = "O"` shows `O`; a condition compares with the code),
   `text`, `ref` `text`. A masked field is `text`. Variant fields are columns of the type's
   table, NULL in rows of another case.
 * **Rights**, as on the network API: the user reads as its tenant's principal under the
@@ -717,10 +724,21 @@ refused (`22023`). A version beyond what the node holds is refused.
   fixed prefix of the key before it) seeks to the bound and stops after the rows the
   statement wants, and a table's scan skips each row's children; equalities on every part of a
   synchronous lookup index (`lookup` granted by the profile) read the index entry and the
-  record. Text keys compare by bytes and integer keys by value; keys of other types (decimal,
-  date, timestamp, descending parts) and asynchronous indexes still scan.
-* `EXPLAIN` shows the plan: `Index Scan using <table>_pkey` with the key condition, or
-  `Seq Scan`, the filters, the row predicate, the version read, and the limits.
+  record. `key IN (a, b, ...)` is one lookup per distinct value (so a `get`-only grant may
+  use it), and an upper bound (`key < x`, `key <= x`, `key BETWEEN x AND y`, with or without a
+  lower bound) stops the walk at the bound; a query with neither bound reads the keys from
+  the first to the last. Text keys compare by bytes and integer keys by value; keys of other
+  types (decimal, date, timestamp, descending parts) and asynchronous indexes still scan.
+  `ORDER BY key DESC LIMIT n` (every ORDER BY column descending, in key order, no `DISTINCT`
+  or aggregate) reads the key range backwards from its last key and stops after the rows
+  the statement wants, so a table far over `scan_rows` still answers; `EXPLAIN` shows `Key
+  order: backwards`. Without a `LIMIT`, with a mixed `ASC`/`DESC`, on a table with twin
+  levels, or through a lookup index, the rows are read forwards and sorted.
+* `EXPLAIN` requires the user's `"profile": true` grant. It shows the primary or usable
+  lookup index (`Index Scan ... Index Cond: (id = ANY (...))` for an `IN` list), or `Seq
+  Scan` with the lines `Key lower bound pushed on` / `Key upper bound pushed on` when the
+  walk is a key range, with filters (values omitted), read mode and limits. `EXPLAIN ANALYZE` also runs the read and shows actual output rows, entries
+  examined and phase timings. See [Observability and profiling](observability.md).
 * **Limits** come from the user's profile in the configuration: `scan_rows` (rows a
   statement's scans without a key may read; default 100 000; `"unlimited"`) and
   `timeout_ms` (default 30 000), lowered by `SET statement_timeout`. Exceeding them ends
@@ -746,12 +764,33 @@ transactions are refused with `25006`; with [writes as DL/I calls](#writes-as-dl
 * functions: `count sum min max avg string_agg bool_and bool_or`, `upper lower trim
   length substr concat coalesce nullif abs round`, `version() current_database()
   current_schema() current_user`, `oliviadb_version() oliviadb_role() oliviadb_position()`;
+* dates and times: a text literal or an untyped parameter compared with a `date` or
+  `timestamptz` column is read as that type first (ISO 8601 forms: `2026-03-01T10:00:00Z`,
+  `2026-03-01 06:00:00-05`, fractions of any length; a zone in the text of a `date` is
+  ignored), so `opened > '2026-03-01T10:00:00Z'` compares instants, not text; text that does
+  not read is 22007 (invalid input syntax) or 22008 (field out of range); `date '...'`,
+  `timestamp '...'`, `timestamptz '...'`, `::date`, `::timestamp`, `::timestamptz`, `CAST(x
+  AS ...)`; `date_trunc(field, ts)` (`microseconds` to `millennium`, `week` by ISO weeks; no
+  time zone argument), `extract(field FROM ts)` and `date_part('field', ts)` (`year`,
+  `month`, `day`, `hour`, `minute`, `second`, `milliseconds`, `microseconds`, `quarter`,
+  `decade`, `century`, `millennium`, `dow`, `isodow`, `doy`, `week`, `epoch`), `now()`,
+  `current_date`. Other input forms of PostgreSQL (`3/1/2026`, month names) are refused with
+  22007, and the time zone is UTC;
+* types of expressions follow PostgreSQL: `10/3` is `int4` (integer division), `10.0/3`
+  `numeric`, `1.5::float8` `float8`, an aggregate or scalar subquery over `count` `int8`;
+  integer arithmetic stays in its width and fails with 22003 past it (`integer out of range`,
+  `bigint out of range`), also in the RowDescription of a Describe;
 * `SET`, `RESET`, `SHOW`, `BEGIN`/`COMMIT`/`ROLLBACK` (each statement reads the newest
   version, or the session's `oliviadb.as_of`), `EXPLAIN`.
 
+Column names are checked when a statement is planned, not when a row is evaluated: a name the
+profile's table does not have (a typo, or a column hidden by `SENFLD`, `except` or `fields`)
+is SQLSTATE 42703 whatever the rows are, also on an empty result, with a false `WHERE`,
+and in the columns a client's Describe asks for (PostgreSQL 16 documentation, Appendix A).
+
 Not supported (refused by name): `UNION`/`INTERSECT`/`EXCEPT`, `RIGHT`/`FULL` joins,
-window functions other than `row_number`, floating-point literals, `COPY`, the function
-call protocol. Texts compare by code points (no collations).
+window functions other than `row_number`, floating-point literals, `COPY` (0A000, also
+`COPY (SELECT ...) TO STDOUT`), the function call protocol. Texts compare by code points (no collations).
 
 ### Catalogs
 
@@ -764,51 +803,33 @@ what the session's profile lets it see. A few client queries that use constructs
 the subset are answered from the projection's own catalogs (psql's publications and
 triggers of a table, pgJDBC's primary and foreign key metadata; `oliviadb_sql::pgcat`).
 
-Tested clients: psql 16 and 19 (`\dt`, `\dn`, `\d table` with keys and referencing tables,
-queries, TLS; psql 19 starts its describe queries with a comment, which the projection skips
-as PostgreSQL's lexer does) and pgJDBC 42.7.15 (statements, prepared statements with server-side
-preparation and binary transfer, `ResultSetMetaData`, `DatabaseMetaData.getTables`,
-`getColumns`, `getPrimaryKeys`, `getImportedKeys`).
+Also answered (PostgreSQL 16 documentation, "System Catalogs", chapter 53): `pg_database`
+(the served database: owner, UTF8, libc provider, `C` collation, no access list), `pg_roles`
+and `pg_user` (the catalogs' owner and the session's own role, which can log in; no other
+attribute), an empty `pg_proc` (the projection defines no functions), and
+`(array)[n]` subscripts, `current_schemas`, `array_to_string`, `pg_encoding_to_char`,
+`replace`, `(VALUES ...) alias(columns)` in FROM. pgJDBC's `getIndexInfo` is answered with
+the primary key of each table, one row per key part (`TYPE` 3, `ASC_OR_DESC` `A`).
+A table has no other index.
 
-### Protocol and authentication
+Tested clients (what was run; `x` = works, read-only):
 
-PostgreSQL frontend/backend protocol 3.0: simple and extended query (named statements and
-portals, `Execute` with a row limit, binary results for integers, numeric, text and
-bytea, binary parameters for integers and text), cancel requests. Authentication is
-SCRAM-SHA-256 (no channel binding); an unknown user goes through the same exchange and
-fails like a wrong password. TLS when the configuration names a certificate.
+| Client | Calls | Result |
+|---|---|---|
+| psql 16 (container `postgres:16`; `tools/psql-docker.sh`) | `\dt`, `\dn`, `\d` and `\d+` of a table, `\l`, `\du`, `\df`, `\gdesc`, queries, `EXPLAIN` | x |
+| psql 19 | `\dt`, `\dn`, `\d` (its describe queries start with a comment, which is skipped as PostgreSQL's lexer does), TLS | x |
+| pgJDBC 42.7.15 | statements, prepared statements with server-side preparation and binary transfer, `ResultSetMetaData`, `DatabaseMetaData.getSchemas`, `getTables`, `getColumns`, `getPrimaryKeys`, `getImportedKeys`, `getIndexInfo` | x |
+| pgJDBC 42.7.4 | `getIndexInfo` (it writes the schema and table as literals); `getPrimaryKeys` is refused with 42601 | partly |
+| DBeaver, DataGrip, Metabase, Power BI / ODBC | not run: they issue the catalog queries above (and others) | untested |
 
-### Configuration
-
-```json
-{
-  "listen": "0.0.0.0:5432",
-  "replica": "replica", "library": "library",
-  "databases": ["CUSTDB"],
-  "load": [{"dbd": "CUSTDB", "unload": "CUSTUNLD.rdw"}],
-  "apply": ["capture.log"],
-  "tls": {"cert": "server.pem", "key": "server.key"},
-  "key_file": "master.key",
-  "users": [
-    {"name": "teller", "password": "SCRAM-SHA-256$4096:...", "psb": "teller.psb",
-     "attrs": {"branch": "NORTH"}, "scan_rows": 100000, "timeout_ms": 30000}
-  ]
-}
-```
-
-`printf '%s\n' "$PASSWORD" | oliviadb-sql-server --scram` prints a verifier for `password`
-(the password is read from standard input; on the command line it is refused, since other users
-see command lines) (`"plain:..."` is
-accepted for tests). `load` fills a replica directory that does not exist yet from
-unloaded databases (`"format"`: the build's first unload reader when absent; the
-enterprise build reads IMS HD Reorganization Unload data sets, format `hd`, and the other
-formats of `oliviadb-dli-migrate`); `apply` applies change logs (units already applied are
-skipped): a file name is read by the build's first change log reader, `{"log": FILE,
-"format": NAME}` by the reader of that format. The open build has no such readers and
-refuses `load` and `apply`; the enterprise build (`oliviadb-ha-node --sql`) reads IMS logs with data
-capture records (format `ims-data-capture`, crate `oliviadb-dli-capture`). Relative paths are
-relative to the file.
-`OLIVIADB_SQL_LOG=1` logs statements and errors on standard error.
+`pgjdbc_metadata_calls_answer` and `psql_describes_a_table` in
+`open/crates/oliviadb-server/tests/sql_native.rs` run the real clients (a `java` and the
+driver jar named by `OLIVIADB_PGJDBC_JAR`; `OLIVIADB_PSQL`, which may be
+`tools/psql-docker.sh`); without them they report themselves skipped.
+`psql_and_jdbc_catalog_queries_answer` runs the recorded queries of both clients
+(`tests/fixtures/sql_clients/`, taken from the log of a PostgreSQL 16 server) in the session.
+Index metadata beyond the primary key, `pg_description` comments and privileges
+(`datacl`) are empty or absent.
 
 ### Evidence
 
@@ -834,18 +855,20 @@ ROWS absent, writes refused.
 
 ### Open
 
+* `IN` on two parts of one composite key looks up by the first and filters on the other.
+* NULL on data described by a DBD, a copybook or a Java class: such a layout has no NULL
+  (`docs/schema-language.md`, optional fields), a blank or zero is that value. Use `NULLIF` in the
+  query where a blank means none.
 * Indexes beyond the primary key: secondary indexes (XDFLD) are not used by plans yet;
   asynchronous indexes with a freshness mark are not built.
 * Range conditions on key columns are filters on a scan, except the lower bound of a text or
   integer key on schema-described data above (character keys sort by their
   encoded bytes, SQL texts by code points); 88-level meanings are not columns.
 * Logical databases and logical relationships, GSAM, HSAM: not served (as for agents).
-* ODBC and BI tools beyond psql and pgJDBC are untested; Arrow Flight for extracts.
+* ODBC and BI tools beyond psql and pgJDBC are untested (see the clients table under Catalogs); Arrow Flight for extracts.
 * The change stream is applied at startup (`apply`); a node that applies a live stream
   embeds `oliviadb_sql::server::Server` next to its applier.
 * Schema-described data: a scan walks the aggregate's entries from the fixed key prefix and
   counts every entry it reads against `scan_rows` (the children of a row are skipped, the
   other node types of a level are not); lookup indexes are used for equalities on all their
-  parts only, `EXPLAIN` does not show the bound or the index yet; variants are columns, not views; the
-  projection runs on the network server of a single node, not on an HA standby; pgJDBC is
-  untested against it.
+  parts only; variants are columns, not views; the projection runs on the network server of a single node, not on an HA standby; pgJDBC and psql are tested against it.

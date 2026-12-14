@@ -392,6 +392,8 @@ test suite.
 
 ## What is open
 
+* Test support (issue 119, done in 0.5.0): `OliviaDbContainer` for Java, TypeScript, Python and Rust (with fresh tenants, NDJSON fixtures and an ephemeral option), Spring Boot `@ServiceConnection`, the server's ephemeral mode (`"dir": ":memory:"` with `"ephemeral": true`), and the Rust in-process mode `oliviadb-embedded`, published to crates.io. Open: an in-process mode for Java, Python and JavaScript (they use the container or the server binary in ephemeral mode; [testing](testing.md)).
+* Aggregate queries beyond keys (issue 114): `sum`, `min` and `max` over a listing are served (HTTP, native, MCP: [queries](queries.md)); the generated code of all four languages has the typed `sum`/`min`/`max` of a listing (field handles, exact decimals, none for no value); open: aggregates over index ranges, `avg`, grouping, sorting by anything but the key; typed rows for the SQL projection are a decision, not a gap ([queries](queries.md)).
 * Multiple positioning (PCB POS=M): built on physical databases (`oliviadb-dli`
   program/multipos.rs, tests multiple_positioning.rs from Application Programming Table 41).
   DEDBs: POS= disregarded, multiple positioning with more than two dependent segment types

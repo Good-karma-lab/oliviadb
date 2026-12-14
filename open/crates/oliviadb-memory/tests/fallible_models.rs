@@ -24,9 +24,23 @@ struct Service {
     down: AtomicBool,
     texts: AtomicUsize,
     batches: AtomicUsize,
+    sent: std::sync::Mutex<Vec<String>>,
+    masks: AtomicBool,
 }
 
 struct Remote(Arc<Service>);
+
+/// Finds the word "Ann".
+struct AnnMasker;
+
+impl oliviadb_memory::text::TextMasker for AnnMasker {
+    fn spans(&self, text: &str) -> Vec<(usize, usize, String)> {
+        text.match_indices("Ann").map(|(i, _)| (i, i + 3, "PERSON".to_string())).collect()
+    }
+    fn masker_id(&self) -> &str {
+        "test-ann"
+    }
+}
 
 impl Embedder for Remote {
     fn embed(&self, _: &str) -> Vec<f32> {
@@ -37,6 +51,9 @@ impl Embedder for Remote {
     }
     fn model_id(&self) -> &str {
         "test-remote:hash-64"
+    }
+    fn sends_masked(&self) -> bool {
+        self.0.masks.load(Ordering::SeqCst)
     }
     fn dims(&self) -> usize {
         64
@@ -53,6 +70,7 @@ impl Embedder for Remote {
         }
         self.0.batches.fetch_add(1, Ordering::SeqCst);
         self.0.texts.fetch_add(texts.len(), Ordering::SeqCst);
+        self.0.sent.lock().unwrap().extend(texts.iter().map(|t| t.to_string()));
         let h = HashEmbedder { dims: 64 };
         Ok(texts.iter().map(|t| h.embed(t)).collect())
     }
@@ -255,4 +273,33 @@ fn vectors_round_trip_as_text() {
     assert_eq!(r.iter().map(|i| (i.key.clone(), i.score)).collect::<Vec<_>>(), first);
     drop(m);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Each text goes to the service once (issue 162): an embedder that masks by itself gets
+/// the text, not the text and its masked form; and a text with nothing to mask is one text.
+#[test]
+fn a_text_is_sent_to_the_embedder_once() {
+    for masks in [true, false] {
+        let d = dir(&format!("once-{masks}"));
+        let svc = Arc::new(Service::default());
+        svc.masks.store(masks, Ordering::SeqCst);
+        let mut c = Config::new(&d, oliviadb_testkit::key("master-fallible"));
+        c.embedder = Arc::new(Remote(svc.clone()));
+        c.masker = Some(Arc::new(AnnMasker));
+        let m = Memory::open(c).unwrap();
+        let mut r = rem("s1", "Ann moved to Lisbon", &[]);
+        r.entities = vec![];
+        m.remember(&r).unwrap();
+        let sent = svc.sent.lock().unwrap().clone();
+        // A masking service gets the text once; another gets the text and its masked form.
+        assert_eq!(sent.len(), if masks { 1 } else { 2 }, "{sent:?}");
+        assert!(sent.iter().all(|t| t.matches("[PERSON]").count() <= 1 && !t.contains("[[")), "{sent:?}");
+        svc.sent.lock().unwrap().clear();
+        let mut r = rem("s2", "Probe state: down", &[]);
+        r.entities = vec![];
+        m.remember(&r).unwrap();
+        assert_eq!(svc.sent.lock().unwrap().len(), 1, "no personal data: the text and its masked form are one text");
+        drop(m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

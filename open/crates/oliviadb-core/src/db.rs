@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{self, Edit};
 use crate::memtable::{IKey, Memtable};
 use crate::node::{Freeze, FreezeKind, Node};
-use crate::table::{Table, TableBuilder, TableIter, TableMeta, cmp_ikey};
+use crate::table::{Table, TableBuilder, TableIter, TableMeta, TableRevIter, cmp_ikey};
 use crate::vfs::{VFile, Vfs, join};
 use crate::wal;
 use std::cmp::Ordering;
@@ -71,6 +71,14 @@ pub struct Options {
     /// one reads at an older version (agent memory's recall index). `None`: every key keeps
     /// the history the watermark allows.
     pub short_history: Option<ShortHistory>,
+    /// Keep this many bytes of zero-filled space ahead of the end of the write-ahead log
+    /// (0: none; the log grows by its appends). A sync of a log that only overwrites space
+    /// it already has persists the data alone; a sync of a log that grew must also persist
+    /// the new length, which on a journalling file system is a second, much slower write
+    /// (PostgreSQL keeps its WAL segments zero-filled for the same reason). Recovery reads
+    /// the log up to its first record that does not check out and cuts the file there, so
+    /// the zeros after the last commit are the torn tail it already knows.
+    pub log_prealloc: u64,
 }
 
 /// Which keys keep the short history (see [`Options::short_history`]).
@@ -105,11 +113,23 @@ impl Default for Options {
             max_immutable_memtables: 2,
             l0_stop_trigger: 12,
             short_history: None,
+            log_prealloc: 0,
         }
     }
 }
 
+/// The block size of stores read by key: 4 KiB. A point read of a small node pulls one block
+/// from the disk and keeps it in the cache; with the default 16 KiB the same cache holds a
+/// quarter of the distinct blocks, and a cyclic working set a little over the cache misses on
+/// every access (docs/benchmarks.md, "Every protocol, profiled").
+pub const POINT_READ_BLOCK_SIZE: usize = 4 << 10;
+
 impl Options {
+    /// The defaults with [`POINT_READ_BLOCK_SIZE`] blocks.
+    pub fn point_reads() -> Options {
+        Options { block_size: POINT_READ_BLOCK_SIZE, ..Options::default() }
+    }
+
     /// Small sizes so that tests and the simulator exercise flushes and compactions;
     /// flushes and compactions in the committing thread (deterministic).
     pub fn tiny() -> Options {
@@ -137,6 +157,9 @@ pub struct Stats {
     pub bytes_logged: u64,
     pub bytes_flushed: u64,
     pub bytes_compacted: u64,
+    /// Log syncs made by commits and by [`Db::sync_log`] (a commit left unsynced by
+    /// [`Db::commit_unsynced`] makes none).
+    pub log_syncs: u64,
     /// Commits that waited for background work at a limit of [`Options`], and how long
     /// they waited in total (microseconds).
     pub stalls: u64,
@@ -170,6 +193,10 @@ struct FlushOut {
 /// A compaction chosen by the foreground: inputs, the tables of the next level they
 /// overlap, whether nothing below overlaps (tombstones may go), the watermark.
 struct CompactPlan {
+    /// A reorg owns all the installed inputs at the cut, across all levels. Flushes
+    /// can still put new tables in level 0 while it writes the replacement.
+    /// Input run lengths for a reorg (empty for ordinary compaction).
+    runs: Vec<usize>,
     level: usize,
     inputs: Vec<Tab>,
     overlaps: Vec<Tab>,
@@ -187,6 +214,21 @@ struct CompactOut {
     bytes: u64,
 }
 
+/// Installed SST bytes when an online rewrite started and when it was published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReorgSpace {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+pub type ReorgReceiver = std::sync::mpsc::Receiver<std::result::Result<ReorgSpace, String>>;
+
+struct ReorgJob {
+    done: std::sync::mpsc::Sender<std::result::Result<ReorgSpace, String>>,
+    // Absent until the input set is fixed, after any preceding compaction.
+    before_bytes: Option<u64>,
+}
+
 /// What background jobs need of the tree (cloned into the thread).
 #[derive(Clone)]
 struct Env {
@@ -201,6 +243,8 @@ struct Env {
 }
 
 pub struct Db {
+    /// What the open replayed from the logs ([`Db::recovery`]).
+    recovery: Recovery,
     vfs: Arc<dyn Vfs>,
     dir: String,
     opts: Options,
@@ -216,6 +260,7 @@ pub struct Db {
     imm: VecDeque<Imm>,
     flushing: Option<JoinHandle<JobResult<FlushOut>>>,
     compacting: Option<JoinHandle<JobResult<CompactOut>>>,
+    reorg: Option<ReorgJob>,
     /// A compaction failed (corruption): none starts again before the next flush.
     compaction_held: bool,
     /// Set when the tree is dropped or reopened: running jobs stop early.
@@ -225,8 +270,11 @@ pub struct Db {
     /// log needs no sync under the lock. `old_synced`: the newest of them a syncer synced.
     unsynced: Vec<(u64, Arc<crate::vfs::Syncer>)>,
     old_synced: Arc<AtomicU64>,
+    /// Version and sync handles for group-commit waiters, outside this tree's lock.
+    publ: Arc<crate::syncpub::SyncPub>,
     wal: Box<dyn VFile>,
     wal_seq: u64,
+    retain_wal: bool,
     levels: Vec<Vec<Tab>>,
     manifest: Box<dyn VFile>,
     manifest_seq: u64,
@@ -247,6 +295,8 @@ pub struct Db {
     /// Key prefix of the change journal ([`crate::journal`]), when kept, and the key
     /// prefix it is kept for (empty: every key).
     journal: Option<(Vec<u8>, Vec<u8>)>,
+    /// Key groups ([`crate::route`]).
+    routes: Arc<crate::route::Routes>,
     /// Newest version other readers may see (replicated watermark); `None`: all.
     visible_limit: Option<u64>,
     pub stats: Stats,
@@ -262,6 +312,15 @@ pub type CommitTap = Arc<dyn Fn(u64, &[(Vec<u8>, Option<Vec<u8>>)]) + Send + Syn
 /// The longest CURRENT file read: it holds one manifest name and a newline (about 30 bytes).
 const CURRENT_MAX: u64 = 4096;
 
+/// The offline recovery utility places this marker under the store lock. While it
+/// exists, the engine keeps log generations even after flushing their contents.
+pub const WAL_RETENTION_MARKER: &str = "RETAIN-WAL";
+
+/// Target payload size of one WAL record written when logging a sorted bulk load under
+/// WAL retention: keeps each record well within [`wal::MAX_PAYLOAD`] and bounds memory
+/// during logging, archive verification and PITR replay.
+const BULK_WAL_RECORD_BYTES: usize = 4 << 20;
+
 fn table_name(id: u64) -> String {
     format!("t-{id:08}.sst")
 }
@@ -272,7 +331,23 @@ fn manifest_name(seq: u64) -> String {
     format!("MANIFEST-{seq:08}")
 }
 
+/// What opening a tree replayed from its logs ([`Db::recovery`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Commits read back from logs a flush had not retired.
+    pub commits: u64,
+    /// Bytes of an incomplete last record cut off a log.
+    pub bytes_cut: u64,
+}
+
 impl Db {
+    /// What opening the tree replayed from its logs: the commits of logs a flush had not
+    /// retired (a stop that did not end cleanly leaves them) and the bytes of an incomplete
+    /// last record cut off. Zero for a tree that was closed after a flush.
+    pub fn recovery(&self) -> Recovery {
+        self.recovery
+    }
+
     /// Open (or create) the tree stored in `dir`. The tree holds the store exclusively
     /// while it is open: a store open in another process, or already open in this one,
     /// fails with [`Error::InUse`] ([`Vfs::lock_store`]).
@@ -354,29 +429,41 @@ impl Db {
         let mut hlc = Hlc::new(last_ts);
         // Replay logs not yet in tables, oldest first.
         let names = vfs.list(dir)?;
+        let retain_wal = names.iter().any(|n| n == WAL_RETENTION_MARKER);
         let mut wals: Vec<u64> = names
             .iter()
             .filter_map(|n| n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")).and_then(|s| s.parse().ok()))
             .filter(|&s| s >= log_number)
             .collect();
         wals.sort();
+        if retain_wal && (wals.first() != Some(&log_number.max(1)) || wals.windows(2).any(|p| p[0].checked_add(1) != Some(p[1]))) {
+            return Err(Error::Corruption(format!("gap in active WAL generations (manifest starts at {})", log_number.max(1))));
+        }
         let mut mem = Memtable::default();
+        let mut recovery = Recovery::default();
         let mut wal_file: Option<(u64, Box<dyn VFile>)> = None;
         for seq in &wals {
             let mut f = vfs.open(&join(dir, &wal_name(*seq)))?;
             let (recs, valid) = wal::read_all(f.as_ref())?;
+            recovery.commits += recs.len() as u64;
             for r in recs {
                 hlc.observe(r.ts);
+                mem.max_ts = mem.max_ts.max(r.ts);
                 for (k, v) in &r.ops {
                     mem.insert(k, r.ts, v.as_deref());
                 }
             }
             if valid < f.len()? {
+                recovery.bytes_cut += f.len()? - valid;
                 f.truncate(valid)?;
                 f.sync()?;
             }
             wal_file = Some((*seq, f));
         }
+        if let Some((_, f)) = wal_file.as_mut() {
+            f.preallocate(opts.log_prealloc);
+        }
+        let wal_file = wal_file.map(|(q, f)| (q, wal::buffered(f)));
         let (wal_seq, wal) = match wal_file {
             Some(w) => w,
             None => {
@@ -384,12 +471,16 @@ impl Db {
                 let mut f = vfs.create(&join(dir, &wal_name(seq)))?;
                 f.sync()?;
                 vfs.sync_dir(dir)?;
-                (seq, f)
+                f.preallocate(opts.log_prealloc);
+                (seq, wal::buffered(f))
             }
         };
         let manifest_len = mf.len()?;
         node.mem_add(mem.bytes());
+        let old_synced: Arc<AtomicU64> = Arc::default();
+        let publ = crate::syncpub::SyncPub::new(node.clone(), old_synced.clone());
         let mut db = Db {
+            recovery,
             node,
             vfs,
             dir: dir.to_string(),
@@ -402,12 +493,15 @@ impl Db {
             imm: VecDeque::new(),
             flushing: None,
             compacting: None,
+            reorg: None,
             compaction_held: false,
             cancel: Arc::default(),
             unsynced: vec![],
-            old_synced: Arc::default(),
+            old_synced,
+            publ,
             wal,
             wal_seq,
+            retain_wal,
             levels,
             manifest: mf,
             manifest_seq,
@@ -422,17 +516,21 @@ impl Db {
             background_error: None,
             tap: None,
             journal: None,
+            routes: Default::default(),
             visible_limit: None,
             stats: Stats::default(),
             store_lock: crate::vfs::StoreLock::none(),
         };
         db.remove_orphans()?;
+        db.refresh_pub(db.hlc.last());
         Ok(db)
     }
 
     fn create(vfs: Arc<dyn Vfs>, dir: &str, opts: Options, clock: Arc<dyn Clock>) -> Result<Db> {
         let mut wal = vfs.create(&join(dir, &wal_name(1)))?;
         wal.sync()?;
+        wal.preallocate(opts.log_prealloc);
+        let wal = wal::buffered(wal);
         let mut mf = vfs.create(&join(dir, &manifest_name(1)))?;
         let mut buf = vec![];
         manifest::encode_batch(&[Edit::LogNumber(1), Edit::NextId(1)], &mut buf)?;
@@ -447,8 +545,12 @@ impl Db {
         vfs.rename(&tmp, &join(dir, "CURRENT"))?;
         vfs.sync_dir(dir)?;
         let max_levels = opts.max_levels;
-        Ok(Db {
-            node: opts.node.clone().unwrap_or_else(|| Node::new(opts.cache_bytes, 1024, usize::MAX)),
+        let node = opts.node.clone().unwrap_or_else(|| Node::new(opts.cache_bytes, 1024, usize::MAX));
+        let old_synced: Arc<AtomicU64> = Arc::default();
+        let publ = crate::syncpub::SyncPub::new(node.clone(), old_synced.clone());
+        let db = Db {
+            recovery: Recovery::default(),
+            node,
             vfs,
             dir: dir.to_string(),
             opts,
@@ -460,12 +562,15 @@ impl Db {
             imm: VecDeque::new(),
             flushing: None,
             compacting: None,
+            reorg: None,
             compaction_held: false,
             cancel: Arc::default(),
             unsynced: vec![],
-            old_synced: Arc::default(),
+            old_synced,
+            publ,
             wal,
             wal_seq: 1,
+            retain_wal: false,
             levels: vec![vec![]; max_levels],
             manifest: mf,
             manifest_seq: 1,
@@ -480,10 +585,13 @@ impl Db {
             background_error: None,
             tap: None,
             journal: None,
+            routes: Default::default(),
             visible_limit: None,
             stats: Stats::default(),
             store_lock: crate::vfs::StoreLock::none(),
-        })
+        };
+        db.refresh_pub(db.hlc.last());
+        Ok(db)
     }
 
     fn remove_orphans(&mut self) -> Result<()> {
@@ -492,11 +600,11 @@ impl Db {
             let dead = if let Some(id) = n.strip_prefix("t-").and_then(|s| s.strip_suffix(".sst")).and_then(|s| s.parse::<u64>().ok()) {
                 !live.contains(&id)
             } else if let Some(s) = n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")).and_then(|s| s.parse::<u64>().ok()) {
-                s < self.log_number
+                !self.retain_wal && s < self.log_number
             } else if let Some(s) = n.strip_prefix("MANIFEST-").and_then(|s| s.parse::<u64>().ok()) {
                 s != self.manifest_seq
             } else {
-                n == "CURRENT.tmp"
+                n == "CURRENT.tmp" || (n.starts_with("wal-") && n.ends_with(".tmp"))
             };
             if dead {
                 let _ = self.vfs.remove(&join(&self.dir, &n));
@@ -512,6 +620,39 @@ impl Db {
     /// Highest committed version.
     pub fn last_ts(&self) -> u64 {
         self.hlc.last()
+    }
+
+    /// Sequence of the active log, for an offline archive holding the store lock.
+    pub fn wal_sequence(&self) -> u64 {
+        self.wal_seq
+    }
+
+    /// Whether WAL retention for point-in-time recovery (`RETAIN-WAL`) is active on this tree.
+    pub fn retains_wal(&self) -> bool {
+        self.retain_wal
+    }
+
+    /// Next HLC version strictly after [`Db::last_ts`], advancing to the clock's current
+    /// millisecond when it is ahead (without advancing the tree's clock yet).
+    pub fn next_version(&self) -> u64 {
+        let phys = self.clock.now_millis() << crate::clock::LOGICAL_BITS;
+        if phys > self.hlc.last() { phys } else { self.hlc.last().saturating_add(1) }
+    }
+
+    /// Advance the clock before taking a causal dependency on another store's commit.
+    /// Call while holding the store, immediately before committing.
+    pub fn observe_version(&mut self, ts: u64) {
+        self.hlc.observe(ts);
+    }
+
+    /// Seal an offline recovery cut. Use a synced empty WAL batch so the next commit
+    /// is strictly after this cut even across a restart or a wall-clock regression.
+    pub fn seal_version(&mut self, ts: u64) -> Result<()> {
+        if self.last_ts() < ts {
+            self.apply_replicated(ts, &[])?;
+        }
+        self.sync_log()?;
+        Ok(())
     }
 
     /// A counter that changes whenever the visible contents or the table set change.
@@ -538,6 +679,7 @@ impl Db {
 
     fn poison(&mut self, kind: FreezeKind, what: &str, e: &Error) {
         self.poisoned = true;
+        self.publ.fail();
         self.node.freeze(kind, format!("{}: {what}: {e}", self.dir));
     }
 
@@ -558,6 +700,10 @@ impl Db {
         let tap = self.tap.take();
         let (vl, stats) = (self.visible_limit, self.stats);
         fresh.epoch = self.epoch + 1;
+        // The waiters' handle object stays: it follows the fresh tree's logs.
+        fresh.publ = self.publ.clone();
+        fresh.publ.reset(fresh.hlc.last());
+        fresh.refresh_pub(fresh.hlc.last());
         *self = fresh;
         self.tap = tap;
         self.visible_limit = vl;
@@ -596,15 +742,51 @@ impl Db {
         r
     }
 
+    /// Logical keys of a batch to physical ones, in key order again.
+    fn route_ops(&self, ops: &mut [(Vec<u8>, Option<Vec<u8>>)]) {
+        if !self.routes.any() {
+            return;
+        }
+        let mut changed = false;
+        for (k, _) in ops.iter_mut() {
+            if let Some(pk) = self.routes.of_key(k).and_then(|r| r.phys(k)) {
+                *k = pk;
+                changed = true;
+            }
+        }
+        if changed {
+            ops.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    /// Store the keys under logical namespace `ns` in groups ([`crate::route`]). Whoever opens the
+    /// tree sets it each time, before any read or write of those keys.
+    pub fn set_group_route(&self, ns: u16, route: Arc<crate::route::GroupRoute>) {
+        self.routes.set(ns, route);
+    }
+
+    /// The stored key of a logical key under a group route (`None`: stored as it is), for a
+    /// bulk load that writes tables itself.
+    pub fn stored_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if self.routes.any() { self.routes.of_key(key).and_then(|r| r.phys(key)) } else { None }
+    }
+
+    /// The group route of namespace `ns`.
+    pub fn group_route(&self, ns: u16) -> Option<Arc<crate::route::GroupRoute>> {
+        self.routes.get(ns)
+    }
+
     /// Commit a batch built knowing its version (records that carry their own
     /// transaction time without a second write). `build` must not be empty-handed: an
     /// empty batch still takes a version.
     pub fn commit_with(&mut self, build: impl FnOnce(u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Result<u64> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Commit);
         if self.is_poisoned() {
             return Err(Error::Poisoned);
         }
         let ts = self.hlc.next(self.clock.as_ref());
         let mut ops = build(ts);
+        self.route_ops(&mut ops);
         if let Some((p, only)) = &self.journal {
             // Keys with a short history are derived entries, not changes: not journalled.
             let rec = match &self.opts.short_history {
@@ -629,6 +811,8 @@ impl Db {
     /// and applied as a local commit with that version, which must be newer than every
     /// version this tree has. The commit tap is not called.
     pub fn apply_replicated(&mut self, ts: u64, ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
+        let _replication = oliviadb_observe::phase(oliviadb_observe::Phase::Replication);
+        let _commit = oliviadb_observe::phase(oliviadb_observe::Phase::Commit);
         if self.is_poisoned() {
             return Err(Error::Poisoned);
         }
@@ -636,6 +820,20 @@ impl Db {
             return Err(Error::Invalid(format!("replicated version {ts} is not newer than {}", self.hlc.last())));
         }
         self.hlc.observe(ts);
+        self.commit_at(ts, ops)
+    }
+
+    /// Apply another batch of the group that began at the tree's newest version `ts` (point-in-time
+    /// replay of a sorted bulk load, whose log chunks all carry the load's one version): like
+    /// [`Db::apply_replicated`] but `ts` must equal the newest version, not exceed it. The
+    /// caller guarantees the batches of one group touch distinct keys.
+    pub fn apply_replicated_group(&mut self, ts: u64, ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(Error::Poisoned);
+        }
+        if ts != self.hlc.last() {
+            return Err(Error::Invalid(format!("replicated group version {ts} is not the newest version {}", self.hlc.last())));
+        }
         self.commit_at(ts, ops)
     }
 
@@ -671,16 +869,22 @@ impl Db {
     }
 
     fn commit_at(&mut self, ts: u64, ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Write);
         let mut buf = Vec::with_capacity(64 + ops.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, |v| v.len()) + 4).sum::<usize>());
         // A batch too large for one log record is refused here, before anything is
         // written or changed (the version taken for it is simply skipped).
         wal::encode(ts, ops, &mut buf)?;
+        let t_append = std::time::Instant::now();
         if let Err(e) = self.wal.append(&buf) {
             self.poison(FreezeKind::Write, "log append", &e);
             return Err(e);
         }
+        crate::srvcount::since(&crate::srvcount::WAL_APPEND_NS, t_append);
+        self.publ.appended_to(ts);
+        crate::srvcount::add(&crate::srvcount::WAL_COMMITS, 1);
         // A synced commit after unsynced ones that a log switch left in older logs syncs
         // those logs first: no synced commit may survive a crash that loses an older one.
+        let t_sync = std::time::Instant::now();
         if self.opts.sync
             && !self.defer_sync
             && let Err(e) = if self.left_unsynced && !self.unsynced.is_empty() { self.sync_log().map(|_| ()) } else { self.wal.sync() }
@@ -688,9 +892,14 @@ impl Db {
             self.poison(FreezeKind::Sync, "log sync", &e);
             return Err(e);
         }
+        if self.opts.sync && !self.defer_sync {
+            crate::srvcount::since(&crate::srvcount::WAL_SYNC_NS, t_sync);
+            self.stats.log_syncs += 1;
+        }
         self.stats.commits += 1;
         self.stats.bytes_logged += buf.len() as u64;
         let before = self.mem.bytes();
+        self.mem.max_ts = self.mem.max_ts.max(ts);
         for (k, v) in ops {
             self.mem.insert(k, ts, v.as_deref());
         }
@@ -814,6 +1023,21 @@ impl Db {
         je.e
     }
 
+    /// The version and sync handles of this tree for group-commit waiters, readable without
+    /// the tree's lock ([`crate::syncpub`]). It stays the same object across [`Db::reopen`].
+    pub fn sync_pub(&self) -> Arc<crate::syncpub::SyncPub> {
+        self.publ.clone()
+    }
+
+    /// Publish the current log handles (call after the log or `unsynced` changed, before the
+    /// next commit) and, with `appended`, the newest version they cover.
+    fn refresh_pub(&self, appended: u64) {
+        let done = self.old_synced.load(AtOrd::SeqCst);
+        let old = self.unsynced.iter().filter(|(q, _)| *q > done).cloned().collect();
+        self.publ.set_logs(self.wal.syncer(), old);
+        self.publ.appended_to(appended);
+    }
+
     /// A handle that syncs the current log without the tree's lock, and the last version
     /// it covers once it returns: group commit for trees opened without `sync` (commit
     /// under the lock, sync outside it, acknowledge after). `None` where the file system
@@ -854,6 +1078,7 @@ impl Db {
             return Err(e);
         }
         self.unsynced.clear();
+        self.stats.log_syncs += 1;
         Ok(last)
     }
 
@@ -882,7 +1107,8 @@ impl Db {
             let mut f = self.vfs.create(&join(&self.dir, &wal_name(new_seq)))?;
             f.sync()?;
             self.vfs.sync_dir(&self.dir)?;
-            Ok(f)
+            f.preallocate(self.opts.log_prealloc);
+            Ok(wal::buffered(f))
         })();
         let new_wal = match new_wal {
             Ok(f) => f,
@@ -891,13 +1117,20 @@ impl Db {
                 return Err(e);
             }
         };
+        if self.retain_wal {
+            self.sync_log()?;
+        }
         let max_ts = self.mem.max_ts;
         self.write_manifest(&[Edit::AddTable { level: 0, meta: meta.clone() }, Edit::LogNumber(new_seq), Edit::NextId(id + 1), Edit::LastTs(max_ts)])?;
         let old = wal_name(self.wal_seq);
         self.log_number = new_seq;
+        self.wal.seal();
         self.wal = new_wal;
         self.wal_seq = new_seq;
-        let _ = self.vfs.remove(&join(&self.dir, &old));
+        self.refresh_pub(self.publ.appended());
+        if !self.retain_wal {
+            let _ = self.vfs.remove(&join(&self.dir, &old));
+        }
         self.stats.flushes += 1;
         self.stats.bytes_flushed += bytes.len() as u64;
         self.levels[0].insert(0, (meta, table));
@@ -953,7 +1186,7 @@ impl Db {
         let hi2 = overlaps.iter().map(|t| t.0.largest.clone()).chain([hi.clone()]).max().unwrap();
         let bottommost = (out_level + 1..self.opts.max_levels).all(|l| self.overlapping(l, &lo2, &hi2).is_empty());
         let short = self.opts.short_history.clone().map(|p| (self.short_watermark.max(self.gc_watermark), p));
-        CompactPlan { level, inputs, overlaps, bottommost, wm: self.gc_watermark, short, hi }
+        CompactPlan { runs: vec![], level, inputs, overlaps, bottommost, wm: self.gc_watermark, short, hi }
     }
 
     /// Compact in the calling thread.
@@ -975,29 +1208,38 @@ impl Db {
     /// Put a compaction's output in the manifest and the levels, retire its inputs.
     fn install_compaction(&mut self, out: CompactOut) -> Result<()> {
         let CompactOut { plan, tables: new_tabs, bytes } = out;
-        let CompactPlan { level, inputs, overlaps, hi, .. } = plan;
+        let CompactPlan { runs, level, inputs, overlaps, hi, .. } = plan;
+        let full = !runs.is_empty();
         let out_level = (level + 1).min(self.opts.max_levels - 1);
+        let dead: std::collections::HashSet<u64> = inputs.iter().chain(overlaps.iter()).map(|t| t.0.id).collect();
         let mut edits = vec![];
-        for t in &inputs {
-            edits.push(Edit::RemoveTable { level: level as u8, id: t.0.id });
-        }
-        for t in &overlaps {
-            edits.push(Edit::RemoveTable { level: out_level as u8, id: t.0.id });
+        if full {
+            for (l, tables) in self.levels.iter().enumerate() {
+                edits.extend(tables.iter().filter(|t| dead.contains(&t.0.id)).map(|t| Edit::RemoveTable { level: l as u8, id: t.0.id }));
+            }
+        } else {
+            edits.extend(inputs.iter().map(|t| Edit::RemoveTable { level: level as u8, id: t.0.id }));
+            edits.extend(overlaps.iter().map(|t| Edit::RemoveTable { level: out_level as u8, id: t.0.id }));
         }
         for (m, _) in &new_tabs {
             edits.push(Edit::AddTable { level: out_level as u8, meta: m.clone() });
         }
         edits.push(Edit::NextId(self.ids.load(AtOrd::SeqCst)));
-        if level > 0 {
+        if !full && level > 0 {
             edits.push(Edit::CompactPointer { level: level as u8, key: hi.clone() });
         }
         self.write_manifest(&edits)?;
-        if level > 0 {
-            self.compact_ptr[level] = hi;
+        if full {
+            for tables in &mut self.levels {
+                tables.retain(|t| !dead.contains(&t.0.id));
+            }
+        } else {
+            if level > 0 {
+                self.compact_ptr[level] = hi;
+            }
+            self.levels[level].retain(|t| !dead.contains(&t.0.id));
+            self.levels[out_level].retain(|t| !dead.contains(&t.0.id));
         }
-        let dead: std::collections::HashSet<u64> = inputs.iter().chain(overlaps.iter()).map(|t| t.0.id).collect();
-        self.levels[level].retain(|t| !dead.contains(&t.0.id));
-        self.levels[out_level].retain(|t| !dead.contains(&t.0.id));
         self.levels[out_level].extend(new_tabs);
         self.levels[out_level].sort_by(|a, b| a.0.smallest.cmp(&b.0.smallest));
         for t in inputs.iter().chain(overlaps.iter()) {
@@ -1099,6 +1341,9 @@ impl Db {
                 }
             }
         }
+        if self.retain_wal {
+            self.sync_log()?;
+        }
         let new_seq = self.wal_seq + 1;
         // Not created ahead: a log file that exists before its turn would be copied
         // empty by a backup that lists the directory before the switch and read full
@@ -1107,7 +1352,8 @@ impl Db {
             let mut f = self.vfs.create(&join(&self.dir, &wal_name(new_seq)))?;
             f.sync()?;
             self.vfs.sync_dir(&self.dir)?;
-            Ok(f)
+            f.preallocate(self.opts.log_prealloc);
+            Ok(wal::buffered(f))
         })();
         let new_wal = match new_wal {
             Ok(f) => f,
@@ -1118,8 +1364,10 @@ impl Db {
         };
         let mem = std::mem::take(&mut self.mem);
         self.imm.push_back(Imm { mem: Arc::new(mem), wal_seq: self.wal_seq });
+        self.wal.seal();
         self.wal = new_wal;
         self.wal_seq = new_seq;
+        self.refresh_pub(self.publ.appended());
         self.epoch += 1;
         self.schedule()
     }
@@ -1154,20 +1402,80 @@ impl Db {
     /// Start the flush of the oldest waiting memtable and a compaction that is due, when
     /// none of that kind runs.
     fn schedule(&mut self) -> Result<()> {
-        if !self.opts.background || self.is_poisoned() {
+        if self.is_poisoned() {
+            if self.compacting.is_none()
+                && let Some(job) = self.reorg.take()
+            {
+                let _ = job.done.send(Err(Error::Poisoned.to_string()));
+            }
             return Ok(());
         }
-        if self.flushing.is_none() && !self.imm.is_empty() {
+        if self.opts.background && self.flushing.is_none() && !self.imm.is_empty() {
             self.start_flush()?;
         }
-        if self.compacting.is_none()
-            && !self.compaction_held
-            && let Some((level, inputs)) = self.pick_compaction()
-        {
-            let plan = self.plan_compaction(level, inputs);
-            let env = self.env();
-            let h = std::thread::Builder::new().name("oliviadb-compact".into()).spawn(move || run_compaction(plan, &env))?;
-            self.compacting = Some(h);
+        if self.compacting.is_none() {
+            if self.reorg.is_some() {
+                self.start_reorg()?;
+            } else if self.opts.background
+                && !self.compaction_held
+                && let Some((level, inputs)) = self.pick_compaction()
+            {
+                self.start_compaction(self.plan_compaction(level, inputs))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_compaction(&mut self, plan: CompactPlan) -> Result<()> {
+        let env = self.env();
+        self.compacting = Some(std::thread::Builder::new().name("oliviadb-compact".into()).spawn(move || run_compaction(plan, &env))?);
+        Ok(())
+    }
+
+    /// Queue a rewrite of the installed tables using the existing history watermarks.
+    /// The caller must drive `maintain` until the receiver is ready, without holding
+    /// the tree lock in between. Commits can drive it too. One compaction owns the
+    /// inputs at a time; subsequent flushes add separate level-0 tables.
+    pub fn request_reorg(&mut self) -> Result<ReorgReceiver> {
+        if self.is_poisoned() {
+            return Err(Error::Poisoned);
+        }
+        if self.levels.len() < 2 {
+            return Err(Error::Invalid("online reorg needs at least two levels".into()));
+        }
+        if self.reorg.is_some() {
+            return Err(Error::Invalid("a reorg is already queued or running".into()));
+        }
+        let (done, receiver) = std::sync::mpsc::channel();
+        self.reorg = Some(ReorgJob { done, before_bytes: None });
+        Ok(receiver)
+    }
+
+    /// Logical file sizes of the installed tables; excludes logs and auxiliary files.
+    pub fn table_bytes(&self) -> u64 {
+        self.levels.iter().flatten().map(|t| t.0.size).sum()
+    }
+
+    fn start_reorg(&mut self) -> Result<()> {
+        let before_bytes = self.table_bytes();
+        let inputs: Vec<_> = self.levels.iter().flatten().cloned().collect();
+        if inputs.is_empty() {
+            let _ = self.reorg.take().unwrap().done.send(Ok(ReorgSpace { before_bytes, after_bytes: before_bytes }));
+            return Ok(());
+        }
+        // Each level above zero is already sorted and nonoverlapping. The worker
+        // only needs one live table cursor per such level, even for large trees.
+        let mut runs = vec![1; self.levels[0].len()];
+        runs.extend(self.levels[1..].iter().map(Vec::len).filter(|n| *n > 0));
+        let wm = self.gc_watermark;
+        let short = self.opts.short_history.clone().map(|p| (self.short_watermark.max(wm), p));
+        let plan = CompactPlan { runs, level: self.levels.len() - 1, inputs, overlaps: vec![], bottommost: true, wm, short, hi: vec![] };
+        match self.start_compaction(plan) {
+            Ok(()) => self.reorg.as_mut().unwrap().before_bytes = Some(before_bytes),
+            Err(e) => {
+                let _ = self.reorg.take().unwrap().done.send(Err(e.to_string()));
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1208,8 +1516,11 @@ impl Db {
         let done = self.imm.pop_front().expect("the flushed memtable");
         // Its commits are in a synced table now.
         self.unsynced.retain(|(q, _)| *q != done.wal_seq);
+        self.refresh_pub(self.publ.appended());
         self.log_number = next_log;
-        let _ = self.vfs.remove(&join(&self.dir, &wal_name(done.wal_seq)));
+        if !self.retain_wal {
+            let _ = self.vfs.remove(&join(&self.dir, &wal_name(done.wal_seq)));
+        }
         self.stats.flushes += 1;
         self.stats.bytes_flushed += out.bytes;
         self.levels[0].insert(0, (out.meta, out.table));
@@ -1226,13 +1537,18 @@ impl Db {
             Ok(r) => r,
             Err(p) => std::panic::resume_unwind(p),
         };
-        match out {
+        let result = match out {
             Ok(out) => self.install_compaction(out),
             Err(je) => {
                 self.compaction_held = true;
                 Err(self.job_failed(je))
             }
+        };
+        if let Some(before_bytes) = self.reorg.as_ref().and_then(|job| job.before_bytes) {
+            let report = result.as_ref().map(|()| ReorgSpace { before_bytes, after_bytes: self.table_bytes() }).map_err(ToString::to_string);
+            let _ = self.reorg.take().unwrap().done.send(report);
         }
+        result
     }
 
     /// Stop running jobs and wait for them, discarding their results (their files are
@@ -1302,6 +1618,16 @@ impl Db {
 
     /// Newest value of `key` at or below `ts` (`u64::MAX`: latest).
     pub fn get(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
+        let phase = oliviadb_observe::phase(oliviadb_observe::Phase::Read);
+        let value = match self.routes.of_key(key).and_then(|r| r.phys(key)) {
+            Some(pk) => self.get_inner(&pk, ts),
+            None => self.get_inner(key, ts),
+        };
+        phase.read(value.as_ref().ok().and_then(Option::as_ref).map_or(0, Vec::len));
+        value
+    }
+
+    fn get_inner(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
         if let Some(v) = self.mem.get(key, ts) {
             return Ok(v.map(|v| v.to_vec()));
         }
@@ -1329,6 +1655,10 @@ impl Db {
 
     /// A cursor over the keys visible at `ts`.
     pub fn iter(&self, ts: u64) -> DbIter<'_> {
+        DbIter { c: self.iter_core(ts), db: self, ts, g: None, mask: None, upper: None }
+    }
+
+    fn iter_core(&self, ts: u64) -> DbIterCore<'_> {
         let mut srcs = vec![Src::Mem(MemSrc { mem: &self.mem, it: None, cur: None })];
         for i in self.imm.iter().rev() {
             srcs.push(Src::Mem(MemSrc { mem: &i.mem, it: None, cur: None }));
@@ -1341,13 +1671,30 @@ impl Db {
                 srcs.push(Src::Lvl(LevelIter { tables: lv, idx: 0, it: None }));
             }
         }
-        DbIter { srcs, ts, key: vec![], val: vec![], vts: 0, valid: false, upper: None, active: vec![] }
+        DbIterCore { srcs, ts, key: vec![], val: vec![], vts: 0, valid: false, upper: None, active: vec![] }
+    }
+
+    /// A cursor over the keys visible at `ts` that walks backwards, from the last key.
+    pub fn iter_rev(&self, ts: u64) -> DbRevIter<'_> {
+        let mut srcs = vec![RevSrc::Mem(RevMem { mem: &self.mem, it: None, cur: None })];
+        for i in self.imm.iter().rev() {
+            srcs.push(RevSrc::Mem(RevMem { mem: &i.mem, it: None, cur: None }));
+        }
+        for (_, t) in &self.levels[0] {
+            srcs.push(RevSrc::Tab(TableRevIter::new(t)));
+        }
+        for lv in &self.levels[1..] {
+            if !lv.is_empty() {
+                srcs.push(RevSrc::Lvl(RevLevel { tables: lv, idx: 0, it: None }));
+            }
+        }
+        DbRevIter { srcs, ts, key: vec![], val: vec![], vts: 0, valid: false }
     }
 
     /// The next page of a reading of the stored versions (about `max_bytes`, at least one
     /// version unless none is left; empty once [`VersionCursor::done`]).
     pub fn next_versions(&self, cur: &mut VersionCursor, max_bytes: usize) -> Result<Vec<Version>> {
-        self.iter(u64::MAX).versions_page(cur, max_bytes)
+        self.iter_core(u64::MAX).versions_page(cur, max_bytes)
     }
 
     fn is_empty_tree(&self) -> bool {
@@ -1362,50 +1709,239 @@ impl Db {
         if !self.is_empty_tree() {
             return Err(Error::Invalid("a bulk load needs an empty tree".into()));
         }
-        Ok(BulkLoad {
+        Ok(self.bulk_load_unchecked())
+    }
+
+    /// Start a [`BulkLoad`] into a tree that already holds other keys (a DL/I database's
+    /// layout registry sits in the tree before its segments are loaded): the load must lie
+    /// in a key range no stored key, no table of the last level and no table's key range
+    /// touches; [`Db::finish_bulk_load`] checks that and refuses the install otherwise.
+    pub fn bulk_load_disjoint(&self) -> Result<BulkLoad> {
+        if self.is_poisoned() {
+            return Err(Error::Poisoned);
+        }
+        let mut l = self.bulk_load_unchecked();
+        l.disjoint = true;
+        Ok(l)
+    }
+
+    fn bulk_load_unchecked(&self) -> BulkLoad {
+        BulkLoad {
             env: self.env(),
             b: TableBuilder::new(self.opts.block_size, self.opts.bloom_bits_per_key),
             tables: vec![],
             last: None,
+            min_ts: u64::MAX,
             max_ts: 0,
+            base_ts: self.hlc.last(),
             entries: 0,
             bytes: 0,
             peak: 0,
-        })
+            disjoint: false,
+            first: None,
+        }
     }
 
     /// Install a [`BulkLoad`]'s tables in the last level, in one manifest edit that also
     /// records `last_ts` as the tree's newest version (it must not be below a loaded
     /// version) and raises the garbage collection watermark to `gc_watermark` (the source's,
-    /// so that reads below it are refused here as there). The tree must still be empty.
+    /// so that reads below it are refused here as there). The tree must still be empty
+    /// (unless started with [`Db::bulk_load_disjoint`]).
+    ///
+    /// When WAL retention for point-in-time recovery (`RETAIN-WAL`) is active, single-version
+    /// forward bulk loads are also streamed in bounded-memory WAL chunks to a dedicated
+    /// retained log generation before the manifest edit installs the tables and advances
+    /// `log_number` past it, so PITR replays the load exactly while subsequent opens do not
+    /// replay it into the memtable. Multi-version or historical bulk loads are refused while
+    /// WAL retention is active.
+    ///
+    /// Crash semantics under WAL retention: the log generation is written whole under a
+    /// temporary name and renamed only after it is synced, so it is never partial. A crash
+    /// before the rename leaves the tree as it was; a crash after the rename and before the
+    /// manifest edit makes the next open replay the whole load from that log into the
+    /// memtable (the load happens, atomically, though the tables are not installed). Without
+    /// WAL retention a crash before the manifest edit leaves the tree as it was.
     pub fn finish_bulk_load(&mut self, mut load: BulkLoad, last_ts: u64, gc_watermark: u64) -> Result<()> {
         if self.is_poisoned() {
             return Err(Error::Poisoned);
         }
-        if !self.is_empty_tree() {
-            return Err(Error::Invalid("a bulk load needs an empty tree".into()));
-        }
         if load.max_ts > last_ts {
             return Err(Error::Invalid(format!("bulk load holds version {} above the newest version {last_ts}", load.max_ts)));
+        }
+        if self.retain_wal && load.entries > 0 {
+            if load.min_ts != load.max_ts {
+                return Err(Error::Invalid(
+                    "multi-version bulk load cannot be logged while WAL retention (PITR) is active; end WAL retention before rebuilding history".into(),
+                ));
+            }
+            let floor = if load.disjoint { load.base_ts } else { self.hlc.last() };
+            if load.min_ts <= floor {
+                return Err(Error::Invalid(format!(
+                    "bulk load version {} is not newer than the tree's version {floor} while WAL retention (PITR) is active",
+                    load.min_ts
+                )));
+            }
+        }
+        if !load.disjoint && !self.is_empty_tree() {
+            return Err(Error::Invalid("a bulk load needs an empty tree".into()));
+        }
+        if load.disjoint {
+            self.check_disjoint(&load)?;
+        }
+        if self.retain_wal && load.entries > 0 {
+            // Flush any buffered memtable writes (e.g. layout registry entries committed before
+            // or during a disjoint load) before advancing log_number past the bulk-load WAL.
+            self.flush()?;
+            if load.disjoint {
+                self.check_disjoint(&load)?;
+            }
         }
         if load.b.entries() > 0 {
             load.write_table()?;
         }
         let last = self.opts.max_levels - 1;
         let mut edits: Vec<Edit> = load.tables.iter().map(|(m, _)| Edit::AddTable { level: last as u8, meta: m.clone() }).collect();
+        let mut final_ts = last_ts.max(self.hlc.last());
+        let mut rotated_wal: Option<(u64, Box<dyn VFile>)> = None;
+        if self.retain_wal {
+            if load.entries == 0 {
+                if last_ts > self.hlc.last() {
+                    self.seal_version(last_ts)?;
+                }
+            } else {
+                let (logged_ts, new_seq, new_wal) = self.log_bulk_tables(&load.tables, load.min_ts, last_ts)?;
+                final_ts = final_ts.max(logged_ts);
+                edits.push(Edit::LogNumber(new_seq));
+                rotated_wal = Some((new_seq, new_wal));
+            }
+        }
         edits.push(Edit::NextId(self.ids.load(AtOrd::SeqCst)));
-        edits.push(Edit::LastTs(last_ts.max(self.hlc.last())));
+        edits.push(Edit::LastTs(final_ts));
         let wm = gc_watermark.max(self.gc_watermark);
         if wm > self.gc_watermark {
             edits.push(Edit::GcWatermark(wm));
         }
         self.write_manifest(&edits)?;
-        self.hlc.observe(last_ts);
+        if let Some((new_seq, new_wal)) = rotated_wal {
+            self.log_number = new_seq;
+            self.wal = new_wal;
+            self.wal_seq = new_seq;
+        }
+        self.hlc.observe(final_ts);
         self.gc_watermark = wm;
-        self.levels[last] = std::mem::take(&mut load.tables);
+        let mut added = std::mem::take(&mut load.tables);
+        self.levels[last].append(&mut added);
         self.levels[last].sort_by(|a, b| a.0.smallest.cmp(&b.0.smallest));
         self.stats.bytes_compacted += load.bytes;
         self.epoch += 1;
+        Ok(())
+    }
+
+    /// Stream `tables`' entries into a dedicated WAL generation (`wal-<bulk_seq>.log`) in
+    /// bounded-memory chunks that all carry the load's single version (the keys of a sorted
+    /// load are distinct, so the chunks never touch one key twice), then a record that seals
+    /// `last_ts`, then create the next active log (`wal-<next_seq>.log`). Staged via `.tmp`
+    /// so a crash before completion leaves no half-written log generation.
+    fn log_bulk_tables(&mut self, tables: &[Tab], entry_ts: u64, last_ts: u64) -> Result<(u64, u64, Box<dyn VFile>)> {
+        self.sync_log()?;
+        let bulk_seq = self.wal_seq + 1;
+        let next_seq = bulk_seq + 1;
+        let bulk_tmp = join(&self.dir, &format!("wal-{bulk_seq:08}.tmp"));
+        let bulk_path = join(&self.dir, &wal_name(bulk_seq));
+        let next_path = join(&self.dir, &wal_name(next_seq));
+
+        let start_ts = entry_ts.max(self.hlc.last().checked_add(1).ok_or_else(|| Error::Invalid("HLC version space exhausted".into()))?);
+        let mut last_logged = 0u64;
+        let mut logged_bytes = 0u64;
+
+        let r: Result<Box<dyn VFile>> = (|| {
+            let mut f = self.vfs.create(&bulk_tmp)?;
+            let mut ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let mut approx = 0usize;
+            let mut buf = Vec::new();
+            let mut flush_chunk = |f: &mut Box<dyn VFile>, ops: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>, approx: &mut usize| -> Result<()> {
+                if ops.is_empty() {
+                    return Ok(());
+                }
+                // Every chunk carries the load's one version (the tables' own): a point-in-time
+                // target is a version, so it sees the whole load or none of it, never a prefix.
+                buf.clear();
+                wal::encode(start_ts, ops, &mut buf)?;
+                f.append(&buf)?;
+                logged_bytes += buf.len() as u64;
+                last_logged = start_ts;
+                ops.clear();
+                *approx = 0;
+                Ok(())
+            };
+            for (_, t) in tables {
+                let mut it = TableIter::new(t);
+                it.seek_first()?;
+                while it.valid() {
+                    let k = it.key();
+                    let v = it.value();
+                    let op_bytes = 1 + 10 + k.len() + v.map_or(0, |b| 10 + b.len());
+                    if !ops.is_empty() && approx + op_bytes > BULK_WAL_RECORD_BYTES {
+                        flush_chunk(&mut f, &mut ops, &mut approx)?;
+                    }
+                    ops.push((k.to_vec(), v.map(|b| b.to_vec())));
+                    approx += op_bytes;
+                    it.next()?;
+                }
+            }
+            flush_chunk(&mut f, &mut ops, &mut approx)?;
+            if last_ts > last_logged {
+                buf.clear();
+                wal::encode(last_ts, &[], &mut buf)?;
+                f.append(&buf)?;
+                logged_bytes += buf.len() as u64;
+                last_logged = last_ts;
+            }
+            f.sync()?;
+            // Close the temporary file before renaming (required on Windows).
+            drop(f);
+            // Cut any preallocated zero tail from the old active log before retiring it.
+            self.wal.seal();
+            self.wal.sync()?;
+            self.vfs.rename(&bulk_tmp, &bulk_path)?;
+            let mut new_wal = self.vfs.create(&next_path)?;
+            new_wal.sync()?;
+            self.vfs.sync_dir(&self.dir)?;
+            new_wal.preallocate(self.opts.log_prealloc);
+            Ok(new_wal)
+        })();
+        match r {
+            Ok(new_wal) => {
+                self.stats.bytes_logged += logged_bytes;
+                self.stats.log_syncs += 1;
+                Ok((last_logged, next_seq, new_wal))
+            }
+            Err(e) => {
+                let _ = self.vfs.remove(&bulk_tmp);
+                if !matches!(e, Error::Invalid(_)) {
+                    self.poison(FreezeKind::Write, "bulk load log", &e);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// A disjoint load may be installed only where nothing stored lies in its key range.
+    fn check_disjoint(&self, load: &BulkLoad) -> Result<()> {
+        let (Some(first), Some((last, _))) = (&load.first, &load.last) else { return Ok(()) };
+        let (first, last) = (first.as_slice(), last.as_slice());
+        let mut it = self.iter(u64::MAX);
+        it.seek(first)?;
+        if it.valid() && it.key() <= last {
+            return Err(Error::Invalid("a disjoint bulk load: the tree already holds keys in its range".into()));
+        }
+        for lv in &self.levels {
+            for (m, _) in lv {
+                if m.smallest.as_slice() <= last && m.largest.as_slice() >= first {
+                    return Err(Error::Invalid("a disjoint bulk load: a table of the tree spans its key range".into()));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1525,16 +2061,88 @@ fn write_table(env: &Env, bytes: &[u8], id: u64) -> JobResult<Arc<Table>> {
     Table::open_written(id, env.vfs.clone(), &path, env.node.clone(), bytes).map(Arc::new).map_err(|e| JobError { write: None, e })
 }
 
+/// A merge source of one or more disjoint, ordered tables.
+struct MergeRun<'a> {
+    rest: std::slice::Iter<'a, Tab>,
+    current: Option<TableIter<'a>>,
+}
+
+impl<'a> MergeRun<'a> {
+    fn open(tables: &'a [Tab]) -> Result<Self> {
+        let mut run = Self { rest: tables.iter(), current: None };
+        run.next_table()?;
+        Ok(run)
+    }
+
+    fn next_table(&mut self) -> Result<()> {
+        self.current = None;
+        for (_, table) in self.rest.by_ref() {
+            let mut cursor = TableIter::new(table);
+            cursor.seek_first()?;
+            if cursor.valid() {
+                self.current = Some(cursor);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        let current = self.current.as_mut().expect("a selected merge cursor");
+        current.next()?;
+        if !current.valid() {
+            self.next_table()?;
+        }
+        Ok(())
+    }
+}
+
 /// Merge a compaction's tables and write its output (any thread). Table ids come from
 /// the tree's counter.
-fn run_compaction(plan: CompactPlan, env: &Env) -> JobResult<CompactOut> {
+fn run_compaction(mut plan: CompactPlan, env: &Env) -> JobResult<CompactOut> {
     let je = |e: Error| JobError { write: None, e };
     let wm = plan.wm;
+    // Of the tables of the output level whose key range meets the inputs' range, only those
+    // that hold a key of an input are merged. The others stay where they are: an input
+    // table spans the range from its first to its last key (level 0 here: hot keys at both
+    // ends of the key space), and rewriting every table in between rewrote the whole
+    // level for a handful of keys. The output is cut where a kept table lies between two
+    // keys, so the level's tables stay in key order without overlap.
+    let mut kept: Vec<Vec<u8>> = vec![];
+    if plan.runs.is_empty() && !plan.overlaps.is_empty() {
+        let mut needed = vec![];
+        for t in std::mem::take(&mut plan.overlaps) {
+            let mut hit = false;
+            for input in &plan.inputs {
+                let mut it = TableIter::new(&input.1);
+                it.seek(&t.0.smallest, u64::MAX).map_err(je)?;
+                if it.valid() && it.key() <= t.0.largest.as_slice() {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                needed.push(t);
+            } else {
+                kept.push(t.0.smallest.clone());
+            }
+        }
+        plan.overlaps = needed;
+        kept.sort();
+    }
     // Merge every entry of the inputs in internal-key order.
-    let srcs: Vec<Arc<Table>> = plan.inputs.iter().chain(plan.overlaps.iter()).map(|t| t.1.clone()).collect();
-    let mut its: Vec<TableIter> = srcs.iter().map(|t| TableIter::new(t)).collect();
-    for it in its.iter_mut() {
-        it.seek_first().map_err(je)?;
+    let mut its = vec![];
+    if plan.runs.is_empty() {
+        for table in plan.inputs.iter().chain(plan.overlaps.iter()) {
+            its.push(MergeRun::open(std::slice::from_ref(table)).map_err(je)?);
+        }
+    } else {
+        let mut inputs = plan.inputs.as_slice();
+        for len in &plan.runs {
+            let (run, rest) = inputs.split_at(*len);
+            its.push(MergeRun::open(run).map_err(je)?);
+            inputs = rest;
+        }
     }
     // Each output table is written as soon as it is full: holding them all until the end
     // made a compaction's whole output resident at once (hundreds of MiB for a compaction
@@ -1557,25 +2165,16 @@ fn run_compaction(plan: CompactPlan, env: &Env) -> JobResult<CompactOut> {
         if n.is_multiple_of(4096) && env.cancel.load(AtOrd::Relaxed) {
             return Err(je(Error::Invalid("compaction cancelled".into())));
         }
-        let mut best: Option<usize> = None;
-        for (i, it) in its.iter().enumerate() {
-            if !it.valid() {
-                continue;
+        let mut best: Option<(usize, &TableIter<'_>)> = None;
+        for (i, run) in its.iter().enumerate() {
+            let Some(it) = &run.current else { continue };
+            if best.is_none_or(|(_, prior)| cmp_ikey(it.key(), it.ts(), prior.key(), prior.ts()) == Ordering::Less) {
+                best = Some((i, it));
             }
-            best = match best {
-                None => Some(i),
-                Some(j) => {
-                    if cmp_ikey(it.key(), it.ts(), its[j].key(), its[j].ts()) == Ordering::Less {
-                        Some(i)
-                    } else {
-                        Some(j)
-                    }
-                }
-            };
         }
-        let Some(i) = best else { break };
-        let (key, ts) = (its[i].key().to_vec(), its[i].ts());
-        let val = its[i].value().map(|v| v.to_vec());
+        let Some((i, it)) = best else { break };
+        let (key, ts) = (it.key().to_vec(), it.ts());
+        let val = it.value().map(|v| v.to_vec());
         its[i].next().map_err(je)?;
         let new_key = cur_key.as_deref() != Some(key.as_slice());
         if new_key {
@@ -1584,7 +2183,11 @@ fn run_compaction(plan: CompactPlan, env: &Env) -> JobResult<CompactOut> {
                 _ => wm,
             };
             // Split outputs only between keys, so a key's versions share one table.
-            if b.approx_size() >= env.table_target_bytes && b.entries() > 0 {
+            let gap = cur_key.as_deref().is_some_and(|prev| {
+                let i = kept.partition_point(|k| k.as_slice() <= prev);
+                kept.get(i).is_some_and(|k| k.as_slice() < key.as_slice())
+            });
+            if (gap || b.approx_size() >= env.table_target_bytes) && b.entries() > 0 {
                 let full = std::mem::replace(&mut b, TableBuilder::new(env.block_size, env.bloom_bits_per_key));
                 let (bytes, meta) = full.finish(env.ids.fetch_add(1, AtOrd::SeqCst));
                 write_out(bytes, meta)?;
@@ -1610,6 +2213,11 @@ fn run_compaction(plan: CompactPlan, env: &Env) -> JobResult<CompactOut> {
     }
     drop(write_out);
     drop(its);
+    // Persist replacement names before publishing the manifest that retires the
+    // old ones. Individually syncing the new files need not persist their names.
+    if !plan.runs.is_empty() && !tables.is_empty() {
+        env.vfs.sync_dir(&env.dir).map_err(|e| JobError { write: Some("sync reorg table directory".into()), e })?;
+    }
     Ok(CompactOut { plan, tables, bytes: bytes_out })
 }
 
@@ -1803,11 +2411,15 @@ pub struct BulkLoad {
     b: TableBuilder,
     tables: Vec<Tab>,
     last: Option<(Vec<u8>, u64)>,
+    min_ts: u64,
     max_ts: u64,
+    base_ts: u64,
     entries: u64,
     bytes: u64,
     /// The largest buffered table seen (bytes).
     peak: usize,
+    disjoint: bool,
+    first: Option<Vec<u8>>,
 }
 
 impl BulkLoad {
@@ -1827,8 +2439,12 @@ impl BulkLoad {
                 self.write_table()?;
             }
         }
+        if self.first.is_none() {
+            self.first = Some(key.to_vec());
+        }
         self.b.add(key, ts, val);
         self.peak = self.peak.max(self.b.approx_size());
+        self.min_ts = self.min_ts.min(ts);
         self.max_ts = self.max_ts.max(ts);
         self.entries += 1;
         match &mut self.last {
@@ -1867,8 +2483,389 @@ impl BulkLoad {
     }
 }
 
-/// Cursor over the user keys visible at a timestamp, in key order.
+struct RevMem<'a> {
+    mem: &'a Memtable,
+    it: Option<std::iter::Rev<std::collections::btree_map::Range<'a, IKey, Option<Vec<u8>>>>>,
+    cur: Option<(&'a IKey, &'a Option<Vec<u8>>)>,
+}
+
+struct RevLevel<'a> {
+    tables: &'a [Tab],
+    idx: usize,
+    it: Option<TableRevIter<'a>>,
+}
+
+impl<'a> RevLevel<'a> {
+    /// Position at the last entry below `bound` (`None`: the last entry of the level).
+    fn seek_before(&mut self, bound: Option<&[u8]>) -> Result<()> {
+        self.it = None;
+        let mut n = match bound {
+            Some(b) => self.tables.partition_point(|t| t.0.smallest.as_slice() < b),
+            None => self.tables.len(),
+        };
+        while n > 0 {
+            n -= 1;
+            let mut it = TableRevIter::new(&self.tables[n].1);
+            match bound {
+                Some(b) => it.seek_before(b)?,
+                None => it.seek_last()?,
+            }
+            if it.valid() {
+                self.idx = n;
+                self.it = Some(it);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+    fn prev(&mut self) -> Result<()> {
+        let Some(it) = self.it.as_mut() else { return Ok(()) };
+        it.prev()?;
+        if it.valid() {
+            return Ok(());
+        }
+        self.it = None;
+        while self.idx > 0 {
+            self.idx -= 1;
+            let mut it = TableRevIter::new(&self.tables[self.idx].1);
+            it.seek_last()?;
+            if it.valid() {
+                self.it = Some(it);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+enum RevSrc<'a> {
+    Mem(RevMem<'a>),
+    Tab(TableRevIter<'a>),
+    Lvl(RevLevel<'a>),
+}
+
+impl<'a> RevSrc<'a> {
+    fn seek_before(&mut self, bound: Option<&[u8]>) -> Result<()> {
+        match self {
+            RevSrc::Mem(m) => {
+                let mut it = m.mem.range_before(bound).rev();
+                m.cur = it.next();
+                m.it = Some(it);
+                Ok(())
+            }
+            RevSrc::Tab(t) => match bound {
+                Some(b) => t.seek_before(b),
+                None => t.seek_last(),
+            },
+            RevSrc::Lvl(l) => l.seek_before(bound),
+        }
+    }
+    fn prev(&mut self) -> Result<()> {
+        match self {
+            RevSrc::Mem(m) => {
+                m.cur = m.it.as_mut().and_then(|i| i.next());
+                Ok(())
+            }
+            RevSrc::Tab(t) => t.prev(),
+            RevSrc::Lvl(l) => l.prev(),
+        }
+    }
+    fn cur(&self) -> Option<Entry<'_>> {
+        match self {
+            RevSrc::Mem(m) => m.cur.map(|(k, v)| (k.key.as_slice(), k.ver.0, v.as_deref())),
+            RevSrc::Tab(t) => t.valid().then(|| (t.key(), t.ts(), t.value())),
+            RevSrc::Lvl(l) => l.it.as_ref().filter(|i| i.valid()).map(|t| (t.key(), t.ts(), t.value())),
+        }
+    }
+}
+
+/// Cursor over the user keys visible at a timestamp, in descending key order
+/// ([`Db::iter_rev`]). The mirror of [`DbIter`]: the sources walk backwards, and each user
+/// key's versions then come oldest first, so the newest one at or below the read timestamp
+/// is the last one seen.
+pub struct DbRevIter<'a> {
+    srcs: Vec<RevSrc<'a>>,
+    ts: u64,
+    key: Vec<u8>,
+    val: Vec<u8>,
+    vts: u64,
+    valid: bool,
+}
+
+impl<'a> DbRevIter<'a> {
+    /// Position at the last visible key below `bound` (`None`: the last visible key).
+    pub fn seek_before(&mut self, bound: Option<&[u8]>) -> Result<()> {
+        for s in self.srcs.iter_mut() {
+            s.seek_before(bound)?;
+        }
+        self.settle()
+    }
+
+    /// Step to the previous visible key.
+    // A fallible cursor step, not an Iterator.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<()> {
+        self.settle()
+    }
+
+    pub fn valid(&self) -> bool {
+        self.valid
+    }
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+    pub fn value(&self) -> &[u8] {
+        &self.val
+    }
+    /// The version (commit timestamp) of the current value.
+    pub fn version(&self) -> u64 {
+        self.vts
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        loop {
+            let mut max: Option<&[u8]> = None;
+            for s in &self.srcs {
+                if let Some((k, _, _)) = s.cur()
+                    && max.is_none_or(|m| k > m)
+                {
+                    max = Some(k);
+                }
+            }
+            let Some(m) = max else {
+                self.valid = false;
+                return Ok(());
+            };
+            self.key.clear();
+            self.key.extend_from_slice(m);
+            // Every version of the key from every source; the newest at or below the read
+            // timestamp wins.
+            let mut found: Option<(u64, Option<Vec<u8>>)> = None;
+            for s in self.srcs.iter_mut() {
+                while let Some((k, t, v)) = s.cur() {
+                    if k != self.key.as_slice() {
+                        break;
+                    }
+                    if t <= self.ts && found.as_ref().is_none_or(|(ft, _)| t > *ft) {
+                        found = Some((t, v.map(<[u8]>::to_vec)));
+                    }
+                    s.prev()?;
+                }
+            }
+            if let Some((t, Some(v))) = found {
+                self.val = v;
+                self.vts = t;
+                self.valid = true;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Cursor over the user keys visible at a timestamp, in key order. Keys under a namespace
+/// that has a group route ([`crate::route`]) are read from every group of it and merged
+/// back into logical key order.
 pub struct DbIter<'a> {
+    c: DbIterCore<'a>,
+    db: &'a Db,
+    ts: u64,
+    g: Option<Box<Grouped<'a>>>,
+    mask: Option<u64>,
+    upper: Option<Vec<u8>>,
+}
+
+/// The cursors of the groups of one logical namespace.
+struct Grouped<'a> {
+    ns: [u8; 2],
+    /// Cursors of groups 1.. (index g-1), and whether each takes part in the merge.
+    /// A group's cursor is made when a seek first takes the group in (most seeks of a grouped
+    /// database read one group).
+    kids: Vec<(Option<DbIterCore<'a>>, bool)>,
+    /// The clustered group's cursor (the parent's `c`) takes part.
+    cl_on: bool,
+    /// The group of the current entry (0: clustered); `usize::MAX`: none.
+    cur: usize,
+    /// The current entry's logical key when it comes from a group.
+    buf: Vec<u8>,
+}
+
+impl<'a> DbIter<'a> {
+    /// The iteration ends before `upper` (exclusive); see [`DbIterCore::set_upper_bound`].
+    pub fn set_upper_bound(&mut self, upper: Option<Vec<u8>>) {
+        self.upper = upper.clone();
+        self.c.set_upper_bound(upper);
+    }
+
+    /// Read only the groups in `mask` (bit g: group g, bit 0 the clustered one) under a
+    /// grouped namespace; `None`: all. Takes effect at the next seek. The entries of the
+    /// other groups are neither read nor returned.
+    pub fn restrict_groups(&mut self, mask: Option<u64>) {
+        self.mask = mask;
+    }
+
+    pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        let route = if self.db.routes.any() { self.db.routes.of_key(key) } else { None };
+        match route {
+            None => {
+                self.g = None;
+                self.c.seek(key)
+            }
+            Some(r) => self.seek_grouped(key, r),
+        }
+    }
+
+    fn seek_grouped(&mut self, key: &[u8], route: Arc<crate::route::GroupRoute>) -> Result<()> {
+        let ns = [key[0], key[1]];
+        let mask = self.mask.unwrap_or(u64::MAX);
+        if self.g.as_ref().is_none_or(|g| g.ns != ns) {
+            let kids = (1..route.groups()).map(|_| (None, false)).collect();
+            self.g = Some(Box::new(Grouped { ns, kids, cl_on: false, cur: usize::MAX, buf: vec![] }));
+        }
+        let g = self.g.as_mut().unwrap();
+        g.cl_on = mask & 1 != 0;
+        if g.cl_on {
+            self.c.seek(key)?;
+        }
+        for (i, (kid, on)) in g.kids.iter_mut().enumerate() {
+            *on = (mask >> (i + 1)) & 1 != 0;
+            if *on {
+                let kid = kid.get_or_insert_with(|| self.db.iter_core(self.ts));
+                let gns = route.group_ns(i + 1).unwrap_or(0);
+                // The group's end, or the caller's bound in the group's key space: a cursor
+                // that must stop at the end of one parent's keys must not walk the dead
+                // keys of the parents after it.
+                let mut end = (gns + 1).to_be_bytes().to_vec();
+                if let Some(u) = self.upper.as_deref()
+                    && u.len() >= 2
+                    && u[..2] == ns
+                {
+                    let mut p = gns.to_be_bytes().to_vec();
+                    p.extend_from_slice(&u[2..]);
+                    end = p;
+                }
+                kid.set_upper_bound(Some(end));
+                let mut pk = gns.to_be_bytes().to_vec();
+                pk.extend_from_slice(&key[2..]);
+                kid.seek(&pk)?;
+            }
+        }
+        self.settle_grouped()
+    }
+
+    fn settle_grouped(&mut self) -> Result<()> {
+        let g = self.g.as_mut().unwrap();
+        let mut best: Option<usize> = None;
+        let mut beyond = false;
+        if g.cl_on && self.c.valid() {
+            if self.c.key().starts_with(&g.ns) {
+                best = Some(0);
+            } else {
+                beyond = true;
+            }
+        }
+        // Groups whose next entry is at or past the upper bound are done.
+        if let Some(u) = self.upper.as_deref() {
+            for (kid, on) in g.kids.iter_mut() {
+                let Some(kid) = kid.as_mut() else { continue };
+                if *on && kid.valid() {
+                    let mut lk = g.ns.to_vec();
+                    lk.extend_from_slice(&kid.key()[2..]);
+                    if lk.as_slice() >= u {
+                        *on = false;
+                    }
+                }
+            }
+        }
+        for i in 0..g.kids.len() {
+            let (Some(kid), true) = (&g.kids[i].0, g.kids[i].1) else { continue };
+            if !kid.valid() {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(0) => kid.key()[2..] < self.c.key()[2..],
+                Some(b) => kid.key()[2..] < g.kids[b - 1].0.as_ref().unwrap().key()[2..],
+            };
+            if better {
+                best = Some(i + 1);
+            }
+        }
+        match best {
+            Some(b) => {
+                g.cur = b;
+                if b > 0 {
+                    g.buf.clear();
+                    g.buf.extend_from_slice(&g.ns);
+                    g.buf.extend_from_slice(&g.kids[b - 1].0.as_ref().unwrap().key()[2..]);
+                }
+                Ok(())
+            }
+            None if beyond => {
+                // The clustered cursor left the namespace: the rest is another namespace's.
+                let k = self.c.key().to_vec();
+                self.g = None;
+                self.seek(&k)
+            }
+            None => {
+                g.cur = usize::MAX;
+                Ok(())
+            }
+        }
+    }
+
+    // A fallible cursor step, not an Iterator.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<()> {
+        match self.g.as_mut() {
+            None => self.c.next(),
+            Some(g) => {
+                match g.cur {
+                    usize::MAX => return Ok(()),
+                    0 => self.c.next()?,
+                    b => g.kids[b - 1].0.as_mut().unwrap().next()?,
+                }
+                self.settle_grouped()
+            }
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        match &self.g {
+            None => self.c.valid(),
+            Some(g) => g.cur != usize::MAX,
+        }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        match &self.g {
+            Some(g) if g.cur > 0 => &g.buf,
+            _ => self.c.key(),
+        }
+    }
+
+    pub fn value(&self) -> &[u8] {
+        match &self.g {
+            Some(g) if g.cur > 0 => g.kids[g.cur - 1].0.as_ref().unwrap().value(),
+            _ => self.c.value(),
+        }
+    }
+
+    /// The version (commit timestamp) of the current value.
+    pub fn version(&self) -> u64 {
+        match &self.g {
+            Some(g) if g.cur > 0 => g.kids[g.cur - 1].0.as_ref().unwrap().version(),
+            _ => self.c.version(),
+        }
+    }
+
+    /// Every stored version of every key, under the stored (physical) keys.
+    pub fn all_versions(&mut self) -> Result<Vec<Version>> {
+        self.c.all_versions()
+    }
+}
+
+/// Cursor over the user keys visible at a timestamp, in key order.
+struct DbIterCore<'a> {
     srcs: Vec<Src<'a>>,
     ts: u64,
     key: Vec<u8>,
@@ -1884,7 +2881,7 @@ pub struct DbIter<'a> {
     active: Vec<usize>,
 }
 
-impl<'a> DbIter<'a> {
+impl<'a> DbIterCore<'a> {
     /// The iteration ends before `upper` (exclusive): no key at or above it is returned,
     /// and sources whose next entry is at or above it are left out of the merge. Takes
     /// effect at the next [`DbIter::seek`]. As RocksDB's `iterate_upper_bound`
@@ -1908,6 +2905,13 @@ impl<'a> DbIter<'a> {
     /// Listings that skip each child's subtree seek forward once per child; most sources hold
     /// nothing of the subtree and need no new search.
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
+        let phase = oliviadb_observe::phase(oliviadb_observe::Phase::Read);
+        let result = self.seek_inner(key);
+        phase.read(if result.is_ok() && self.valid { self.val.len() } else { 0 });
+        result
+    }
+
+    fn seek_inner(&mut self, key: &[u8]) -> Result<()> {
         let forward = self.valid && key > self.key.as_slice();
         for s in self.srcs.iter_mut() {
             if forward && s.cur().is_none_or(|(k, _, _)| k >= key) {
@@ -1926,7 +2930,10 @@ impl<'a> DbIter<'a> {
     // A fallible cursor step, not an Iterator.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<()> {
-        self.settle()
+        let phase = oliviadb_observe::phase(oliviadb_observe::Phase::Read);
+        let result = self.settle();
+        phase.read(if result.is_ok() && self.valid { self.val.len() } else { 0 });
+        result
     }
 
     pub fn valid(&self) -> bool {
@@ -2172,6 +3179,79 @@ mod probe_tests {
                 it.set_upper_bound(Some(upper.clone()));
                 let cut: Vec<_> = all.iter().filter(|(k, _)| *k < upper).cloned().collect();
                 assert_eq!(collect(&mut it, &start), cut, "seed {seed} start {start:?} upper {upper:?} ts {ts}");
+            }
+        }
+    }
+
+    /// What an open replays from the logs is reported (issue 160: the start-up log tells an
+    /// operator that a kill -9 left commits to recover): the commits of the unretired logs, and
+    /// zero after a flush.
+    #[test]
+    fn open_reports_the_commits_it_replayed() {
+        let vfs: Arc<dyn Vfs> = SimVfs::new(7);
+        let clock = Arc::new(ManualClock::new(1000));
+        let mut db = Db::open(vfs.clone(), "rec", Options::tiny(), clock.clone()).unwrap();
+        assert_eq!(db.recovery(), Recovery::default());
+        for i in 0..3u8 {
+            clock.advance(1);
+            db.commit(&[(vec![i], Some(vec![i]))]).unwrap();
+        }
+        drop(db);
+        let mut db = Db::open(vfs.clone(), "rec", Options::tiny(), clock.clone()).unwrap();
+        assert_eq!(db.recovery(), Recovery { commits: 3, bytes_cut: 0 });
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(vfs, "rec", Options::tiny(), clock).unwrap();
+        assert_eq!(db.recovery().commits, 0);
+    }
+
+    /// A walk backwards (`Db::iter_rev`) gives the keys a forward walk gives, in the opposite
+    /// order, with the same values: random histories over memtables, level-0 tables and
+    /// levels (several tables each, blocks of a few entries), every read version, from the
+    /// end or from a bound, compared with the forward cursor and with a model of the history.
+    #[test]
+    fn a_walk_backwards_is_the_forward_walk_reversed() {
+        for seed in 1..=40u64 {
+            let vfs: Arc<dyn Vfs> = SimVfs::new(seed);
+            let clock = Arc::new(ManualClock::new(1000));
+            let mut opts = Options::tiny();
+            opts.block_size = 96;
+            opts.table_target_bytes = 256;
+            let mut db = Db::open(vfs, "r", opts, clock.clone()).unwrap();
+            let mut r = crate::rng::Rng::new(seed);
+            let key = |r: &mut crate::rng::Rng| -> Vec<u8> { (0..1 + r.below(4)).map(|_| b"abcd\xff"[r.below(5) as usize]).collect() };
+            let mut versions = vec![];
+            for round in 0..40 {
+                let ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+                    (0..1 + r.below(8)).map(|i| (key(&mut r), (r.below(4) != 0).then(|| format!("{round}.{i}").into_bytes()))).collect();
+                clock.advance(1);
+                versions.push(db.commit(&ops).unwrap());
+                match r.below(6) {
+                    0 => db.flush().unwrap(),
+                    1 => db.compact_all().unwrap(),
+                    _ => {}
+                }
+            }
+            for _ in 0..30 {
+                let ts = versions[r.below(versions.len() as u64) as usize];
+                let mut fwd = vec![];
+                let mut it = db.iter(ts);
+                it.seek(&[]).unwrap();
+                while it.valid() {
+                    fwd.push((it.key().to_vec(), it.value().to_vec(), it.version()));
+                    it.next().unwrap();
+                }
+                let bound = (r.below(3) != 0).then(|| key(&mut r));
+                let mut want: Vec<_> = fwd.iter().filter(|(k, _, _)| bound.as_ref().is_none_or(|b| k < b)).cloned().collect();
+                want.reverse();
+                let mut got = vec![];
+                let mut rv = db.iter_rev(ts);
+                rv.seek_before(bound.as_deref()).unwrap();
+                while rv.valid() {
+                    got.push((rv.key().to_vec(), rv.value().to_vec(), rv.version()));
+                    rv.next().unwrap();
+                }
+                assert_eq!(got, want, "seed {seed} ts {ts} bound {bound:?}");
             }
         }
     }

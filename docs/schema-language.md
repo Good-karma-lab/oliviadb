@@ -23,8 +23,8 @@ Commands that read schema files:
 
 | Command | Does |
 |---|---|
-| `oliviadb schema check FILE...` | parses and validates; errors name the line and column |
-| `oliviadb profile check FILE [--profile NAME]` | gives each grant of each profile its access plan; fails (exit code 2) when a grant would scan without saying `scan` |
+| `oliviadb schema check FILE...` | parses and validates; errors name the line and column. A declaration that works but has no effect or costs more than it looks is a `warning:` line after `ok` (exit code 0): `insert ... fields(...)` (an insert gives every field), `except` on a key part, a `string` or `bytes` wider than 4,096 bytes (every node stores the full width), `unique async` (uniqueness is not checked when the write commits) |
+| `oliviadb profile check FILE [--profile NAME]` | gives each grant of each profile its access plan, lists the profiles' `txn scope` (`scope P: ...`) and `approve proposals of` (`approve P: ...`) lines; fails (exit code 2) when a grant would scan without saying `scan` |
 | `oliviadb schema fmt FILE [--write]` | writes the file in the one canonical layout |
 | `oliviadb schema json FILE` | prints the schema's canonical JSON (the intermediate representation) |
 | `oliviadb schema plan NEW --against OLD` | compares two versions and refuses breaking changes ([below](#changing-a-schema)) |
@@ -162,6 +162,63 @@ is refused:
 Person: field number 1 used twice
 ```
 
+### Optional fields
+
+Every field is **required** unless you write `optional`: it may then have *no value*. No value
+is not the empty value: `""`, `0`, `false` and the epoch are values, and an absent field is none
+of them. Every reader shows it as nothing: `null` in JSON and MCP, `NULL` in the SQL projection,
+`Option`, a `@Nullable` component, `T | null` and `None` in the typed clients.
+
+<!-- test: schema-language/03b-optional.olv -->
+```text
+schema people version 2
+
+aggregate Person {
+  key id: string(12)
+  1 name:  string(80)
+  2 phone: string(20) optional       // NULL in SQL; "" is a phone number that is empty
+  3 note:  text optional
+  4 tier:  enum { gold = "G", basic = "B" } optional
+}
+```
+
+Writing: an insert that leaves an optional field out, or gives `null`, leaves it absent; an
+update (`PATCH`, a typed client's patch) that does not name it keeps its value, and `null`
+clears it. A required field given `null` is refused with 422. A precondition takes `null`
+(`{"phone": null}` holds for an absent phone, `{"phone": {"ne": null}}` for a present one), and a
+`rows` predicate on an absent field is false, as SQL's comparison with NULL is not true.
+
+Not optional: a key part, the discriminator of a `variant on`, a field of a variant case, and
+(for now) a field named by an index or a listing index. Each is refused by `schema check`.
+
+Stored form: a type with optional fields has presence bytes at the end of its fixed area
+(`spec/schema.md` 4.1), so it has another layout than before; a type without them keeps the
+layout it had, so adding `optional` to one field changes only that type. Data written before
+the change has a value in every field and is read by the layout it was written with.
+
+**Making a field optional or required.** `oliviadb schema plan` accepts a required field that
+becomes `optional`, with a warning: code generated before the change cannot read a node whose
+value was cleared, so regenerate and deploy the readers before any writer clears the field. The
+other way is refused, because versions written while the field was optional may hold no value,
+unless the field has a `backfill "<value>"` clause (the value in its text form, checked against
+the type; not for `text` or `ref`):
+
+```
+4 credit: int32 backfill "0"      # was: 4 credit: int32 optional
+```
+
+A version that holds no value for the field then reads the backfill value, in JSON, MCP, SQL
+(`WHERE`, `ORDER BY`), preconditions and the native rows, as if it had been written; a version that
+holds a value (also 0 or an empty string) keeps it. Nothing is rewritten by the deploy: a node
+gets the value in its bytes when it is next written, and `oliviadb migrate` can write it to the
+nodes nobody writes. A field added with a `backfill` is refused: add it `optional` first. To
+backfill a `text` or `ref`, set the values with `oliviadb migrate` before the field turns required.
+
+**Data described by a DBD, a copybook or a Java class** has no NULL: it is a fixed layout that a
+program reads and writes as it is, and a blank or a zero in it is that value, not an absent one.
+OliviaDB does not invent a NULL for it; a table projection of it shows what the bytes say, and
+a convention such as "spaces mean none" is written in the query (`NULLIF(phone, '')`).
+
 ## Types
 
 <!-- test: schema-language/05-types.olv -->
@@ -209,6 +266,19 @@ aggregate Owner {
 | `bytes(n)` | exactly `n` bytes |
 | `enum { NAME = "STORED" ["LABEL"], ... }` | one of a fixed set of members: `NAME` is what programs and profiles say, `"STORED"` what is stored, the optional `"LABEL"` a human name (IMS: COBOL 88-level condition names) |
 | `ref PATH [on delete RULE]` | a reference to a record of the type `PATH` names ([references](#references)) |
+
+Three edges of the values:
+
+* **`string(n)` has blank-padded (CHAR) semantics.** The value is stored in `n` bytes padded
+  with blanks and read back without its trailing blanks, as SQL `CHAR(n)` does: `"ab   "` is
+  stored and returned as `"ab"`, and `"A "` and `"A"` are one value. Where trailing blanks mean
+  something (padded mainframe codes), keep them out of the data or use `text`. Keys are the
+  exception: a key part keeps its blanks, so `Customer/K%20` and `Customer/K` are two records.
+* **`uint64` and `int64`** take JSON numbers over their whole range (`18446744073709551615` is
+  accepted); a value beyond `2^53-1` is returned as a string, so that no client rounds it.
+* **`timestamp`** takes RFC 3339 with an offset and stores UTC, microseconds, in the years 0001
+  to 9999. A value that the offset moves outside them (`9999-12-31T23:59:59-01:00`) is refused
+  with 422, so that every timestamp the server returns can be written back.
 
 These are logical types: what a value is. How a value is laid out in bytes (packed decimal,
 EBCDIC, an offset in a copybook record) belongs to a layout, which the server keeps per type
@@ -384,7 +454,12 @@ allow embedding a field marked personal data. A caller searches through the inde
 A type that is listed far more than it is read whole may also keep a **listing index**, a
 copy of its keys with no subtrees between them: `listing index` in the type's body, with
 `include (FIELD, ...)` for fields a listing shows ([listing
-indexes](spec/schema.md#48-listing-indexes)).
+indexes](spec/schema.md#48-listing-indexes)). Without it, a page in primary-key order
+seeks past each returned node's subtree. Those seeks can get more expensive as the store
+grows; if a profile hides rows, the page also has to find enough visible nodes. A ready
+listing index keeps the entries adjacent, so a page walks the index rather than seeking
+past each subtree. Include the fields the listing needs to cover to avoid point reads.
+`oliviadb profile check` suggests this index for a list grant over a type with children.
 
 ## Data protection, history and storage
 
@@ -499,10 +574,10 @@ holds settings and grants.
 | `identity KIND ATTRIBUTE "VALUE"` | a caller proving this identity is under the profile (`identity oidc client "support-ui"`); several may be given | the principal named in the header |
 | `mode enforce` \| `mode observe` | `observe` lets refused calls through and records each in the audit log, for trying a profile out; a production server refuses to start with a profile in observe mode | `enforce` |
 | `consistency strong` | reads see every committed write: served by the primary only | `strong` |
-| `consistency follower [max_lag DURATION]` | reads may come from a follower, while it is less than `max_lag` behind (else 503, retryable) | |
+| `consistency follower [max_lag DURATION]` | reads may come from a follower, while it is less than `max_lag` behind (else 503, retryable); `max_lag 0s` accepts only a follower exactly at the leader's version and `schema check` warns of it | |
 | `..., as_of allowed` | after either consistency: reads as of a past version are allowed (else 403) | not allowed |
 | `txn scope aggregate` | a transaction writes within one aggregate record | `aggregate` |
-| `txn scope cross [max N records] [on (A, B, ...)]` | a transaction writes any records the profile may write, all or none: at most `N` records (else 413; without `max` the server's bound, 16 by default), of the aggregates `on` names. Services may say it; agents only with `propose` grants; imported PSBs say it without `max` and `on` (a DL/I sync point commits every record the program changed). The server's `"cross_txn": false` refuses such service and agent profiles at start | |
+| `txn scope cross [max N records] [on (A, B, ...)]` | a transaction writes any records the profile may write, all or none: at most `N` records (else 413; without `max` the server's bound, 16 by default), of the aggregates `on` names. Services may say it; agents only with `propose` grants (an agent with the scope and no `propose` grant is refused: the scope could never be used); imported PSBs say it without `max` and `on` (a DL/I sync point commits every record the program changed). The server's `"cross_txn": false` refuses such service and agent profiles at start | |
 | `purpose "TEXT"` | why the principal reads the data, written to the audit log | |
 | `quota N calls/s\|min\|h` | calls allowed per second, minute or hour; more are answered 429 (retryable) | none |
 | `rows TYPE-PATH where FIELD = \| != \| in VALUES` | only records whose field matches are visible (and what is under them); a write that would leave a record the profile cannot see is refused. Values are strings or `$user.ATTRIBUTE`, taken from the caller's credentials; several in parentheses | every record |
@@ -564,7 +639,7 @@ needs no separate `scan` declaration, and its plan names the ceiling (`BM25 scan
 nodes of the aggregate; 501 beyond)`; see [Network API](network-api.md#native-aggregates)).
 A `get Type/{id}/**` grant whose subtree holds a child type the same profile also reads with
 `list` or `range` gets a `warn` line (it does not fail the check): that type can grow without
-a bound, and a tree read of a record with more than 1000 nodes is refused, so read it with
+a bound, and a tree read of a record with more than 1000 nodes is cut at 1000, so read it with
 `each=N` or list it. The check cannot know how many nodes a child type will hold: the schema
 language has no way to declare a child **bounded** (`child Phone [n: int16] unique max 10`
 was considered and is not built, [Designs considered](considered.md)), so the warning rests
@@ -619,11 +694,22 @@ give the new field, is refused with 422 (`field overdraft missing`). Roll out a 
 this order: deploy the server, regenerate and deploy the clients that insert, and only then
 rely on the field. `plan --json` carries the same as `"warning": true`.
 
+Other changes that are accepted but lose something are `warn` lines too, with exit code 0:
+a shorter `history` (what is older than the new window is dropped, and `as_of` reads and
+change-stream positions before it answer 410); `pii` added to or taken off a field (every
+reader under `pii masked`, SQL and agent readers see it masked or unmasked from then on);
+`unique` becoming `unique async` (duplicates can be written until the index catches up); and
+a changed `on delete` rule of a `ref` (nothing stored changes; later deletes follow the new
+rule).
+
 **Refused:** changing a key part's type, order, direction (`desc`) or collation; giving a field
 number to a field of another type; removing a field a profile grants; making a fixed layout
 shorter; changing a variant's discriminator or moving a value to another case; removing a type
 or moving it under another parent; changing a type's code; removing an aggregate; changing
-`placement` or `partition`; making an index unique.
+`placement` or `partition`; making an index unique; changing the kind of a type's twins
+(`ordered`, `duplicate`, `unique`); widening a field (`string(20)` to `string(40)`,
+`decimal(9,2)` to `decimal(18,2)`, `int32` to `int64`): that is a different layout, so add a
+new field with a new number and copy the values.
 
 Version 1:
 
@@ -663,6 +749,7 @@ oliviadb schema plan 14-v2.olv --against 14-v1.olv
 ```text
 ok      field Customer.name: renamed to full_name (number 1 kept)
 ok      field Customer.status: enum widened
+warn    field Customer.status: new member frozen: code generated before the change reads every node except one that holds a new member, which it refuses with SchemaMismatch; regenerate and deploy the services that read it before writing the new member
 warn    field Customer.email: added (number 3; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated
 ok      node Customer/Note: added (a new type in a code gap: online)
 plan accepted
@@ -707,6 +794,7 @@ DBDGEN and PSBGEN sources into a schema ([importing](spec/schema.md#5-import)).
 |---|---|
 | `aggregate` | DBD (a physical database); its root type is the root segment |
 | `child` | `SEGM` with `PARENT=` |
+| `group NAME` on a type | the `DATASET` statement before its `SEGM` (a data set group; [storage layout](storage-layout.md)) |
 | key parts (`key ...`, `[...]`) | `FIELD` with `SEQ=`; `format 1`: the sequence field's bytes |
 | `unique` / `duplicate` / `ordered` | `SEQ=(...,U)` / `SEQ=(...,M)` / no sequence field, `RULES=(,FIRST\|LAST\|HERE)` |
 | numbered fields | `FIELD` statements without `SEQ` (`START=` offsets; here: numbers, with layouts for the bytes) |

@@ -30,7 +30,7 @@ pub const MAX_BATCH: usize = 1000;
 pub fn parse_limit(v: &str) -> Result<usize, Problem> {
     match v.parse::<usize>() {
         Ok(n) if (1..=MAX_BATCH).contains(&n) => Ok(n),
-        _ => Err(Problem::new(422, "invalid-request", format!("limit of the change stream is 1 to {MAX_BATCH} (got {v:?})"))),
+        _ => Err(Problem::new(422, "invalid-request", format!("limit of the change stream is 1 to {MAX_BATCH} (got {v:?})")).with("limit", MAX_BATCH as u64)),
     }
 }
 

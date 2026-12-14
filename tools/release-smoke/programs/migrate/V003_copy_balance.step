@@ -1,0 +1,1 @@
+for Account set balance_v2 = balance where balance_v2 = default

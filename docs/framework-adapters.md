@@ -87,9 +87,27 @@ business records, see the separate [Spring Boot integration](spring.md).
   listener is needed. Changing adapters does not migrate old state; keep the same
   application namespace to reconnect the same adapter, not to interchange different
   frameworks' document formats.
+* A state document is at most 1 MiB (HTTP 413 `body-too-large`, see [limits](limits.md)). What
+  the adapters do about it:
+
+  | Adapter | Large values |
+  | --- | --- |
+  | LangGraph (`OliviaDBSaver`) | A channel value, a pending write, a checkpoint or its metadata over 256 K characters of base64 is split into pieces in the `parts` namespace of the thread; the document that names them is written last. |
+  | Vercel AI SDK (`saveChat`) | A chat over 256 K characters of JSON is split by messages into pieces next to the chat document, replaced as a whole. One message over 1 MiB is refused with the server's 413. |
+  | Other adapters | One document per value, message or item: a single item over 1 MiB is refused with 413 (the Python client raises `OliviaDbError` with status 413, not `OutcomeUnknownError`, also for a body of several MiB). |
+
+* The AI SDK middleware (`withOliviaDbMemory`) remembers each exchange of `generateText` and of
+  `streamText`; a stream that ends with an error part, or that the caller cancels, is not remembered.
 * Server [limits](limits.md) apply. A search over framework-supplied embeddings
   needs a consistent embedding model and vector dimension. It is not the memory
   recall and reranking pipeline.
+* **`saveAll` of the Spring AI chat memory replaces a conversation as one step.** The messages
+  go to a new generation (a namespace under the conversation) and one write of a pointer
+  document makes it current, so parallel `saveAll` calls leave one complete list (the last
+  pointer wins) and a reader sees the old list or the new one, never a mixture. The previous
+  generation is removed afterwards; a conversation written by an earlier version is read as it
+  is and replaced by its first `saveAll`. If a `saveAll` fails before the pointer is written, its
+  generation stays as unreferenced state until `deleteByConversationId`.
 * These interfaces do not grant aggregate access, fact assertion and retraction,
   watches or subject erasure. Use the [MCP tools](mcp.md) or an appropriate SDK for
   those, with their own rights. Do not treat deleting a framework chat as subject

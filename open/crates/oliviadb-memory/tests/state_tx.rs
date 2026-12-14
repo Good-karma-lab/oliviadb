@@ -127,3 +127,141 @@ fn update_operations() {
     assert!(apply_update(None, &[json!({"op": "inc", "path": "/n", "by": i64::MAX}), json!({"op": "inc", "path": "/n", "by": 1})]).is_err());
     assert!(apply_update(None, &[json!({"op": "drop"})]).is_err());
 }
+
+#[test]
+fn team_items_are_seen_and_changed_by_the_team_only() {
+    let (m, d) = mem("team");
+    let (t, u) = (ns(&["T"]), ns(&["U"]));
+    let item = ns(&["swarm", "claims"]);
+    let team = |name: &str| Put { team: Some(name.into()), shared: true, index: Some(vec![]), ..Put::default() };
+    // Ann (team T) writes a team item; the write needs membership.
+    m.state.transact_as("acme", "ann", &t, TxPolicy::default(), |tx| tx.put(&item, "k", json!({"v": 1}), &team("T"))).unwrap();
+    let outside = m.state.transact_as("acme", "eve", &u, TxPolicy::default(), |tx| tx.put(&item, "k", json!({"v": 9}), &team("T")));
+    assert!(matches!(outside, Err(StateError::Forbidden(_))), "{outside:?}");
+    // A teammate reads it (labelled team) and changes it with the version it read (shared).
+    let ((v, ver), _) = m
+        .state
+        .transact_as("acme", "bob", &t, TxPolicy::default(), |tx| {
+            let cur = tx.get_in(Some("T"), &item, "k")?.unwrap();
+            assert_eq!(cur.visibility, "team");
+            let opt = Put { expected_version: Some(cur.version), ..team("T") };
+            let ver = tx.put(&item, "k", json!({"v": 2}), &opt)?;
+            Ok((cur.value, ver))
+        })
+        .unwrap();
+    assert_eq!((v, ver), (json!({"v": 1}), 2));
+    // An outsider's reads do not show it: neither a plain read, nor a listing, nor the tenant's scope.
+    let policy = oliviadb_memory::policy::Policy::allow_all();
+    macro_rules! view_of {
+        ($p:expr, $teams:expr) => {
+            m.state_view("acme", $p, &policy, $teams, false).unwrap()
+        };
+    }
+    let (teams_t, teams_u) = (&t[..], &u[..]);
+    assert_eq!(view_of!("bob", teams_t).get(&item, "k").unwrap().unwrap().value, json!({"v": 2}));
+    assert_eq!(view_of!("bob", teams_t).list_page(&item, None, 10, false).unwrap().items.len(), 1);
+    assert!(view_of!("eve", teams_u).get(&item, "k").unwrap().is_none());
+    assert!(view_of!("eve", teams_u).list_page(&item, None, 10, false).unwrap().items.is_empty());
+    assert!(view_of!("eve", &[]).get(&item, "k").unwrap().is_none());
+    let g = m.state.transact_as("acme", "eve", &u, TxPolicy::default(), |tx| tx.get_in(Some("T"), &item, "k"));
+    assert!(matches!(g, Err(StateError::Forbidden(_))), "reading a team of which the caller is no member is refused");
+    assert!(m.state.transact_as("acme", "eve", &u, TxPolicy::default(), |tx| tx.get_in(None, &item, "k")).unwrap().0.is_none());
+    // A tenant item of the same name is another item, visible to all.
+    let tenant = Put { tenant_visible: true, shared: true, index: Some(vec![]), ..Put::default() };
+    m.state.transact_as("acme", "ann", &t, TxPolicy::default(), |tx| tx.put(&item, "k", json!({"v": 7}), &tenant)).unwrap();
+    assert_eq!(view_of!("eve", teams_u).get(&item, "k").unwrap().unwrap().visibility, "tenant");
+    assert_eq!(view_of!("bob", teams_t).get(&item, "k").unwrap().unwrap().visibility, "team", "the team's item comes before the tenant's");
+    // A principal cannot be named like a team scope; a team item is not a tenant item.
+    assert!(oliviadb_memory::state::StateStore::validate_identity("acme", "\u{2}team:T").is_err());
+    let both = Put { team: Some("T".into()), tenant_visible: true, ..Put::default() };
+    assert!(m.state.transact_as("acme", "ann", &t, TxPolicy::default(), |tx| tx.put(&item, "z", json!(1), &both)).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Writers of one scope index their items while holding no lock for the terms and the
+/// embedding (`StateStore::index_with`); every item is found afterwards by its own word, an
+/// item rewritten leaves its old words, and a document with an empty index list is not
+/// indexed. Expected values are the words the threads wrote.
+#[test]
+fn concurrent_writers_leave_every_item_searchable() {
+    use oliviadb_memory::state::Search;
+    let (m, d) = mem("index");
+    let (threads, each) = (8, 25);
+    let hs: Vec<_> = (0..threads)
+        .map(|t| {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                for i in 0..each {
+                    let word = format!("zq{t}x{i}");
+                    m.state.put("acme", "a", &ns(&["docs"]), &format!("d{t}-{i}"), json!({"note": word.clone()}), &Put::default()).unwrap();
+                    if i % 5 == 0 {
+                        // Rewritten: the old word must go.
+                        m.state.put("acme", "a", &ns(&["docs"]), &format!("d{t}-{i}"), json!({"note": format!("rw{t}y{i}")}), &Put::default()).unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let find = |w: &str| {
+        m.state
+            .search("acme", "a", &Search { prefix: ns(&["docs"]), query: Some(w.into()), limit: 1, ..Search::default() })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect::<Vec<_>>()
+    };
+    for t in 0..threads {
+        for i in 0..each {
+            let (word, key) = (format!("zq{t}x{i}"), format!("d{t}-{i}"));
+            if i % 5 == 0 {
+                assert!(!find(&word).contains(&key), "{key} still found by its old word");
+                assert!(find(&format!("rw{t}y{i}")).contains(&key), "{key} not found by its new word");
+            } else {
+                assert!(find(&word).contains(&key), "{key} not found by {word}");
+            }
+        }
+    }
+    m.state.put("acme", "a", &ns(&["docs"]), "unindexed", json!({"note": "qqqnever"}), &Put { index: Some(vec![]), ..Put::default() }).unwrap();
+    assert!(!find("qqqnever").contains(&"unindexed".to_string()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A put of a key the attempt just read uses what the read found; a write or delete of the key
+/// in the same attempt must not leave the old read behind (versions: 1, 2 and 3 in one
+/// attempt, then a delete and a re-create, 4, as the version record outlives a delete).
+#[test]
+fn a_put_after_a_get_in_one_attempt_sees_the_attempts_own_writes() {
+    let (m, d) = mem("seen");
+    let n = ns(&["rmw"]);
+    let o = |exp: Option<u64>| Put { expected_version: exp, index: Some(vec![]), ..Put::default() };
+    m.state.put("acme", "a", &n, "x", json!({"n": 1}), &o(None)).unwrap();
+    let (v, _) = m
+        .state
+        .transact("acme", "a", TxPolicy::default(), |tx| {
+            let cur = tx.get(&n, "x")?.unwrap();
+            assert_eq!(cur.version, 1);
+            let v2 = tx.put(&n, "x", json!({"n": 2}), &o(Some(1)))?;
+            let v3 = tx.put(&n, "x", json!({"n": 3}), &o(Some(2)))?;
+            // A stale expectation still conflicts.
+            assert!(matches!(tx.put(&n, "x", json!({"n": 9}), &o(Some(1))), Err(StateError::Conflict { expected: 1, actual: 3 })));
+            Ok((v2, v3))
+        })
+        .unwrap();
+    assert_eq!(v, (2, 3));
+    let (v4, _) = m
+        .state
+        .transact("acme", "a", TxPolicy::default(), |tx| {
+            assert_eq!(tx.get(&n, "x")?.unwrap().value, json!({"n": 3}));
+            assert!(tx.delete(&n, "x")?);
+            assert!(tx.get(&n, "x")?.is_none());
+            tx.put(&n, "x", json!({"n": 4}), &o(Some(0)))
+        })
+        .unwrap();
+    assert_eq!(v4, 4);
+    let item = m.state.get("acme", "a", &n, "x").unwrap().unwrap();
+    assert_eq!((item.version, item.value), (4, json!({"n": 4})));
+    let _ = std::fs::remove_dir_all(d);
+}

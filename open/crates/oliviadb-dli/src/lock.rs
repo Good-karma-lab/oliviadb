@@ -66,11 +66,45 @@ struct ProgLocks {
     held: HashMap<Vec<u8>, ()>,
     /// Its last request waits (the wait-for graph has its edges).
     waiting: bool,
+    /// Its calls run ahead of it now ([`LockManager::set_ahead`]; also in `Ctl::ahead`).
+    ahead: bool,
+    /// Ahead: the PCB's positional locks had the program made the calls so far itself.
+    ahead_own: Option<Vec<Vec<u8>>>,
+    /// A read-ahead kept across an update call ([`LockManager::park_ahead`]): the records
+    /// it locked beyond the program's position, still held, not in any PCB's positional locks
+    /// while the call runs (the call's own move of the PCB would release them).
+    parked: Vec<Vec<u8>>,
+    /// The read-ahead whose results the program holds, for [`LockManager::park_ahead`].
+    win: Option<Win>,
+}
+
+/// A read-ahead's lock sets as the parking of its locks across the program's REPLs needs
+/// them. One REPL after each result would take time in the number of results still ahead if
+/// every park were worked out from the whole read-ahead; the window keeps how many times each
+/// record is still ahead, so a park costs only the results the program has passed since the
+/// last one.
+struct Win {
+    id: u32,
+    pcb: usize,
+    /// The locks the PCB holds once given each number of results (the batch's `sets`).
+    sets: Arc<Vec<Vec<Vec<u8>>>>,
+    /// The results given at the last park.
+    pos: Option<usize>,
+    /// Record -> the number of sets after `pos` that hold it.
+    remaining: HashMap<Vec<u8>, u32>,
+    /// The PCB's positional locks are the position's locks (when the call left them) and the
+    /// parked records, nothing else: the next park may go on from them.
+    clean: bool,
+    /// A lock request moved the PCB's positional locks since the last park.
+    touched: bool,
 }
 
 /// Everything but the records' holders and the programs' own locks: the wait-for graph,
 /// victims, uncommitted inserts, read-aheads. Requests that meet no other holder and find
 /// none of these in play do not take it.
+/// Where a call run ahead looked for uncommitted inserts: store, from, to.
+type AheadRange = (usize, Vec<u8>, Option<Vec<u8>>);
+
 #[derive(Default)]
 struct Ctl {
     next: u64,
@@ -86,17 +120,15 @@ struct Ctl {
     groupb: HashSet<u64>,
     /// Programs chosen as deadlock victims by another program's request.
     victims: HashSet<u64>,
-    /// The program whose calls run ahead of it now (a DL/I server's read-ahead,
-    /// [`crate::Program::speculate`]): its requests never wait and change nothing when they
-    /// cannot be granted at once, and the share locks they get are added to its PCB's
-    /// positional locks instead of replacing them.
-    ahead: Option<u64>,
-    /// Ahead: the share locks of the last request granted, the PCB's positional locks had
-    /// the program made the calls itself.
-    ahead_own: Option<Vec<Vec<u8>>>,
-    /// Ahead: where the calls looked for uncommitted inserts (store, from, to), for the
-    /// read-ahead's [`AheadBatch::ranges`].
-    ahead_ranges: Vec<(usize, Vec<u8>, Option<Vec<u8>>)>,
+    /// The programs whose calls run ahead of them now (a DL/I server's read-ahead,
+    /// [`crate::Program::speculate`]; several at once, each on its own thread): their
+    /// requests never wait and change nothing when they cannot be granted at once, and the
+    /// share locks they get are added to their PCBs' positional locks instead of replacing
+    /// them.
+    ahead: HashSet<u64>,
+    /// Ahead, by program: where the calls looked for uncommitted inserts (store, from, to),
+    /// for the read-ahead's [`AheadBatch::ranges`].
+    ahead_ranges: HashMap<u64, Vec<AheadRange>>,
     /// Read-aheads not yet settled, by program ([`LockManager::begin_batch`]).
     batches: HashMap<u64, AheadBatch>,
     /// Read-aheads another program's request needs taken back: (program, batch). The host
@@ -127,9 +159,10 @@ impl Ctl {
     }
 
     /// Whether requests must take the whole path: a victim chosen, records wanted back from
-    /// a read-ahead, a program running ahead, a request that waits (the queue).
+    /// a read-ahead, a request that waits (the queue). A program running ahead is counted
+    /// apart ([`LockManager::ahead_n`]): its own requests take the short path below.
     fn special(&self) -> usize {
-        self.victims.len() + self.wanted.len() + self.wanted_inserts.len() + self.ahead.is_some() as usize + self.queue.len()
+        self.victims.len() + self.wanted.len() + self.wanted_inserts.len() + self.queue.len()
     }
 
     /// The programs queued before `prog` for one of `keys` (all queued ones for a record
@@ -172,6 +205,10 @@ pub struct LockManager {
     generation: AtomicU64,
     /// [`Ctl::special`], readable without it.
     special: AtomicUsize,
+    /// How many programs run ahead now (`Ctl::ahead`), readable without the lock table.
+    ahead_n: AtomicUsize,
+    /// Read-aheads to take back (`Ctl::revokes`), readable without the lock table.
+    revokes_n: AtomicUsize,
     /// How many uncommitted inserts there are, readable without the lock table.
     pending_n: Arc<AtomicUsize>,
 }
@@ -199,6 +236,8 @@ impl Default for LockManager {
             progs: RwLock::default(),
             generation: AtomicU64::new(0),
             special: AtomicUsize::new(0),
+            ahead_n: AtomicUsize::new(0),
+            revokes_n: AtomicUsize::new(0),
             pending_n: Arc::default(),
         }
     }
@@ -224,7 +263,7 @@ impl Default for LockManager {
 pub struct AheadBatch {
     pub id: u32,
     pub pcb: usize,
-    pub sets: Vec<Vec<Vec<u8>>>,
+    pub sets: Arc<Vec<Vec<Vec<u8>>>>,
     pub ranges: Vec<(usize, Vec<u8>, Option<Vec<u8>>)>,
     pub given: Option<usize>,
     asked: bool,
@@ -232,7 +271,7 @@ pub struct AheadBatch {
 
 impl AheadBatch {
     pub fn new(id: u32, pcb: usize, sets: Vec<Vec<Vec<u8>>>, ranges: Vec<(usize, Vec<u8>, Option<Vec<u8>>)>) -> AheadBatch {
-        AheadBatch { id, pcb, sets, ranges, given: None, asked: false }
+        AheadBatch { id, pcb, sets: Arc::new(sets), ranges, given: None, asked: false }
     }
 }
 
@@ -261,6 +300,8 @@ impl LockManager {
 
     fn mark(&self, c: &Ctl) {
         self.special.store(c.special(), Ordering::Release);
+        self.ahead_n.store(c.ahead.len(), Ordering::Release);
+        self.revokes_n.store(c.revokes.len(), Ordering::Release);
         self.victims.0.store(c.victims.len(), Ordering::Release);
     }
 
@@ -284,10 +325,26 @@ impl LockManager {
     /// (released when the PCB moves on); exclusive locks stay to the sync point.
     pub fn acquire_set(&self, prog: u64, keys: &[(Vec<u8>, LockMode)], pcb: usize) -> LockOutcome {
         let ps = self.prog(prog);
-        if self.special.load(Ordering::Acquire) == 0 && !ps.lock().waiting && self.try_grant(prog, keys) {
-            self.bump();
-            self.moved(prog, &ps, keys, pcb);
-            return LockOutcome::Granted;
+        if self.special.load(Ordering::Acquire) == 0 {
+            let (waiting, ahead) = {
+                let st = ps.lock();
+                (st.waiting, st.ahead)
+            };
+            if !waiting && self.ahead_n.load(Ordering::Acquire) == 0 {
+                if self.try_grant(prog, keys) {
+                    self.bump();
+                    self.moved(prog, &ps, keys, pcb);
+                    return LockOutcome::Granted;
+                }
+            } else if !waiting && ahead && self.try_grant(prog, keys) {
+                // A call run ahead, nothing else in play: granted without the lock table's
+                // lock. What it holds is added to the PCB's positional locks, and kept as
+                // what the program would hold had it made the calls itself.
+                self.bump();
+                let shares: Vec<Vec<u8>> = keys.iter().filter(|(_, m)| *m != LockMode::Exclusive).map(|(k, _)| k.clone()).collect();
+                self.grow_ahead(&ps, keys, shares, pcb);
+                return LockOutcome::Granted;
+            }
         }
         self.acquire_slow(prog, &ps, keys, pcb)
     }
@@ -345,6 +402,10 @@ impl LockManager {
         let shares: Vec<Vec<u8>> = keys.iter().filter(|(_, m)| *m != LockMode::Exclusive).map(|(k, _)| k.clone()).collect();
         let old = {
             let mut st = ps.lock();
+            if let Some(w) = st.win.as_mut() {
+                w.clean = false;
+                w.touched = true;
+            }
             for (k, _) in keys {
                 if !st.held.contains_key(k) {
                     st.held.insert(k.clone(), ());
@@ -362,9 +423,27 @@ impl LockManager {
         }
     }
 
+    /// Ahead, after a grant: the PCB's positional locks grow by `shares`, `keys` are the
+    /// program's, and `shares` are what the last request got ([`Self::ahead_own`]).
+    fn grow_ahead(&self, ps: &Mutex<ProgLocks>, keys: &[(Vec<u8>, LockMode)], shares: Vec<Vec<u8>>, pcb: usize) {
+        let mut st = ps.lock();
+        for (k, _) in keys {
+            if !st.held.contains_key(k) {
+                st.held.insert(k.clone(), ());
+            }
+        }
+        let set = st.shares.entry(pcb).or_default();
+        for k in &shares {
+            if !set.contains(k) {
+                set.push(k.clone());
+            }
+        }
+        st.ahead_own = Some(shares);
+    }
+
     fn acquire_slow(&self, prog: u64, ps: &Mutex<ProgLocks>, keys: &[(Vec<u8>, LockMode)], pcb: usize) -> LockOutcome {
         let mut c = self.ctl.lock();
-        let ahead = c.ahead == Some(prog);
+        let ahead = c.ahead.contains(&prog);
         if ahead && c.victims.contains(&prog) {
             return LockOutcome::Wait;
         }
@@ -403,17 +482,7 @@ impl LockManager {
             if ahead {
                 // Ahead of the program the PCB's positional locks grow: what it held stays held
                 // until the program has been given these results ([`Self::set_positional`]).
-                c.ahead_own = Some(shares.clone());
-                let mut st = ps.lock();
-                for (k, _) in keys {
-                    st.held.insert(k.clone(), ());
-                }
-                let set = st.shares.entry(pcb).or_default();
-                for k in shares {
-                    if !set.contains(&k) {
-                        set.push(k);
-                    }
-                }
+                self.grow_ahead(ps, keys, shares, pcb);
                 return LockOutcome::Granted;
             }
             c.waits.remove(&prog);
@@ -450,7 +519,7 @@ impl LockManager {
             }
         }
         for (p, k, m) in found {
-            if m == LockMode::Share && self.read_ahead_only(&c, p, &k) {
+            if m != LockMode::Exclusive && self.read_ahead_only(&c, p, &k) {
                 ahead_of.push((p, k));
             } else if !blockers.contains(&p) {
                 blockers.push(p);
@@ -533,7 +602,11 @@ impl LockManager {
     /// point). Application Programming APIs, IMS 15.5, "RLSE call", p.30.
     pub fn release_pcb(&self, prog: u64, pcb: usize) {
         let ps = self.prog(prog);
-        let old = ps.lock().shares.remove(&pcb);
+        let old = {
+            let mut st = ps.lock();
+            st.win = None;
+            st.shares.remove(&pcb)
+        };
         for k in old.unwrap_or_default() {
             self.drop_share(prog, &ps, &k);
         }
@@ -551,6 +624,7 @@ impl LockManager {
         let ps = self.prog(prog);
         let old = {
             let mut st = ps.lock();
+            st.win = None;
             if keys.is_empty() { st.shares.remove(&pcb) } else { st.shares.insert(pcb, keys.clone()) }
         };
         for o in old.unwrap_or_default() {
@@ -572,6 +646,8 @@ impl LockManager {
         let held = {
             let mut st = ps.lock();
             st.shares.clear();
+            st.parked.clear();
+            st.win = None;
             st.waiting = false;
             std::mem::take(&mut st.held)
         };
@@ -610,6 +686,123 @@ impl LockManager {
             && !self.prog(prog).lock().shares.iter().any(|(pcb, r)| *pcb != b.pcb && r.iter().any(|k| k == record))
     }
 
+    /// A read-ahead of `prog` (batch `id`, [`LockManager::begin_batch`]) is kept across an
+    /// update call of the program (a REPL of the segment its `n`th result gave): the PCB's
+    /// positional locks become the ones the program holds at its position, and the records
+    /// the read-ahead holds beyond it, that the program holds, go aside, still held, so the
+    /// call's move of the PCB does not release them ([`LockManager::unpark_ahead`]). The
+    /// records of results the program has moved past are released as its own moves would.
+    /// False (nothing changed) when `id` is not the program's read-ahead.
+    pub fn park_ahead(&self, prog: u64, pcb: usize, id: u32, n: usize) -> bool {
+        let ps = self.prog(prog);
+        let passed = {
+            let mut guard = ps.lock();
+            let st = &mut *guard;
+            let Some(w) = st.win.as_mut().filter(|w| w.id == id && w.pcb == pcb) else { return false };
+            let n = n.min(w.sets.len().saturating_sub(1));
+            let keep = w.sets.get(n).cloned().unwrap_or_default();
+            let fast = w.clean && w.pos.is_some_and(|m| m <= n) && st.parked.is_empty();
+            let passed = if fast {
+                let m = w.pos.unwrap_or(0);
+                let mut old = st.shares.remove(&pcb).unwrap_or_default();
+                let mut passed = vec![];
+                // The results the program has passed leave the read-ahead's records ahead.
+                for set in &w.sets[(m + 1).min(n + 1)..=n] {
+                    for k in set {
+                        if let Some(c) = w.remaining.get_mut(k) {
+                            *c -= 1;
+                            if *c == 0 {
+                                w.remaining.remove(k);
+                                if let Some(at) = old.iter().position(|x| x == k) {
+                                    passed.push(old.remove(at));
+                                }
+                            }
+                        }
+                    }
+                }
+                // The last position's records are the PCB's (or went with the call's move of
+                // it); they are parked when still ahead, released when not, once it is left.
+                for x in &w.sets[m] {
+                    if let Some(at) = old.iter().position(|y| y == x) {
+                        old.remove(at);
+                    }
+                    if keep.contains(x) {
+                        continue;
+                    }
+                    if w.remaining.contains_key(x) {
+                        if st.held.contains_key(x) && !old.contains(x) {
+                            old.insert(0, x.clone());
+                        }
+                    } else {
+                        passed.push(x.clone());
+                    }
+                }
+                for k in &keep {
+                    if let Some(at) = old.iter().position(|x| x == k) {
+                        old.remove(at);
+                    }
+                }
+                passed.retain(|k| !keep.contains(k));
+                st.parked = old;
+                if keep.is_empty() {
+                    st.shares.remove(&pcb)
+                } else {
+                    st.shares.insert(pcb, keep)
+                };
+                passed
+            } else {
+                w.remaining.clear();
+                let ahead = &w.sets[(n + 1).min(w.sets.len())..];
+                let mut parked: Vec<Vec<u8>> = vec![];
+                let mut seen: HashSet<&Vec<u8>> = HashSet::new();
+                for k in ahead.iter().flatten() {
+                    *w.remaining.entry(k.clone()).or_insert(0) += 1;
+                    if !keep.contains(k) && st.held.contains_key(k) && seen.insert(k) {
+                        parked.push(k.clone());
+                    }
+                }
+                let old = if keep.is_empty() { st.shares.remove(&pcb) } else { st.shares.insert(pcb, keep.clone()) };
+                let passed: Vec<Vec<u8>> = old.unwrap_or_default().into_iter().filter(|k| !keep.contains(k) && !seen.contains(k)).collect();
+                st.parked = parked;
+                passed
+            };
+            w.pos = Some(n);
+            w.clean = false;
+            w.touched = false;
+            passed
+        };
+        for k in passed {
+            self.drop_share(prog, &ps, &k);
+        }
+        true
+    }
+
+    /// The call ended: the parked records are the PCB's positional locks again, beside the
+    /// ones the call left.
+    pub fn unpark_ahead(&self, prog: u64, pcb: usize) {
+        let ps = self.prog(prog);
+        let mut guard = ps.lock();
+        let st = &mut *guard;
+        let parked = std::mem::take(&mut st.parked);
+        let set = st.shares.entry(pcb).or_default();
+        if set.is_empty() || st.win.as_ref().is_some_and(|w| !w.touched) {
+            if set.is_empty() {
+                *set = parked;
+            } else {
+                set.extend(parked);
+            }
+            if let Some(w) = st.win.as_mut() {
+                w.clean = true;
+            }
+            return;
+        }
+        for k in parked {
+            if !set.contains(&k) {
+                set.push(k);
+            }
+        }
+    }
+
     /// Ask (once) for program `prog`'s read-ahead to be taken back.
     fn revoke(c: &mut Ctl, prog: u64) {
         if let Some(b) = c.batches.get_mut(&prog)
@@ -623,6 +816,8 @@ impl LockManager {
 
     /// A read-ahead of `prog` whose results its client now holds.
     pub fn begin_batch(&self, prog: u64, b: AheadBatch) {
+        self.prog(prog).lock().win =
+            Some(Win { id: b.id, pcb: b.pcb, sets: b.sets.clone(), pos: None, remaining: HashMap::default(), clean: false, touched: false });
         self.ctl.lock().batches.insert(prog, b);
     }
 
@@ -644,9 +839,16 @@ impl LockManager {
         true
     }
 
+    /// The state of `prog`'s read-ahead: `None` when it has none, `Some(None)` while its
+    /// client gives results, `Some(Some(n))` once it was taken back after `n` results.
+    pub fn batch_state(&self, prog: u64) -> Option<Option<usize>> {
+        self.ctl.lock().batches.get(&prog).map(|b| b.given)
+    }
+
     /// The read-ahead of `prog` is settled by the program's next request: how many results
     /// the client said it gave when it was taken back, if it was.
     pub fn end_batch(&self, prog: u64) -> Option<usize> {
+        self.prog(prog).lock().win = None;
         self.ctl.lock().batches.remove(&prog).and_then(|b| b.given)
     }
 
@@ -691,7 +893,7 @@ impl LockManager {
         if c.wanted_inserts.iter().any(|(d, k, w)| *w != prog && *d == dx && k.as_slice() >= lo && hi.is_none_or(|h| k.as_slice() <= h)) {
             return false;
         }
-        c.ahead_ranges.push((dx, lo.to_vec(), hi.map(|h| h.to_vec())));
+        c.ahead_ranges.entry(prog).or_default().push((dx, lo.to_vec(), hi.map(|h| h.to_vec())));
         true
     }
 
@@ -743,37 +945,45 @@ impl LockManager {
         self.ctl.lock().groupb.insert(prog);
     }
 
-    /// The program whose calls run ahead of it from now on (`None`: no more).
-    pub fn set_ahead(&self, prog: Option<u64>) {
+    /// Program `prog`'s calls run ahead of it from now on (`on`) or as its own (not `on`).
+    pub fn set_ahead(&self, prog: u64, on: bool) {
         let mut c = self.ctl.lock();
-        c.ahead = prog;
-        c.ahead_own = None;
-        if prog.is_some() {
-            c.ahead_ranges.clear();
+        self.prog(prog).lock().ahead_own = None;
+        if on {
+            c.ahead.insert(prog);
+            c.ahead_ranges.remove(&prog);
+        } else {
+            c.ahead.remove(&prog);
         }
+        self.prog(prog).lock().ahead = on;
         self.mark(&c);
     }
 
-    /// Ahead: the PCB's positional locks had the program made the calls so far itself.
-    pub fn ahead_own(&self) -> Option<Vec<Vec<u8>>> {
-        self.ctl.lock().ahead_own.clone()
+    /// Ahead: the PCB's positional locks of `prog` had it made the calls so far itself.
+    pub fn ahead_own(&self, prog: u64) -> Option<Vec<Vec<u8>>> {
+        self.prog(prog).lock().ahead_own.clone()
     }
 
-    pub fn set_ahead_own(&self, keys: Vec<Vec<u8>>) {
-        let mut c = self.ctl.lock();
-        if c.ahead.is_some() {
-            c.ahead_own = Some(keys);
+    pub fn set_ahead_own(&self, prog: u64, keys: Vec<Vec<u8>>) {
+        let ps = self.prog(prog);
+        let mut st = ps.lock();
+        if st.ahead {
+            st.ahead_own = Some(keys);
         }
     }
 
-    /// Ahead: where the calls looked, taken for the read-ahead's batch.
-    pub fn take_ahead_ranges(&self) -> Vec<(usize, Vec<u8>, Option<Vec<u8>>)> {
-        std::mem::take(&mut self.ctl.lock().ahead_ranges)
+    /// Ahead: where `prog`'s calls looked, taken for the read-ahead's batch.
+    pub fn take_ahead_ranges(&self, prog: u64) -> Vec<AheadRange> {
+        self.ctl.lock().ahead_ranges.remove(&prog).unwrap_or_default()
     }
 
     /// Read-aheads to take back, taken.
     pub fn take_revokes(&self) -> Vec<(u64, u32)> {
+        if self.revokes_n.load(Ordering::Acquire) == 0 {
+            return vec![];
+        }
         let mut c = self.ctl.lock();
+        self.revokes_n.store(0, Ordering::Release);
         if c.revokes.is_empty() { vec![] } else { std::mem::take(&mut c.revokes) }
     }
 
@@ -799,6 +1009,46 @@ impl LockManager {
 mod tests {
     use super::*;
 
+    /// Programs read ahead at the same time (a DL/I server runs their read-aheads on several
+    /// threads beside each other): each one's read-ahead state is its own. P's calls going
+    /// ahead take their share locks into P's PCB, Q's into Q's; one program's read-ahead
+    /// ending does not end the other's, and the share locks last granted
+    /// ([`LockManager::ahead_own`]) are each program's. Another program's request for a
+    /// record only one of them reads ahead has that one's read-ahead taken back.
+    #[test]
+    fn two_programs_read_ahead_at_once_each_with_its_own_state() {
+        let m = LockManager::default();
+        let (p, _tp) = m.register();
+        let (q, _tq) = m.register();
+        let (w, _tw) = m.register();
+        let k = |n: u8| vec![b'K', n];
+        assert_eq!(m.acquire(p, &k(1), LockMode::Share, 0), LockOutcome::Granted);
+        assert_eq!(m.acquire(q, &k(11), LockMode::Share, 0), LockOutcome::Granted);
+        m.set_ahead(p, true);
+        m.set_ahead(q, true);
+        assert_eq!(m.acquire(p, &k(2), LockMode::Share, 0), LockOutcome::Granted);
+        assert_eq!(m.acquire(q, &k(12), LockMode::Share, 0), LockOutcome::Granted);
+        assert_eq!(m.ahead_own(p), Some(vec![k(2)]));
+        assert_eq!(m.ahead_own(q), Some(vec![k(12)]));
+        // Where each looked for uncommitted inserts is kept apart too.
+        assert!(m.ahead_scan(p, 0, b"A", Some(b"B")));
+        assert!(m.ahead_scan(q, 0, b"X", Some(b"Y")));
+        assert_eq!(m.take_ahead_ranges(p), vec![(0, b"A".to_vec(), Some(b"B".to_vec()))]);
+        assert_eq!(m.take_ahead_ranges(q), vec![(0, b"X".to_vec(), Some(b"Y".to_vec()))]);
+        // P stops running ahead: Q still does (its request that cannot be granted does not
+        // wait; P's does, as its own).
+        m.set_ahead(p, false);
+        assert_eq!(m.ahead_own(p), None);
+        assert_eq!(m.ahead_own(q), Some(vec![k(12)]));
+        assert_eq!(m.acquire(w, &k(13), LockMode::Hold, 0), LockOutcome::Granted);
+        assert_eq!(m.acquire(q, &k(13), LockMode::Share, 0), LockOutcome::Wait, "Q's read-ahead waits for no one");
+        let waits = m.waits_seen();
+        assert_eq!(m.acquire(p, &k(13), LockMode::Share, 0), LockOutcome::Wait);
+        assert_eq!(m.waits_seen(), waits + 1, "P's own request is a lock wait");
+        m.set_ahead(q, false);
+        assert_eq!(m.ahead_own(q), None);
+    }
+
     /// A read-ahead's records beyond the program's position: another program's request does
     /// not wait on them as a lock (no wait counted, no wait-for edge) but has the read-ahead
     /// taken back; the program's client answers how many results it gave, and the request
@@ -815,11 +1065,11 @@ mod tests {
         let k = |n: u8| vec![b'K', n];
         // R is on K1; ahead it reads K2, K3, K4.
         assert_eq!(m.acquire(r, &k(1), LockMode::Share, 0), LockOutcome::Granted);
-        m.set_ahead(Some(r));
+        m.set_ahead(r, true);
         for n in 2..=4 {
             assert_eq!(m.acquire(r, &k(n), LockMode::Share, 0), LockOutcome::Granted);
         }
-        m.set_ahead(None);
+        m.set_ahead(r, false);
         let sets = (1..=4).map(|n| vec![k(n)]).collect();
         m.begin_batch(r, AheadBatch::new(7, 0, sets, vec![]));
         // W wants K3 for update: no lock wait, a take-back of batch 7 asked once.
@@ -830,9 +1080,9 @@ mod tests {
         assert!(m.ctl.lock().waits.get(&w).is_none_or(|v| v.is_empty()));
         assert_eq!(m.take_revokes(), vec![(r, 7)]);
         // Meanwhile a read-ahead of R does not take K3 again.
-        m.set_ahead(Some(r));
+        m.set_ahead(r, true);
         assert_eq!(m.acquire(r, &k(3), LockMode::Share, 1), LockOutcome::Wait);
-        m.set_ahead(None);
+        m.set_ahead(r, false);
         // A stale answer changes nothing; R's client gave one result (K2): R holds K2 only.
         assert!(!m.revoked(r, 6, 1));
         assert!(m.revoked(r, 7, 1));
@@ -1034,5 +1284,95 @@ mod tests {
         m.release_all(a);
         assert_eq!(m.acquire(c, b"R", LockMode::Exclusive, 0), LockOutcome::Granted);
         assert!(m.ctl.lock().queue.is_empty());
+    }
+
+    /// Parking a read-ahead's locks across REPLs one result after another (the work of a
+    /// park is the results passed since the last) gives what working each one out from the
+    /// whole read-ahead gives: the same positional locks, the same parked records, the same
+    /// records released, with records that come back later in the sequence (a secondary
+    /// index walk) and records the program does not hold.
+    #[test]
+    fn parking_step_by_step_equals_parking_from_scratch() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for round in 0..300 {
+            let len = 3 + rnd(40) as usize;
+            let keys = 1 + rnd(12);
+            let sets: Vec<Vec<Vec<u8>>> = (0..=len)
+                .map(|_| {
+                    let mut v = vec![vec![b'K', rnd(keys) as u8]];
+                    if rnd(5) == 0 {
+                        v.push(vec![b'K', rnd(keys) as u8]);
+                    }
+                    if rnd(7) == 0 {
+                        v.clear();
+                    }
+                    v
+                })
+                .collect();
+            let mut ns = vec![];
+            let mut at = 0;
+            while at <= len {
+                ns.push((at, rnd(3) == 0));
+                at += 1 + rnd(3) as usize * (round % 2) as usize;
+            }
+            let run = |scratch: bool| {
+                let m = LockManager::default();
+                let (p, _t) = m.register();
+                let ps = m.prog(p);
+                {
+                    let mut st = ps.lock();
+                    let mut all: Vec<Vec<u8>> = vec![];
+                    for k in sets.iter().flatten() {
+                        if !all.contains(k) {
+                            all.push(k.clone());
+                        }
+                    }
+                    // The program holds all but one record of the walk.
+                    all.retain(|k| k[1] as u64 != keys - 1 || keys == 1);
+                    for k in &all {
+                        st.held.insert(k.clone(), ());
+                    }
+                    st.shares.insert(0, all);
+                }
+                m.begin_batch(p, AheadBatch::new(1, 0, sets.clone(), vec![]));
+                let mut trace = vec![];
+                for &(n, untouched) in &ns {
+                    if scratch && let Some(w) = ps.lock().win.as_mut() {
+                        w.clean = false;
+                    }
+                    assert!(m.park_ahead(p, 0, 1, n));
+                    let snap = |ps: &Mutex<ProgLocks>| {
+                        let st = ps.lock();
+                        let mut a = st.shares.get(&0).cloned().unwrap_or_default();
+                        let mut b = st.parked.clone();
+                        let mut h: Vec<Vec<u8>> = st.held.keys().cloned().collect();
+                        a.sort();
+                        b.sort();
+                        h.sort();
+                        (a, b, h)
+                    };
+                    trace.push(snap(&ps));
+                    // The REPL: its record is the position's, locked for update; the PCB's
+                    // positional locks are replaced.
+                    if let Some(k) = sets[n].first().filter(|_| !untouched) {
+                        m.moved(p, &ps, &[(k.clone(), LockMode::Exclusive)], 0);
+                    }
+                    m.unpark_ahead(p, 0);
+                    trace.push(snap(&ps));
+                }
+                trace
+            };
+            let (a, b) = (run(false), run(true));
+            assert_eq!(a.len(), b.len(), "round {round}");
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(x, y, "round {round} step {i}");
+            }
+        }
     }
 }

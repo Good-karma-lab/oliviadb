@@ -163,12 +163,52 @@ comes back as the standby.
 
 * **503 `unavailable`, `retryable: true`, `Retry-After: 1`**, naming the primary in the
   `oliviadb-primary` header and the `primary` member: the request was not done; send it again,
-  to the named node. The client libraries do this by themselves when given every node's URL.
+  to the named node. The client libraries do this by themselves when given every node's URL,
+  with the settings below.
 * **504 `outcome-unknown`**, with the `version` of the commit: the write was committed on the
   primary but not confirmed by the standby in time. It may survive or not. Read before
   sending it again (an insert sent again conflicts with 409). REMEMBER is the exception: it
   is idempotent per `step_id`, so its 504 is `retryable: true`.
 * **Reads** never show a write that a failover could lose.
+
+### The native protocol and a pair
+
+A data node started with `--serve CONFIG` serves the **HTTP API** (and, with `--sql`, the SQL
+projection of its replica); it does **not** open the native-protocol listener. A
+`native_listen` or `native_socket` in the configuration it is given is not served (only
+`oliviadb-server` opens them), so a native client cannot connect to a node of a pair at all:
+there is no standby that accepts the handshake and then answers 503 to each request. The
+native aggregates of the schema are served over HTTP on the primary (`docs/network-api.md`,
+"Native aggregates"); their data is replicated like the rest of agent state.
+
+For a pair, give the clients the nodes' **HTTP URLs**. The clients move to the other node on a
+503 or a refused connection, as described below. The native clients' reconnecting pool
+(Java's `NativePool`) is for `oliviadb-server` nodes behind your own failover (a restart, or
+a list of servers where you start the standby yourself): it tries its nodes in order, and
+a node that is down is skipped. Whether the native protocol will be served by HA nodes is
+tracked in [limits](limits.md); until then do not plan a pair around it.
+
+### Client settings for a pair
+
+Give the client **every node's URL** (or `host:port` for the native protocol), and let it retry
+for **at least as long as a failover takes**: `t_fail + t_lease + margin`, 5.5 s with the
+defaults and 5.7 s measured, so a client that retries for 10 to 15 s rides out one failover.
+The libraries default to that (15 s) and also stop at their count of rounds, whichever ends later:
+
+| Library | Setting | Default |
+|---|---|---|
+| Python | `OliviaDbClient(urls, retry_for=15, retries=3)` | 15 s, 3 rounds of the nodes |
+| TypeScript | `new OliviaDbClient({ baseUrl: urls, retryForMs: 15_000, retries: 3 })` | 15 s, 3 rounds |
+| Java | `retryFor(Duration.ofSeconds(15))` and `retries(3)` on the client's builder | 15 s, 3 rounds |
+| Rust | `Client::builder(urls).retry_for(Duration::from_secs(15)).retries(3)` | 15 s, 3 rounds |
+
+A node that accepts the connection and never answers (a hung process, a firewall that drops)
+is given up after the connect and handshake limit of the native clients (30 s by default;
+`timeout` in Python, `timeoutMs` in TypeScript, `CONNECT_TIMEOUT` in Java, `connect_tcp_timeout` in
+Rust): lower it for an HA pair, to a few seconds, so the next node is tried soon. A request that
+was sent and got no answer is never sent again unless it is a read or a REMEMBER with a
+`step_id` (504 `outcome-unknown`, above). If your failover budget is longer than 15 s (a larger
+`t_lease`), raise the retry time to match.
 
 ## Checked by Elle
 

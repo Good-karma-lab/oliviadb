@@ -93,6 +93,12 @@ fn syntax_errors_name_line_and_column() {
     assert_eq!(e, ["2:23: unterminated string (a line ends inside it)"]);
     let e = errs("schema s version 1\naggregate A {\n  key k: string(3)\n  1 kind: string(1)\n  variant on knd { \"A\" { 2 x: date } }\n}\n");
     assert_eq!(e, ["5:14: variant on knd: no field knd declared before it in A"]);
+    // A discriminator value in two cases is reported where the second case writes it (#129).
+    let e = errs(
+        "schema s version 1\naggregate A {\n  key k: string(3)\n  1 kind: string(1)\n  variant on kind {\n    \"A\" { 2 x: date }\n    \"B\", \"A\" { 3 y: date }\n  }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].starts_with("7:10: A: discriminator value \"A\" in two cases"), "{e:?}");
     let e = errs("schema s version 1\naggregate A {\n  key k: string(3)\n  child B [x: int32] ordered {}\n}\n");
     assert!(e[0].starts_with("4:22: ordered: a keyed type"), "{e:?}");
     let e = errs("aggregate A { key k: string(3) }\nschema s version 1\n");
@@ -175,6 +181,9 @@ aggregate B {
             "9:9: profile ag: an agent writes several records in one transaction only through propose: make `update A/{k}` a `propose update A/{k}`, or use txn scope aggregate"
         ]
     );
+    // An agent with the scope and no propose grant (issue 129): the scope can never be used.
+    let e = errs(&format!("{head}profile ag for agent \"ag\" {{\n  txn scope cross\n  get A/{{k}}\n}}\n"));
+    assert_eq!(e, ["9:9: profile ag: txn scope cross is never used: an agent writes only through propose and this profile has no propose grant"]);
     // An agent whose writes are all proposed: allowed.
     load(&format!("{head}profile ag for agent \"ag\" {{\n  txn scope cross\n  get A/{{k}}\n  propose update A/{{k}} fields(f)\n}}\n")).unwrap();
     // A program: cross, but no bounds.
@@ -332,4 +341,121 @@ fn a_fixed_length_partial_mask_round_trips() {
     for bad in ["partial(4, fix)", "partial(4,)", "partial(4, fixed, fixed)"] {
         assert!(!errs(&src.replace("partial(4, fixed)", bad)).is_empty(), "{bad}");
     }
+}
+
+/// Two enum members with one stored value are refused (issue 124): the second would read back
+/// as the first. Member names were already refused when repeated.
+#[test]
+fn an_enum_stored_value_used_by_two_members_is_refused() {
+    let src = "schema s version 1
+aggregate X {
+  key id: string(4)
+  1 e: enum { a = \"A\", b = \"A\" }
+}
+";
+    let e = errs(src);
+    assert_eq!(e, ["4:3: X.e: enum stored value \"A\" twice (a, b)"], "{e:#?}");
+    let ok = "schema s version 1
+aggregate X {
+  key id: string(4)
+  1 e: enum { a = \"A\", b = \"B\" }
+}
+";
+    assert!(load(ok).is_ok());
+}
+
+/// Declarations that can never work are errors of `schema check` (issue 129): the server would
+/// start and then refuse every request, or hold a proposal nobody can approve. Each message
+/// follows from the rule it names: `propose` is the agent's way to write and `approve proposals
+/// of` names agent profiles (spec/schema.md 6.3); a data subject is the root key
+/// (spec/schema.md 3, `subject`); a width of 0 holds nothing.
+#[test]
+fn declarations_that_can_never_work_are_refused() {
+    let e = errs(
+        "schema s version 1
+aggregate A {
+  key a: string(2), b: string(2)
+  subject a
+  history 0d
+  1 z: string(0)
+  2 q: bytes(0)
+}
+profile svc for service \"svc\" {
+  propose update A/{a}/{b}
+  update A/{a}/{b} fields(z) except A.z
+}
+",
+    );
+    for want in [
+        "A: subject needs a root key of one part, this one has 2",
+        "A: history \"0d\" keeps nothing: use a duration above zero",
+        "A.z: a fixed width of 0 holds nothing",
+        "A.q: a fixed width of 0 holds nothing",
+        "profile svc: `propose update A/{a}/{b}` is for agent profiles; a service writes with `update A/{a}/{b}`",
+        "profile svc: update A/{a}/{b}: fields(z) and except name z, which contradict",
+    ] {
+        assert!(e.iter().any(|x| x.ends_with(want)), "missing {want:?} in {e:#?}");
+    }
+    // Two declarations of one thing are syntax errors at the second.
+    let twice = load("schema s version 1\naggregate A {\n  key a: string(2)\n  history 1d\n  history 2d\n}\n").unwrap_err();
+    assert!(twice[0].to_string().contains("history is declared twice"), "{twice:?}");
+    let twice =
+        load("schema s version 1\naggregate A { key a: string(2) }\nprofile p for service \"p\" {\n  txn scope aggregate\n  txn scope cross\n}\n").unwrap_err();
+    assert!(twice[0].to_string().contains("txn scope is declared twice"), "{twice:?}");
+}
+
+/// A key part of width 0 holds nothing either, and a wide string or bytes field of a variant case
+/// is as wide in every node as any other (issue 129).
+#[test]
+fn a_zero_width_key_part_is_refused_and_a_wide_variant_field_is_warned_of() {
+    let e = errs("schema s version 1\naggregate A {\n  key k: string(0)\n  child B [n: bytes(0)] { 1 x: int32 }\n}\n");
+    for want in ["A.k: a fixed width of 0 holds nothing", "B.n: a fixed width of 0 holds nothing"] {
+        assert!(e.iter().any(|x| x.ends_with(want)), "missing {want:?} in {e:#?}");
+    }
+    let s =
+        load("schema s version 1\naggregate A {\n  key k: string(3)\n  1 kind: string(1)\n  variant on kind {\n    \"A\" { 2 big: string(9000) }\n  }\n}\n")
+            .unwrap();
+    let w = oliviadb_schema::lint::warnings(&s);
+    assert!(w.iter().any(|x| x.contains("A.big: a fixed width of 9000 bytes")), "{w:?}");
+}
+
+/// `consistency follower max_lag 0s` is a profile that nearly every follower refuses (issue 160).
+#[test]
+fn a_follower_lag_of_zero_is_warned_of() {
+    let src = |lag: &str| {
+        format!(
+            "schema s version 1\naggregate A {{ key k: string(3) }}\nprofile r for service \"r\" {{\n  consistency follower max_lag {lag}\n  get A/{{k}}\n}}\n"
+        )
+    };
+    let w = oliviadb_schema::lint::warnings(&load(&src("0s")).unwrap());
+    assert!(w.iter().any(|x| x.starts_with("profile r: consistency follower max_lag 0s")), "{w:?}");
+    let w = oliviadb_schema::lint::warnings(&load(&src("1s")).unwrap());
+    assert!(w.iter().all(|x| !x.contains("max_lag")), "{w:?}");
+}
+
+/// `schema check` applies the limit the server applies when it opens an aggregate (254 node
+/// types; issue 137), naming the aggregate, the count and the limit; and a schema nested far
+/// beyond it is a syntax error, not a stack overflow (issue 136).
+#[test]
+fn the_node_type_limit_is_checked_and_deep_nesting_is_refused() {
+    let mut src = String::from("schema s version 1\naggregate Big {\n  key id: string(4)\n");
+    for i in 0..300 {
+        src.push_str(&format!("  child C{i} ordered {{ 1 v: string(2) }}\n"));
+    }
+    src.push_str("}\n");
+    let e = errs(&src);
+    assert_eq!(e.len(), 1, "{e:#?}");
+    assert!(e[0].contains("Big: 301 node types, at most 254 in one aggregate"), "{e:#?}");
+    let mut deep = String::from("schema s version 1\naggregate D {\n  key id: string(4)\n");
+    for i in 0..20_000 {
+        deep.push_str(&format!("child N{i} ordered {{\n"));
+    }
+    let e = errs(&deep);
+    assert!(e.iter().any(|m| m.contains("nested more than 254 deep")), "{e:#?}");
+    let mut ok = String::from("schema s version 1\naggregate A {\n  key id: string(4)\n");
+    for i in 0..253 {
+        ok.push_str(&format!("child N{i} ordered {{\n"));
+    }
+    ok.push_str(&"}\n".repeat(254));
+    assert!(load(&ok).is_ok(), "254 types, 253 deep");
 }

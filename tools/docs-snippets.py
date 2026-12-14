@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the documentation's code examples (CI's docs-snippets job; see docs/http-examples.md).
 
-A fenced block right after a marker `<!-- test: GROUP/FILE -->` in docs/*.md is written to
+A fenced block right after a marker `<!-- test: GROUP/FILE -->` in docs/*.md, docs/runbooks/*.md and
+docs/mainframe/*.md (the mainframe runbook's stages) is written to
 FILE in GROUP's directory; each group is then run:
 
 * http: a server built from this repository (`$OLIVIADB_TARGET/release/oliviadb-server`,
@@ -29,7 +30,8 @@ FILE in GROUP's directory; each group is then run:
   others run. A guide whose scripts run Python needs OLIVIADB_SDK_PYTHON
   (the Python client on PYTHONPATH), one with `*.ts` programs OLIVIADB_SDK_JS (the client as
   @olivia-db/client, the programs type-checked with `tsc --strict`, run by Node), else it is
-  SKIPPED, said loudly. guide-dli (the DL/I start page) also gets OLIVIADB_HOME: a directory laid
+  SKIPPED, said loudly. guide-dli (the DL/I start page) and guide-mainframe (the mainframe
+  runbook, whose rehearsal builds a COBOL program) also get OLIVIADB_HOME: a directory laid
   out as a release archive (the binaries, liboliviadb_dli and oliviadb_dli.h side by side), and
   needs GnuCOBOL (`cobc`).
   guide-spring (the Spring Boot page) builds a Maven application on the Java SDK: it needs
@@ -49,6 +51,9 @@ FILE in GROUP's directory; each group is then run:
   Node, Python on PYTHONPATH, Java compiled with javac.
 * guide-models: as the guides, with tools/models-mock.py listening on 127.0.0.1:4000 and :11434
   in place of the LiteLLM proxy and Ollama the page configures (the APIs' shape only).
+* testing-embedded: the testing page's Rust example of `oliviadb-embedded`, built as a test of a
+  small crate whose dev-dependency is this checkout's crate (`cargo test`, in `$OLIVIADB_TARGET`).
+  The ephemeral server's example is the group guide-testing (scripts, as the guides).
 * schema-*: the schema language's examples (concepts.md, schema-language.md). Every `*.olv` is
   checked with `oliviadb schema check`, and with `oliviadb profile check` when it declares a
   profile; both must pass. A `NAME.bad.olv` is an example the page shows as invalid: one of the
@@ -81,7 +86,8 @@ MARK = re.compile(r"^<!-- test: ([\w.-]+)/([\w./-]+) -->\s*$")
 
 def blocks():
     out = {}
-    for md in sorted((ROOT / "docs").glob("*.md")):
+    # The pages of docs/, the runbooks (docs/runbooks/) and the mainframe runbook's stages (docs/mainframe/).
+    for md in sorted([*(ROOT / "docs").glob("*.md"), *(ROOT / "docs" / "runbooks").glob("*.md"), *(ROOT / "docs" / "mainframe").glob("*.md")]):
         lines = md.read_text().splitlines()
         i = 0
         while i < len(lines):
@@ -264,10 +270,10 @@ def group_script(name, files, d, target):
     py = os.environ.get("OLIVIADB_SDK_PYTHON")
     if py:
         env["PYTHONPATH"] = str(pathlib.Path(py).resolve() / "oliviadb-client/src")
-    if name == "guide-dli":
+    if name in ("guide-dli", "guide-mainframe"):
         # The release archive's layout: binaries, library and header in one directory.
         if not shutil.which("cobc"):
-            sys.exit("docs-snippets: guide-dli needs GnuCOBOL (cobc), which is not installed")
+            sys.exit(f"docs-snippets: {name} needs GnuCOBOL (cobc), which is not installed")
         home = d / "oliviadb-home"
         home.mkdir()
         for f in (target / "release").iterdir():
@@ -451,12 +457,19 @@ def group_sdk(lang, files, d, server):
         run(["mvn", "-B", "-q", "-f", str(pom), "-DskipTests", "package"])
         cp_file = d / "cp.txt"
         run(["mvn", "-B", "-q", "-f", str(pom), "dependency:build-classpath", f"-Dmdep.outputFile={cp_file}"])
-        jar = next((sdk / "oliviadb-client/target").glob("oliviadb-client-*[0-9].jar"))
+        jar = primary_jar(sdk / "oliviadb-client/target", "oliviadb-client")
         cp = f"{jar}{os.pathsep}{cp_file.read_text().strip()}"
         run(["javac", "--release", "17", "-d", "classes", "-cp", cp, "Main.java"], cwd=d)
         java_run(files, d, env, cp)
     print(f"docs-snippets: {lang} passed")
     return True
+
+
+def primary_jar(target_dir, artifact):
+    """The primary artifact JAR (`<artifact>-<version>.jar`), skipping classifier JARs such as
+    `-macos-aarch64.jar` or `-linux-x86_64.jar` whose suffix also ends in a digit."""
+    pat = re.compile(rf"{re.escape(artifact)}-\d+(?:\.\d+)+(?:-SNAPSHOT)?\.jar")
+    return next(p for p in sorted(target_dir.glob(f"{artifact}-*.jar")) if pat.fullmatch(p.name))
 
 
 def java_run(files, d, env, cp):
@@ -491,9 +504,11 @@ def group_typed(lang, files, d, server, start_dir, target):
         (d / "src").mkdir(exist_ok=True)
         shutil.copy(d / "main.rs", d / "src/main.rs")
         # The generated crate asks for the released `oliviadb`; here the checkout stands in for it.
+        # The checkout's own version (the generated crate asks for the core's: they are the release's).
+        ver = re.search(r'^version = "(\d+\.\d+)\.\d+', (sdk / "Cargo.toml").read_text(), re.M).group(1)
         (d / "Cargo.toml").write_text(
             '[package]\nname = "typed-example"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
-            '[dependencies]\noliviadb = "0.1"\nbank-app = { path = "bank-app" }\n\n'
+            f'[dependencies]\noliviadb = "{ver}"\nbank-app = {{ path = "bank-app" }}\n\n'
             f'[patch.crates-io]\noliviadb = {{ path = "{sdk}/oliviadb" }}\n\n[workspace]\n'
         )
         run(["cargo", "build", "-q"], cwd=d)
@@ -520,7 +535,7 @@ def group_typed(lang, files, d, server, start_dir, target):
         run(["mvn", "-B", "-q", "-f", str(pom), "-DskipTests", "package"])
         cp_file = d / "cp.txt"
         run(["mvn", "-B", "-q", "-f", str(pom), "dependency:build-classpath", f"-Dmdep.outputFile={cp_file}"])
-        jar = next((sdk / "oliviadb-client/target").glob("oliviadb-client-*[0-9].jar"))
+        jar = primary_jar(sdk / "oliviadb-client/target", "oliviadb-client")
         cp = f"{jar}{os.pathsep}{cp_file.read_text().strip()}"
         srcs = [str(p) for p in sorted((d / "src").rglob("*.java"))] + ["Main.java"]
         run(["javac", "--release", "17", "-d", "classes", "-cp", cp] + srcs, cwd=d)
@@ -579,6 +594,21 @@ def group_schema(name, files, d, target):
         print(f"docs-snippets: {name}/{f} passed")
 
 
+def group_embedded(files, d, target):
+    """The testing page's example of oliviadb-embedded: a test file of a crate that depends on
+    this checkout's crate, run with `cargo test`."""
+    (d / "src").mkdir(exist_ok=True)
+    (d / "src/lib.rs").write_text("")
+    (d / "Cargo.toml").write_text(
+        '[package]\nname = "docs-embedded"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
+        f'[dev-dependencies]\noliviadb-embedded = {{ path = "{ROOT}/open/crates/oliviadb-embedded" }}\n'
+        'serde_json = "1"\n\n[workspace]\n'
+    )
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    run(["cargo", "test", "-q"], cwd=d, env=env)
+    print("docs-snippets: testing-embedded passed")
+
+
 def group_dli_binding(lang, files, d, target, dli_dir, dli_files):
     sdk = os.environ.get(f"OLIVIADB_SDK_{lang.upper()}")
     if not sdk:
@@ -605,7 +635,7 @@ def group_dli_binding(lang, files, d, target, dli_dir, dli_files):
     elif lang == "java":
         pom = sdk / "dli/oliviadb-dli/pom.xml"
         run(["mvn", "-B", "-q", "-f", str(pom), "-DskipTests", "package"])
-        jar = next((sdk / "dli/oliviadb-dli/target").glob("oliviadb-dli-[0-9]*[0-9].jar"))
+        jar = primary_jar(sdk / "dli/oliviadb-dli/target", "oliviadb-dli")
         got = run(["java", "-cp", str(jar), "Main.java", "db", "lib"], cwd=d, env=env, capture_output=True, text=True).stdout
     elif lang == "python":
         env["PYTHONPATH"] = str(sdk / "oliviadb-dli/src")
@@ -699,6 +729,10 @@ def main():
             if mock:
                 mock.terminate()
                 mock.wait(timeout=30)
+    if only in (None, "testing-embedded"):
+        if "testing-embedded" not in groups:
+            sys.exit("docs-snippets: no examples of group testing-embedded in docs/")
+        group_embedded(groups["testing-embedded"], dirs["testing-embedded"], target)
     # The schema language's examples: the command-line checks only, no server.
     for g in sorted(x for x in groups if x.startswith("schema-")):
         if only and only != g:

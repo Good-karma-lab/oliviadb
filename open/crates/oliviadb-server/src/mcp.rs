@@ -31,7 +31,7 @@
 
 use crate::{App, Body, Problem, auth::Caller, json_response};
 use hyper::Response;
-use oliviadb_mcp::{HostTools, Profile};
+use oliviadb_mcp::{HostReply, HostTools, Profile};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -49,6 +49,10 @@ fn reply(status: u16, v: &Value) -> Response<Body> {
     *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
     r.headers_mut().insert("content-type", hyper::header::HeaderValue::from_static("application/json"));
     r
+}
+
+fn raw_reply(status: u16, bytes: Vec<u8>) -> Response<Body> {
+    Response::builder().status(status).header("content-type", "application/json").header("cache-control", "private, no-store").body(crate::full(bytes)).unwrap()
 }
 
 /// Decode a header value that may use the Base64 sentinel `=?base64?...?=`.
@@ -145,7 +149,7 @@ impl Tool {
     }
 }
 
-static TOOLS: [Tool; 12] = [
+static TOOLS: [Tool; 20] = [
     Tool {
         name: "aggregate_read",
         profile: Profile::Read,
@@ -153,6 +157,18 @@ static TOOLS: [Tool; 12] = [
         route: "/v1/aggregates/",
         path_arg: Some("path"),
         body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "aggregate_batch_get",
+        profile: Profile::Read,
+        method: "POST",
+        route: "/v1/aggregates:batchGet",
+        path_arg: None,
+        body: true,
         dli: false,
         suffix: "",
         who: None,
@@ -290,26 +306,124 @@ static TOOLS: [Tool; 12] = [
         who: None,
         definition: OnceLock::new(),
     },
+    Tool {
+        name: "admin_reorg_start",
+        profile: Profile::Admin,
+        method: "POST",
+        route: crate::reorg::PATH,
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "admin_reorg_status",
+        profile: Profile::Admin,
+        method: "GET",
+        route: crate::reorg::PATH,
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "admin_type_stats",
+        profile: Profile::Admin,
+        method: "GET",
+        route: crate::typestats::PATH,
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "admin_bulk_export",
+        profile: Profile::Admin,
+        method: "GET",
+        route: crate::bulk::EXPORT,
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "admin_bulk_load_status",
+        profile: Profile::Admin,
+        method: "GET",
+        route: crate::bulk::LOAD,
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "admin_bulk_load_batch",
+        profile: Profile::Admin,
+        method: "POST",
+        route: crate::bulk::LOAD,
+        path_arg: None,
+        body: true,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
+    Tool {
+        name: "profile_hot",
+        profile: Profile::Admin,
+        method: "GET",
+        route: "/v1/admin/hot",
+        path_arg: None,
+        body: false,
+        dli: false,
+        suffix: "",
+        who: None,
+        definition: OnceLock::new(),
+    },
 ];
 
 fn definition(t: &Tool) -> Value {
     let s = |d: &str| json!({"type": "string", "description": d});
     let int = |d: &str| json!({"type": ["integer", "string"], "description": d});
     let flag = |d: &str| json!({"type": "boolean", "description": d});
-    let (title, description, props, required): (&str, &str, Value, Vec<&str>) = match t.name {
+    let (title, description, mut props, required): (&str, &str, Value, Vec<&str>) = match t.name {
         "aggregate_read" => (
             "Read aggregates",
             "Read a node of a native aggregate (a path ending with a key) or list the nodes of a type (a path ending with the aggregate or a type), as your access profile grants: GET /v1/aggregates/{path} of the network API.",
             json!({"path": s("Agg[/key[/Type/key...]][/Type], keys percent-encoded"), "as_of": int("read as of a version (the profile must allow it)"),
                    "limit": int("listing: at most this many nodes (1 to 1000, default 100; within the grant's limit)"), "after": s("listing: after this key"),
                    "prefix": s("listing: the first key parts equal to these"), "to": s("listing: through these first key parts"),
-                   "tree": flag("the node with its subtree as the profile grants it"), "each": int("with tree: at most this many children in each listing")}),
+                   "tree": flag("the node with its subtree as the profile grants it"), "each": int("with tree: at most this many children in each listing"),
+                   "where": json!({"type": ["object", "string"], "description": "listing: a filter on fields the profile shows, {field: value} or {field: {eq|ne|gt|ge|lt|le: value}}, all must hold; with it `limit` is how many nodes are examined and `next` continues after the last"}),
+                   "count": flag("listing: answer {count, next, scanned, version} for the nodes examined (at most limit) instead of the nodes; add the counts of the pages until next is null"),
+                   "aggregate": s("listing: sum:FIELD, min:FIELD or max:FIELD of a field the profile shows, over the nodes examined (at most limit, matching where) that have a value; answer {count, next, scanned, version, aggregate: {op, field, value, values}}, value null for no value; combine the pages until next is null")}),
             vec!["path"],
+        ),
+        "aggregate_batch_get" => (
+            "Read several aggregate nodes",
+            "Read several nodes of native aggregates in one snapshot, each as your access profile grants it (rights, rows and masks apply per path; a refused or missing path fails alone, with its status and problem): POST /v1/aggregates:batchGet.",
+            json!({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100, "description": "node paths, Agg/key[/Type/key...]; at most 10 with tree"},
+                   "tree": flag("each node with its subtree as the profile grants it"), "each": int("with tree: at most this many children in each listing"),
+                   "as_of": int("read as of a version (the profile must allow it)")}),
+            vec!["paths"],
         ),
         "aggregate_lookup" => (
             "Look up through an index",
             "Enter a native aggregate through a declared index (lookup <index> -> <aggregate>): the nodes whose index parts start with key, each with its record's root as your profile's get shows it: GET /v1/lookup/{index}.",
-            json!({"index": s("the index's name"), "key": s("the first index parts, separated by commas, each percent-encoded"), "limit": int("at most this many results")}),
+            json!({"index": s("the index's name"), "key": s("the first index parts, separated by commas, each percent-encoded"), "limit": int("at most this many results"),
+                   "from": s("the index parts after key's, from these (inclusive), comma-separated"), "to": s("the index parts after key's, through these (inclusive)"),
+                   "prefix": s("instead of from/to: the next part is a string that starts with this"), "after": s("continue behind the next of an earlier answer"),
+                   "count": flag("answer {count, next, scanned, version} for at most limit entries examined instead of the results")}),
             vec!["index"],
         ),
         "aggregate_search" => (
@@ -374,6 +488,52 @@ fn definition(t: &Tool) -> Value {
             json!({"id": s("the proposal's id"), "reason": s("why it is rejected (required)")}),
             vec!["id", "reason"],
         ),
+        "admin_reorg_start" => (
+            "Start an online reorganization",
+            "Rewrite this server's installed data tables one tree at a time without advancing history watermarks. Admin only.",
+            json!({}),
+            vec![],
+        ),
+        "admin_bulk_export" => (
+            "Export a bulk page",
+            "List one page at a fixed version, under the operator's ordinary row and field grants and masks.",
+            json!({"kind":{"enum":["aggregate","dli"]}, "path":s("type listing path"), "as_of":int("version from the first page"),
+                   "after":s("next from the previous page"), "limit":int("records per page (1 to 256)")}),
+            vec!["kind", "path"],
+        ),
+        "admin_bulk_load_status" => (
+            "Read bulk load progress",
+            "Get the next record offset of a job; the same input hash must be used each time.",
+            json!({"kind":{"enum":["aggregate","dli"]}, "job":s("job name"), "source":s("SHA-256 of the input")}),
+            vec!["kind", "job", "source"],
+        ),
+        "admin_bulk_load_batch" => (
+            "Load a bulk batch",
+            "Insert one batch and its checkpoint atomically, through the ordinary insert grants.",
+            json!({"kind":{"enum":["aggregate","dli"]}, "job":s("job name"), "source":s("SHA-256 of the input"), "offset":s("first row offset as decimal"),
+                   "sync":{"type":"boolean","description":"kind=dli: false commits without the log sync (durable: false in the reply); a later batch with sync makes it durable. Default true."},
+                   "records":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","required":["path","fields"],
+                   "additionalProperties":false,"properties":{"path":s("exact path"),"fields":{"type":"object"}}}}}),
+            vec!["kind", "job", "source", "offset", "records"],
+        ),
+        "admin_type_stats" => (
+            "Per-type counts, sizes and growth",
+            "Records and bytes of every native node type, entries and bytes of every index, and growth between samples. Admin only. refresh=1 takes a new sample with a pass over the state tree.",
+            json!({"refresh": int("1 takes a new sample now; the latest sample is returned otherwise")}),
+            vec![],
+        ),
+        "admin_reorg_status" => (
+            "Check an online reorganization",
+            "Read the latest reorganization's progress and its before/after table sizes. Admin only.",
+            json!({"id": int("optional job id from admin_reorg_start")}),
+            vec![],
+        ),
+        "profile_hot" => (
+            "Hot aggregates and keys",
+            "Top-N aggregate names and opaque key fingerprints for your tenant, when enabled (admin only). Counts are lower bounds.",
+            json!({"limit": int("number of entries per list, 1 to 100")}),
+            vec![],
+        ),
         _ => (
             "Read DL/I databases",
             "Read a segment of a DL/I database described by a DBD/PSB (DBD/SEG/key/...; tree: it and every segment under it in hierarchic sequence) or list a segment type under its parent, as your view PSB is sensitive to them: GET /v1/dli/{path}.",
@@ -381,7 +541,17 @@ fn definition(t: &Tool) -> Value {
             vec!["path"],
         ),
     };
-    let write = t.name == "aggregate_txn" || matches!(t.name, "proposal_submit" | "proposal_withdraw" | "proposal_approve" | "proposal_reject");
+    if t.profile != Profile::Admin && t.who.is_none() {
+        props["profile"] = if matches!(t.name, "aggregate_read" | "dli_read") {
+            json!({"enum": ["stats", "explain"], "description": "Admin-only diagnostic mode"})
+        } else {
+            json!({"enum": ["stats"], "description": "Admin-only request statistics"})
+        };
+    }
+    let write = matches!(
+        t.name,
+        "admin_reorg_start" | "admin_bulk_load_batch" | "aggregate_txn" | "proposal_submit" | "proposal_withdraw" | "proposal_approve" | "proposal_reject"
+    );
     json!({"name": t.name, "title": title, "description": description,
            "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
            "annotations": {"readOnlyHint": !write, "destructiveHint": write, "idempotentHint": !write, "openWorldHint": false}})
@@ -391,11 +561,30 @@ impl DataTools {
     /// The tools of the data `app` serves for `caller`; `None` when it serves none or its
     /// configuration keeps the data out of MCP (`mcp_data` false).
     pub fn new(app: &Arc<App>, caller: &Caller) -> Option<DataTools> {
-        let off = app.mcp_data_off.contains(&(caller.identity.tenant.clone(), caller.identity.principal.clone()));
-        (app.mcp_data && !off && (app.native.is_some() || app.dli.is_some())).then(|| DataTools { app: app.clone(), caller: caller.clone() })
+        let off = !app.mcp_data_off.is_empty() && app.mcp_data_off.contains(&(caller.identity.tenant.clone(), caller.identity.principal.clone()));
+        (app.mcp_data && !off && (app.native.is_some() || app.dli.is_some() || caller.identity.profiles.contains(&Profile::Admin)))
+            .then(|| DataTools { app: app.clone(), caller: caller.clone() })
     }
 
     fn served(&self, t: &Tool) -> bool {
+        if t.route == crate::typestats::PATH {
+            return self.caller.identity.profiles.contains(&Profile::Admin) && self.app.native.is_some();
+        }
+        if t.route == crate::reorg::PATH {
+            return self.caller.identity.profiles.contains(&Profile::Admin);
+        }
+        if matches!(t.route, crate::bulk::EXPORT | crate::bulk::LOAD) {
+            let roles = &self.caller.identity.profiles;
+            return roles.contains(&Profile::Admin)
+                && if t.route == crate::bulk::EXPORT {
+                    roles.contains(&Profile::Read) && (self.app.native.is_some() || self.app.dli.is_some())
+                } else {
+                    roles.contains(&Profile::Memory) && (self.app.native.is_some() || self.app.dli.is_some())
+                };
+        }
+        if t.name == "profile_hot" {
+            return self.app.hot.is_some() && self.caller.identity.profiles.contains(&Profile::Admin);
+        }
         if t.dli {
             return self.app.dli.is_some();
         }
@@ -429,7 +618,7 @@ impl DataTools {
         TOOLS.iter().find(|t| t.name == name && self.served(t))
     }
 
-    fn run(&self, t: &Tool, args: &Value) -> Result<Value, Problem> {
+    fn run_reply(&self, t: &Tool, args: &Value) -> Result<HostReply, Problem> {
         let bad = |m: String| Problem::new(400, "invalid-request", m);
         let Some(a) = args.as_object() else { return Err(bad(format!("{}: the arguments must be an object", t.name))) };
         let props = &t.definition()["inputSchema"]["properties"];
@@ -445,8 +634,11 @@ impl DataTools {
             }
             path.push_str(t.suffix);
         }
-        let rest = a.iter().filter(|(k, _)| Some(k.as_str()) != t.path_arg);
+        let rest = a.iter().filter(|(k, _)| Some(k.as_str()) != t.path_arg && k.as_str() != "profile");
         let mut q = BTreeMap::new();
+        if let Some(mode) = a.get("profile") {
+            q.insert("profile".into(), mode.as_str().ok_or_else(|| bad("profile: a string".into()))?.into());
+        }
         let mut body = vec![];
         if t.body {
             body = serde_json::to_vec(&Value::Object(rest.map(|(k, v)| (k.clone(), v.clone())).collect())).map_err(|e| bad(e.to_string()))?;
@@ -456,17 +648,47 @@ impl DataTools {
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
                     Value::Bool(b) => b.to_string(),
+                    Value::Object(_) if k == "where" => v.to_string(),
                     _ => return Err(bad(format!("{}: argument {k}: a string, number or boolean", t.name))),
                 };
                 q.insert(k.clone(), text);
             }
         }
-        let r = if t.dli {
-            crate::dli::handle(&self.app, &self.caller, t.method, &path, &q)
-        } else {
-            crate::native::handle(&self.app, &self.caller, t.method, &path, &q, &body)
-        };
-        r.unwrap_or_else(|| Err(Problem::new(404, "not-found", format!("{} is not served", t.name)))).map(|(_, v)| v)
+        if matches!(t.route, crate::bulk::EXPORT | crate::bulk::LOAD) {
+            let result = crate::bulk::handle(&self.app, &self.caller, t.method, t.route, &q, &body);
+            let status = result.as_ref().map_or_else(|p| p.status, |(status, _)| *status);
+            crate::audit(&self.app, Some(&self.caller), t.method, t.route, status, None);
+            return result.map(|(_, v)| HostReply::Json(v));
+        }
+        if t.route == crate::typestats::PATH {
+            let result = crate::typestats::handle(&self.app, &self.caller, t.method, &q);
+            let status = result.as_ref().map_or_else(|p| p.status, |(status, _)| *status);
+            crate::audit(&self.app, Some(&self.caller), t.method, t.route, status, None);
+            return result.map(|(_, v)| HostReply::Json(v));
+        }
+        if t.route == crate::reorg::PATH {
+            let result = crate::reorg::handle(&self.app, &self.caller, t.method, &q, &body);
+            let status = result.as_ref().map_or_else(|p| p.status, |(status, _)| *status);
+            crate::audit(&self.app, Some(&self.caller), t.method, t.route, status, None);
+            return result.map(|(_, v)| HostReply::Json(v));
+        }
+        if t.name == "profile_hot" {
+            // Hot keys are data about data: an MCP call is audited under the route the
+            // other transports use, not only as `POST /mcp`.
+            let hot = crate::observability::hot(&self.app, &self.caller, &q);
+            let status = hot.as_ref().map_or_else(|p| p.status, |_| 200);
+            crate::audit(&self.app, Some(&self.caller), "GET", "/v1/admin/hot", status, None);
+            return hot.map(HostReply::Json);
+        }
+        if t.dli {
+            let r = crate::dli::handle(&self.app, &self.caller, t.method, &path, &q);
+            return r.unwrap_or_else(|| Err(Problem::new(404, "not-found", format!("{} is not served", t.name)))).map(|(_, v)| HostReply::Json(v));
+        }
+        let r = crate::native::handle_reply(&self.app, &self.caller, t.method, &path, &q, &body);
+        r.unwrap_or_else(|| Err(Problem::new(404, "not-found", format!("{} is not served", t.name)))).map(|(_, rep)| match rep {
+            crate::native::Reply::Raw(b) => HostReply::Raw(b),
+            crate::native::Reply::Json(v) => HostReply::Json(v),
+        })
     }
 }
 
@@ -479,9 +701,21 @@ impl HostTools for DataTools {
         self.tool(name).is_some_and(|t| profiles.contains(&t.profile))
     }
 
+    fn has_tool(&self, name: &str) -> bool {
+        self.tool(name).is_some()
+    }
+
     fn call(&self, name: &str, args: &Value) -> Option<Result<Value, (String, Value)>> {
         let t = self.tool(name)?;
-        Some(self.run(t, args).map_err(|p| (format!("{} {}: {}", p.status, p.kind, p.detail), p.json())))
+        Some(self.run_reply(t, args).map_err(|p| (format!("{} {}: {}", p.status, p.kind, p.detail), p.json())).map(|r| match r {
+            HostReply::Json(v) => v,
+            HostReply::Raw(b) => serde_json::from_slice(&b).expect("the server writes valid JSON"),
+        }))
+    }
+
+    fn call_raw(&self, name: &str, args: &Value) -> Option<Result<HostReply, (String, Value)>> {
+        let t = self.tool(name)?;
+        Some(self.run_reply(t, args).map_err(|p| (format!("{} {}: {}", p.status, p.kind, p.detail), p.json())))
     }
 }
 
@@ -489,33 +723,88 @@ impl HostTools for DataTools {
 /// (status 200, also for JSON-RPC errors, as those revisions' transports do), a notification or
 /// response with 202 and no body (transports, "Sending Messages to the Server").
 fn post_earlier(app: &Arc<App>, caller: &Caller, msg: &Value, version: &str) -> Response<Body> {
-    let id = msg.get("id").cloned();
-    let rid = id.clone().unwrap_or(Value::Null);
+    let id = msg.get("id");
+    let rid = id.unwrap_or(&Value::Null);
     let srv = match app.session(caller) {
         Ok(s) => match DataTools::new(app, caller) {
             Some(d) => s.with_host_tools(Arc::new(d)).without_listen(),
             None => s.without_listen(),
         },
-        Err(e) => return reply(403, &rpc_error(&rid, -32603, &format!("forbidden: {e}"))),
+        Err(e) => return reply(403, &rpc_error(rid, -32603, &format!("forbidden: {e}"))),
     };
-    let out = srv.handle_legacy(msg, version);
+    let out = srv.handle_legacy_bytes(msg, version);
     let Some(id) = id else {
         return Response::builder().status(202).body(crate::full(String::new())).unwrap();
     };
-    match out.into_iter().find(|m| m.get("id") == Some(&id) && (m.get("result").is_some() || m.get("error").is_some())) {
-        Some(m) => reply(200, &m),
-        None => reply(500, &rpc_error(&id, -32603, "no response")),
+    match out.into_iter().find(|m| m.is_response) {
+        Some(m) => raw_reply(200, m.json),
+        None => reply(500, &rpc_error(id, -32603, "no response")),
     }
+}
+
+/// Whether a POST is one `tools/call` of a read that finishes in microseconds: the same reads
+/// [`crate::native::small_read`] lets HTTP run on the receiving task (a node, a full-key lookup
+/// of a unique index, a listing of at most a few dozen nodes), asked through `aggregate_read` or
+/// `aggregate_lookup`, or `state_get`.
+pub fn small_read(app: &App, body: &[u8]) -> bool {
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else { return false };
+    small_read_parsed(app, &msg)
+}
+
+/// [`small_read`] for an already-parsed JSON-RPC message.
+pub fn small_read_parsed(app: &App, msg: &Value) -> bool {
+    let Some(m) = msg.as_object() else { return false };
+    if m.get("method").and_then(|v| v.as_str()) != Some("tools/call") || m.get("id").is_none() {
+        return false;
+    }
+    let Some(name) = m.get("params").and_then(|p| p.get("name")).and_then(|v| v.as_str()) else { return false };
+    let Some(args) = m.get("params").and_then(|p| p.get("arguments")).and_then(|v| v.as_object()) else { return false };
+    let text = |k: &str| match args.get(k) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let mut q = BTreeMap::new();
+    let path = match name {
+        "aggregate_read" => {
+            if args.contains_key("tree") || args.contains_key("where") || args.contains_key("count") {
+                return false;
+            }
+            let Some(p) = text("path") else { return false };
+            if let Some(l) = text("limit") {
+                q.insert("limit".to_string(), l);
+            }
+            format!("/v1/aggregates/{}", p.trim_start_matches('/'))
+        }
+        "aggregate_lookup" => {
+            let (Some(i), Some(k)) = (text("index"), text("key")) else { return false };
+            if args.contains_key("count") || args.contains_key("prefix") || args.contains_key("from") || args.contains_key("to") {
+                return false;
+            }
+            q.insert("key".to_string(), k);
+            format!("/v1/lookup/{i}")
+        }
+        // One key of agent state: the same read as `POST /v1/state/get`.
+        "state_get" => return crate::native::small_read(app, "POST", "/v1/state/get", &q),
+        _ => return false,
+    };
+    crate::native::small_read(app, "GET", &path, &q)
 }
 
 /// Serve one POST to the MCP endpoint (blocking: the tools run here).
 pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &[u8]) -> Response<Body> {
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v @ Value::Object(_)) => v,
-        _ => return reply(400, &json!({"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error: one JSON-RPC object expected"}})),
+        Ok(_) => return reply(400, &rpc_error(&Value::Null, -32600, "Invalid Request: MCP over HTTP takes one JSON-RPC object, not a batch")),
+        Err(_) => return reply(400, &rpc_error(&Value::Null, -32700, "Parse error: invalid JSON")),
     };
-    let id = msg.get("id").cloned();
-    let rid = id.clone().unwrap_or(Value::Null);
+    post_parsed(app, caller, headers, &msg)
+}
+
+/// [`post`] for an already-parsed JSON-RPC object.
+pub fn post_parsed(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, msg: &Value) -> Response<Body> {
+    let id = msg.get("id");
+    let rid = id.unwrap_or(&Value::Null);
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
     // A transport header sent more than once is ambiguous: an intermediary that routes or
     // authorises by it may read another occurrence than this server does. Refused whatever the
@@ -525,7 +814,7 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
     for name in headers.keys() {
         let n = name.as_str();
         if (n == "mcp-protocol-version" || n == "mcp-method" || n == "mcp-name" || n.starts_with("mcp-param-")) && headers.get_all(name).iter().count() > 1 {
-            return reply(400, &rpc_error(&rid, -32020, &format!("Header mismatch: {n} header appears more than once")));
+            return reply(400, &rpc_error(rid, -32020, &format!("Header mismatch: {n} header appears more than once")));
         }
     }
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -543,7 +832,7 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
         // Those revisions define no `Mcp-Method`/`Mcp-Name` headers, but a gateway that routes
         // or authorises by them would read what the client says, not what the body asks for:
         // when they are present they must agree with the body, as on the current path.
-        let mismatch = |what: String| reply(400, &rpc_error(&rid, -32020, &format!("Header mismatch: {what}")));
+        let mismatch = |what: String| reply(400, &rpc_error(rid, -32020, &format!("Header mismatch: {what}")));
         if let Some(m) = h("mcp-method")
             && m != method
         {
@@ -564,12 +853,12 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
                 _ => {}
             }
         }
-        return post_earlier(app, caller, &msg, v);
+        return post_earlier(app, caller, msg, v);
     }
     if id.is_some() {
-        let params = msg.get("params").cloned().unwrap_or(json!({}));
-        let body_version = params.get("_meta").and_then(|m| m.get("io.modelcontextprotocol/protocolVersion")).and_then(|v| v.as_str());
-        let mismatch = |what: String| reply(400, &rpc_error(&rid, -32020, &format!("Header mismatch: {what}")));
+        let params = msg.get("params");
+        let body_version = params.and_then(|p| p.get("_meta")).and_then(|m| m.get("io.modelcontextprotocol/protocolVersion")).and_then(|v| v.as_str());
+        let mismatch = |what: String| reply(400, &rpc_error(rid, -32020, &format!("Header mismatch: {what}")));
         let Some(hv) = h("mcp-protocol-version") else { return mismatch("MCP-Protocol-Version header missing".into()) };
         if body_version.is_some_and(|b| b != hv) {
             return mismatch(format!("MCP-Protocol-Version header value '{hv}' does not match body value '{}'", body_version.unwrap_or("")));
@@ -586,8 +875,8 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
             _ => {}
         }
         let named = match method {
-            "tools/call" | "prompts/get" => params.get("name").and_then(|v| v.as_str()),
-            "resources/read" => params.get("uri").and_then(|v| v.as_str()),
+            "tools/call" | "prompts/get" => params.and_then(|p| p.get("name")).and_then(|v| v.as_str()),
+            "resources/read" => params.and_then(|p| p.get("uri")).and_then(|v| v.as_str()),
             _ => None,
         };
         if let Some(n) = named {
@@ -601,7 +890,7 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
         if method == "subscriptions/listen" {
             return reply(
                 404,
-                &rpc_error(&rid, -32601, "Method not found: subscriptions/listen is not served over HTTP; watches stream at /v1/watches/{id}/events"),
+                &rpc_error(rid, -32601, "Method not found: subscriptions/listen is not served over HTTP; watches stream at /v1/watches/{id}/events"),
             );
         }
     }
@@ -611,22 +900,22 @@ pub fn post(app: &Arc<App>, caller: &Caller, headers: &hyper::HeaderMap, body: &
             Some(d) => s.with_host_tools(Arc::new(d)).without_listen(),
             None => s.without_listen(),
         },
-        Err(e) => return reply(403, &rpc_error(&rid, -32603, &format!("forbidden: {e}"))),
+        Err(e) => return reply(403, &rpc_error(rid, -32603, &format!("forbidden: {e}"))),
     };
-    let out = srv.handle(&msg);
+    let out = srv.handle_bytes(msg);
     let Some(id) = id else {
         return Response::builder().status(202).body(crate::full(String::new())).unwrap();
     };
-    match out.into_iter().find(|m| m.get("id") == Some(&id) && (m.get("result").is_some() || m.get("error").is_some())) {
+    match out.into_iter().find(|m| m.is_response) {
         Some(m) => {
-            let status = match m.pointer("/error/code").and_then(|c| c.as_i64()) {
+            let status = match m.error_code {
                 Some(-32601) => 404,
                 Some(-32022) | Some(-32600) | Some(-32602) => 400,
                 _ => 200,
             };
-            reply(status, &m)
+            raw_reply(status, m.json)
         }
-        None => reply(500, &rpc_error(&id, -32603, "no response")),
+        None => reply(500, &rpc_error(id, -32603, "no response")),
     }
 }
 

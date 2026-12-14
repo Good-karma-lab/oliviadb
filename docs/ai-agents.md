@@ -31,15 +31,28 @@ better recall, a detector that masks personal data and one that flags prompt inj
 <figcaption>One way in, one profile check, two uses: the agent's memory and the business's records; the models are optional</figcaption>
 </figure>
 
-## Which page do I need
+## End-to-end runbooks
+
+Start with the runbook that matches what you are building — every command and test runs against
+a live server in CI:
+
+| Runbook | What you build and verify |
+|---|---|
+| [Give an AI agent access to your data safely](guide-agent-access.md) | `POST /mcp` and `oliviadb-mcp` stdio setup, RFC 8693 OAuth token exchange (`sub` + `act.sub`), an agent profile with row rules and field masks, leak tests, propose-then-approve writes, and `audit.jsonl` |
+| [Long-term memory for agents](guide-agent-memory.md) | Remember and recall, valid time and transaction time, token budgets, write-time and recall-time (`dedupe_cos`) deduplication, per-person export and two-admin erasure, the Mem0-compatible API, and framework adapters (LangGraph, LlamaIndex, CrewAI, Vercel AI SDK, Spring AI) |
+| [AI in the core](guide-ai-core.md) | Turning embeddings, per-field vector search, reranking, PII masking, and prompt-injection guarding on and off, built-in vs external models, resource sizing, and offline deployment |
+| [Build with a coding agent](guide-coding-agent.md) | Installing `oliviadb-develop`, `oliviadb-migrate`, and `oliviadb-operate` plus MCP in a coding agent, going from zero to a validated `.olv` schema, a generated typed client, and a passing live-server test |
+
+## Reference pages
 
 | I want to | Page |
 |---|---|
 | Connect Claude, ChatGPT, an IDE agent or an agent runtime | [MCP server](mcp.md) |
-| Have an agent remember things about users and recall them later | [Agent memory](agent-memory.md) |
-| Let an agent look up a customer safely (grants, masks, row rules) | [Agent data access](agent-data.md), and profiles `for agent` in the [schema language](schema-language.md) |
-| Use LangGraph, LlamaIndex, CrewAI, the AI SDK, Spring AI | [Agent memory: the ways in](agent-memory.md#the-ways-in) |
-| Better recall, or personal data masked | [Models](models.md): built-in, or your own behind a service |
+| Read the full agent memory reference (closed-loop search, swarms, operator view) | [Agent memory](agent-memory.md) |
+| Review every framework adapter and limit | [Framework adapters](framework-adapters.md) |
+| Serve replicated IMS DL/I data to agents (Enterprise) | [Agent data access](agent-data.md) |
+| Read the proposals reference | [Proposals](proposals.md) |
+| Configure built-in or external models in detail | [Models](models.md) |
 
 !!! agent "Ask your agent"
     ```text

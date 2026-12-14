@@ -41,7 +41,7 @@ services:
       - ./${BENCH_OLV:-bench.olv}:/bench/bench.olv:ro   # bench-noindex.olv: page without the listing index
       - olv-data:/data
     ports: ["127.0.0.1:58443:8443", "127.0.0.1:57655:7655"]
-    healthcheck: {test: ["CMD", "curl", "-fsk", "https://127.0.0.1:8443/readyz"], interval: 5s}
+    healthcheck: {test: ["CMD", "/usr/local/bin/oliviadb-entrypoint", "--health"], interval: 5s}
     cpus: 4
     mem_limit: 2g
 volumes:

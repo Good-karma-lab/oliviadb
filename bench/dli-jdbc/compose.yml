@@ -13,7 +13,8 @@ services:
       - ../postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - pg-data:/var/lib/postgresql/data
     ports: ["127.0.0.1:55433:5432"]
-    healthcheck: {test: ["CMD", "pg_isready", "-U", "bench"], interval: 2s}
+    # Keep initdb on a loaded host from exhausting retries before PostgreSQL starts.
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bench"], interval: 2s, start_period: 30s}
     cpus: 4
     mem_limit: 2g
     shm_size: 1g
@@ -39,7 +40,7 @@ services:
       - ./lib:/bench/lib:ro
       - olv-data:/data
     ports: ["127.0.0.1:57656:7655"]
-    healthcheck: {test: ["CMD", "curl", "-fsk", "https://127.0.0.1:8443/readyz"], interval: 2s}
+    healthcheck: {test: ["CMD", "/usr/local/bin/oliviadb-entrypoint", "--health"], interval: 2s}
     cpus: 4
     mem_limit: 2g
 volumes:

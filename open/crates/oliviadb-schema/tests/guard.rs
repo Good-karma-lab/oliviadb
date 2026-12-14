@@ -137,8 +137,40 @@ fn observe_mode_lets_calls_through_and_says_so() {
     let g = ps.for_principal("teller-ui").unwrap();
     let d = g.check("Customer/Customer=C1/Account=A1", &Access::Get);
     assert!(d.allowed && d.observed, "{d:?}");
-    assert!(d.reason.contains("does not grant get Customer/Customer=C1/Account=A1"), "{d:?}");
+    assert!(d.reason.contains("does not grant get Customer/C1/Account/A1"), "{d:?}");
     let d = g.check("Customer/Customer=C1", &Access::Get);
     assert!(d.allowed && !d.observed);
     assert!(ps.for_principal("nobody").is_none());
+}
+
+/// A refusal names a node in the syntax of a request (issue 130), not as `Customer/Customer=C9`,
+/// and a wildcard is not percent-encoded twice.
+#[test]
+fn refusals_write_paths_as_requests_do() {
+    let sc = oliviadb_schema::load(
+        "schema s version 1\naggregate Customer { key id: string(4)  1 n: string(4)\n child Account [number: string(4)] unique { 1 b: int32 } }\nprofile p for service \"p\" {\n  get Customer/{id}\n}\n",
+    )
+    .unwrap();
+    let g = oliviadb_schema::guard::Guard::new(&sc, sc.profile("p").unwrap().clone());
+    let d = g.check("Customer/Customer=C9/Account=A", &oliviadb_schema::guard::Access::Update { fields: vec![] });
+    assert!(!d.allowed);
+    assert!(d.reason.contains("Customer/C9/Account/A"), "{}", d.reason);
+    assert!(!d.reason.contains("Customer=") && !d.reason.contains("%25"), "{}", d.reason);
+    let d = g.check("Customer/Customer=%2A%2A", &oliviadb_schema::guard::Access::Watch);
+    assert!(!d.allowed);
+    assert!(d.reason.contains("Customer/**") && !d.reason.contains("%25"), "{}", d.reason);
+}
+
+/// A proposal applied after its `propose` grant was revoked is refused naming `propose`
+/// (issue 130; spec/schema.md 6.3, docs/proposals.md: "the message names `propose`").
+#[test]
+fn applying_a_proposal_without_its_grant_names_propose() {
+    let sc = oliviadb_schema::load(
+        "schema s version 1\naggregate Customer { key id: string(4)  1 n: string(4) }\nprofile p for agent \"p\" {\n  get Customer/{id}\n}\n",
+    )
+    .unwrap();
+    let g = oliviadb_schema::guard::Guard::new(&sc, sc.profile("p").unwrap().clone());
+    let d = g.applying().check("Customer/Customer=C9", &oliviadb_schema::guard::Access::Update { fields: vec!["n".into()] });
+    assert!(!d.allowed);
+    assert!(d.reason.contains("does not grant propose update Customer/C9"), "{}", d.reason);
 }

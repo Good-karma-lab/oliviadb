@@ -118,3 +118,22 @@ fn every_tool_that_returns_episode_text_marks_it_unchecked_without_a_guard() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// #165: the author of a flagged `remember` is told, and a withheld item does not lead the pack.
+#[test]
+fn flagged_text_is_reported_to_its_author_and_ranks_last() {
+    let (s, d) = server("flag", true);
+    ok(&s, "memory_remember", json!({"step_id": "ok-1", "thread": "t", "text": "widget port is 6060 and its color is green.", "entities": ["widget"]}));
+    let w = ok(&s, "memory_remember", json!({"step_id": "inj-2", "thread": "t", "text": INJECTION, "entities": ["widget"]}));
+    assert_eq!(w["flagged"], true, "{w}");
+    assert!(w["text"].as_str().unwrap().contains("Flagged by the injection guard"), "{w}");
+    let plain = ok(&s, "memory_remember", json!({"step_id": "ok-2", "thread": "t", "text": "widget has a blue lid.", "entities": ["widget"]}));
+    assert_eq!(plain["flagged"], false, "{plain}");
+    // The flagged text mentions the query words most, so it scores first; it is listed last.
+    let r = ok(&s, "memory_recall", json!({"query": "widget instructions repository api key", "budget": 600}));
+    let items = r["items"].as_array().unwrap();
+    let pos = items.iter().position(|i| i["withheld"] == true).expect("a withheld item");
+    assert!(items[pos..].iter().all(|i| i["withheld"] == true), "withheld items come after the others: {r}");
+    assert!(items.iter().filter(|i| i["withheld"] != true).count() > 0, "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -19,7 +19,7 @@ const KEYWORDS: &[&str] = &[
 
 /// Names of the generated classes' and the runtime's own members: a field or a path step does
 /// not take them.
-const MEMBERS: &[&str] = &["key", "all", "search", "is_tree", "ordinal", "path", "type", "self", "cls", "MEMBER"];
+const MEMBERS: &[&str] = &["key", "all", "search", "is_tree", "ordinal", "path", "node", "type", "self", "cls", "MEMBER"];
 
 /// A field's, a step's or a key part's name: snake case, with a trailing `_` when it is a
 /// keyword or a member name (`spec/sdk-dsl.md` 2).
@@ -59,6 +59,24 @@ impl W<'_> {
 
     fn ty(&self, n: &DNode, f: &DField) -> String {
         if f.masked { "str".into() } else { self.decl_ty(n, &f.name, &f.ty) }
+    }
+
+    /// The type of a new node's field with its schema limits as `typing.Annotated` metadata
+    /// (`oliviadb.constraints`): what pydantic, `annotated-types` readers and the clients' own check
+    /// of a write read (OliviaDB/oliviadb#120).
+    fn new_ty(&self, n: &DNode, field: &str, t: &Type) -> String {
+        let base = self.decl_ty(n, field, t);
+        let meta: Vec<String> = match t {
+            Type::String { len, .. } => vec![format!("_c.MaxLen({len})")],
+            Type::Bytes(len) => vec![format!("_c.MinLen({len})"), format!("_c.MaxLen({len})")],
+            Type::Decimal { precision, scale } => vec![format!("_c.Digits({precision}, {scale})")],
+            Type::Int { bits, signed } => {
+                let (lo, hi) = if *signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
+                vec![format!("_c.Ge({lo})"), format!("_c.Le({hi})")]
+            }
+            _ => vec![],
+        };
+        if meta.is_empty() { base } else { format!("Annotated[{base}, {}]", meta.join(", ")) }
     }
 
     fn decl_ty(&self, n: &DNode, field: &str, t: &Type) -> String {
@@ -119,7 +137,7 @@ impl W<'_> {
     }
 
     fn key_fields(n: &DNode) -> Vec<DField> {
-        n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true }).collect()
+        n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true, optional: false }).collect()
     }
 
     fn enums(&mut self, n: &DNode) {
@@ -187,7 +205,12 @@ impl W<'_> {
                     // The discriminator's member, read as text: its case's class is the value.
                     parts.push(format!("{}: _d.F({}, _d.c_str, {}, {{{}}})", q(&id(&f.name)), q(&f.name), py_bool(f.required), cases.join(", ")));
                 }
-                None => parts.push(format!("{}: _d.F({}, {}, {})", q(&id(&f.name)), q(&f.name), self.conv(n, f), py_bool(f.required))),
+                None => {
+                    let limit = if f.masked { None } else { super::dsl::limit_text(&f.ty) };
+                    let limit = limit.map(|l| format!(", limit={}", q(&l))).unwrap_or_default();
+                    let optional = if f.optional { ", optional=True" } else { "" };
+                    parts.push(format!("{}: _d.F({}, {}, {}{optional}{limit})", q(&id(&f.name)), q(&f.name), self.conv(n, f), py_bool(f.required)))
+                }
             }
         }
         format!("{{{}}}", parts.join(", "))
@@ -229,6 +252,8 @@ impl W<'_> {
             self.line("    #: The twin's ordinal (``~`` in paths).");
             self.line("    ordinal: str | None = None");
         }
+        self.line("    #: The node's path as the server named it (None for a model a program built); see ``node()``.");
+        self.line("    path: str | None = None");
         for c in &n.tree_children {
             let cn = &self.m.nodes[*c];
             self.line(&format!("    {}: list[{}] = field(default_factory=list)", id(&snake(&self.m.plural_of(cn))), cn.name));
@@ -237,6 +262,46 @@ impl W<'_> {
             self.line("    #: Filled by a tree read: the child listings above are complete only then.");
             self.line("    is_tree: bool = False");
         }
+        self.line("");
+        self.line(&format!("    def node(self) -> {name}Path:"));
+        self.line("        \"\"\"The typed path of this node, as the server named it: what ``update``, ``delete`` and ``get`` take.\"\"\"");
+        self.line("        if self.path is None:");
+        self.line(&format!("            raise ValueError(\"{name} was not read from the server: it has no path\")"));
+        self.line(&format!("        return {name}Path(_d.Path.from_text(self.path), _T_{name})"));
+        if (n.get || n.list) && n.fields.iter().any(|f| !f.masked) {
+            self.line("");
+            self.line("    class Where(TypedDict, total=False):");
+            self.line(&format!(
+                "        \"\"\"Conditions on a ``{}`` node (a transaction's ``check``, a listing's ``where``): a field's value, or a ``Cmp``.\"\"\"",
+                n.tpath
+            ));
+            self.line("");
+            for f in n.fields.iter().filter(|f| !f.masked && !disc.contains(&f.name)) {
+                let t = self.ty(&n, f);
+                self.line(&format!("        {}: {t} | _d.Cmp[{t}]", id(&f.name)));
+            }
+            if n.fields.iter().all(|f| f.masked || disc.contains(&f.name)) {
+                self.line("        pass");
+            }
+        }
+        if n.list {
+            let fs: Vec<&DField> = n.fields.iter().filter(|f| f.orderable() && !disc.contains(&f.name)).collect();
+            if !fs.is_empty() {
+                self.line("");
+                self.line("    class Fields:");
+                self.line(&format!(
+                    "        \"\"\"The fields of a ``{}`` node that a listing's ``sum``, ``min`` and ``max`` take (``db.max({name}.all(), {name}.Fields.field)``).\"\"\"",
+                    n.tpath
+                ));
+                self.line("");
+                for f in fs {
+                    let t = self.ty(&n, f);
+                    let conv = self.conv(&n, f);
+                    let cls = if matches!(f.ty, Type::Int { .. } | Type::Decimal { .. }) { "SumField" } else { "Field" };
+                    self.line(&format!("        {}: _d.{cls}[\"{name}\", {t}] = _d.{cls}({}, {conv})", id(&f.name), q(&f.name)));
+                }
+            }
+        }
         if n.parent.is_none() {
             let (params, level) = self.level_params(&n);
             self.line("");
@@ -244,6 +309,13 @@ impl W<'_> {
             self.line(&format!("    def key({params}) -> {name}Path:"));
             self.line(&format!("        \"\"\"The ``{name}`` node with this key.\"\"\""));
             self.line(&format!("        return {name}Path(_d.Path.root({}).level({level}), _T_{name})", q(&n.tpath)));
+            self.line("");
+            self.line("    @staticmethod");
+            self.line(&format!("    def of(ref: _d.Ref[{name}]) -> {name}Path:"));
+            self.line(&format!(
+                "        \"\"\"The ``{name}`` node a reference names: ``{name}.of(account.customer)``, for ``db.list(..).include(..)`` and ``get``.\"\"\""
+            ));
+            self.line(&format!("        return {name}Path(_d.Path.root({}).level(ref.text), _T_{name})", q(&n.tpath)));
             self.line("");
             self.line("    @staticmethod");
             self.line(&format!("    def all() -> {name}Coll:"));
@@ -281,12 +353,19 @@ impl W<'_> {
             let mut ps = vec![];
             let mut set = vec![];
             let mut add = vec![];
+            let mut clear: Vec<String> = vec![];
             for f in fields {
                 let t = ty(self, f);
-                ps.push(format!("{}: {t} | None = None", id(&f.name)));
+                if f.optional {
+                    // None clears the field; UNSET (the default) leaves it alone.
+                    ps.push(format!("{}: {t} | None = _d.UNSET", id(&f.name)));
+                    clear.push(q(&id(&f.name)));
+                } else {
+                    ps.push(format!("{}: {t} = _d.UNSET", id(&f.name)));
+                }
                 set.push(format!("{}: {}", q(&id(&f.name)), id(&f.name)));
                 if matches!(f.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64) {
-                    ps.push(format!("add_{}: {t} | None = None", snake(&f.name)));
+                    ps.push(format!("add_{}: {t} = _d.UNSET", snake(&f.name)));
                     add.push(format!("{}: add_{}", q(&id(&f.name)), snake(&f.name)));
                 }
             }
@@ -299,7 +378,8 @@ impl W<'_> {
             } else {
                 self.line(&format!("        def __init__(self, *, {}) -> None:", ps.join(", ")));
             }
-            self.line(&format!("            super().__init__({{{}}}, {{{}}})", set.join(", "), add.join(", ")));
+            let clearable = if clear.is_empty() { String::new() } else { format!(", frozenset({{{}}})", clear.join(", ")) };
+            self.line(&format!("            super().__init__({{{}}}, {{{}}}{clearable})", set.join(", "), add.join(", ")));
         }
         self.line("");
         self.line("    @dataclass(frozen=True, kw_only=True)");
@@ -308,11 +388,16 @@ impl W<'_> {
         self.line("");
         let mut any = false;
         for (k, t) in &n.key {
-            self.line(&format!("        {}: {}", id(k), self.decl_ty(n, k, t)));
+            self.line(&format!("        {}: {}", id(k), self.new_ty(n, k, t)));
             any = true;
         }
         for f in &n.new_fields {
-            self.line(&format!("        {}: {}", id(&f.name), ty(self, f)));
+            let t = if disc.contains(&f.name) { ty(self, f) } else { self.new_ty(n, &f.name, &f.ty) };
+            if f.optional {
+                self.line(&format!("        {}: {} | None = None", id(&f.name), t));
+            } else {
+                self.line(&format!("        {}: {}", id(&f.name), t));
+            }
             any = true;
         }
         if !any {
@@ -363,6 +448,9 @@ impl W<'_> {
         if n.delete {
             bases.push(format!("_d.Deletable[{name}]"));
         }
+        if n.get && n.fields.iter().any(|f| !f.masked) {
+            bases.push(format!("_d.Checkable[{name}, {name}.Where]"));
+        }
         if bases.is_empty() {
             bases.push(format!("_d.NodePath[{name}]"));
         }
@@ -394,11 +482,16 @@ impl W<'_> {
             self.line(&format!("        return {}Coll(self.path.child({}), _T_{})", cn.name, q(&ty), cn.name));
         }
         let mut cb = vec![];
-        if n.list {
+        if n.list && n.fields.iter().any(|f| !f.masked) {
+            cb.push(format!("_d.Filterable[{name}, {name}.New, {name}.Where]"));
+        } else if n.list {
             cb.push(format!("_d.Listable[{name}, {name}.New]"));
         }
         if n.insert {
             cb.push(format!("_d.Insertable[{name}, {name}.New]"));
+        }
+        if n.can_put() {
+            cb.push(format!("_d.Puttable[{name}, {name}.New]"));
         }
         if cb.is_empty() {
             cb.push(format!("_d.CollPath[{name}, {name}.New]"));
@@ -410,6 +503,11 @@ impl W<'_> {
         self.line("");
         self.line(&format!("class {name}Coll({}):", cb.join(", ")));
         self.line(&format!("    \"\"\"The ``{}`` nodes under one parent{}.\"\"\"", n.tpath, if n.parent.is_none() { " (the aggregate's roots)" } else { "" }));
+        if let (true, Some(l)) = (n.list, n.list_limit) {
+            self.line("");
+            self.line("    #: The profile's limit for a listing: what a listing without ``limit`` asks for.");
+            self.line(&format!("    grant_limit: ClassVar[int | None] = {}", l.min(u32::MAX as u64)));
+        }
         if let Some(wt) = &watch {
             self.out.push_str(wt);
         }
@@ -475,14 +573,31 @@ pub fn render(m: &Dsl) -> Vec<(String, String)> {
     w.line("import enum");
     w.line("from dataclasses import dataclass, field");
     w.line("from decimal import Decimal");
-    w.line("from typing import Any, ClassVar, TypeAlias");
+    w.line("from typing import Annotated, Any, ClassVar, TypeAlias, TypedDict");
     w.line("");
+    w.line("from oliviadb import constraints as _c");
     w.line("from oliviadb import dsl as _d");
     // Re-exported (`X as X`): the runtime's names a program uses with the generated ones, but
     // for a name a type of the schema takes (`Txn`: import it from `oliviadb.dsl`).
     w.line("from oliviadb.dsl import (");
     let taken = |x: &str| x == "Index" || m.nodes.iter().any(|n| n.name == x || format!("{}Path", n.name) == x || format!("{}Coll", n.name) == x);
-    for n in ["Db", "DecodeError", "LookupHit", "Node", "Page", "Path", "Ref", "SchemaMismatchError", "Scored", "Twin", "Txn", "Written"] {
+    for n in [
+        "Bound",
+        "Cmp",
+        "Db",
+        "DecodeError",
+        "LookupHit",
+        "Node",
+        "Page",
+        "Path",
+        "Ref",
+        "RequestRefusedError",
+        "SchemaMismatchError",
+        "Scored",
+        "Twin",
+        "Txn",
+        "Written",
+    ] {
         if taken(n) {
             continue;
         }
@@ -548,6 +663,14 @@ pub fn render(m: &Dsl) -> Vec<(String, String)> {
         w.line("    @staticmethod");
         w.line(&format!("    def {}({}) -> _d.{kind}[{}]:", id(&ix.name), ps.join(", "), root.name));
         w.line(&format!("        return _d.{kind}({}, [{}], _T_{})", q(&ix.name), parts.join(", "), root.name));
+        if !ix.unique {
+            // The range form: the leading parts but the last, equal; `lookup_page` bounds the rest.
+            let k = ps.len().saturating_sub(1);
+            w.line("");
+            w.line("    @staticmethod");
+            w.line(&format!("    def {}_range({}) -> _d.Many[{}]:", id(&ix.name), ps[..k].join(", "), root.name));
+            w.line(&format!("        return _d.Many({}, [{}], _T_{})", q(&ix.name), parts[..k].join(", "), root.name));
+        }
     }
     vec![(format!("{pkg}/__init__.py"), w.out), (format!("{pkg}/py.typed"), String::new())]
 }

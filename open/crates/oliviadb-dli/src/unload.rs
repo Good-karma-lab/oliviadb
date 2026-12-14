@@ -18,6 +18,71 @@ pub const MAGIC2: &[u8; 8] = b"HDBUNL02";
 /// Reload commits every this many segments.
 const COMMIT_EVERY: u64 = 10_000;
 
+/// How a load runs.
+#[derive(Clone, Debug)]
+pub struct LoadOptions {
+    /// Segments read and loaded at a time: the most a load holds in memory.
+    pub chunk: usize,
+    /// `Some(true)`: write the segments straight into sorted tables of the tree (needs the
+    /// input in key order, which hierarchic sequence is for keyed twins, and a database
+    /// without secondary indexes or logical relationships; without WAL retention nothing is
+    /// logged, while with WAL retention active the loaded entries are also streamed into a
+    /// retained WAL generation in bounded-memory chunks before one manifest edit installs the
+    /// tables, so a failed load leaves the database as it was and PITR replays the load
+    /// exactly). `Some(false)`: ordinary commits every [`COMMIT_EVERY`] segments.
+    /// `None`: sorted when the database allows it.
+    pub sorted: Option<bool>,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        LoadOptions { chunk: LOAD_CHUNK, sorted: None }
+    }
+}
+
+/// Segments per chunk of a load unless told otherwise.
+pub const LOAD_CHUNK: usize = 50_000;
+
+/// What a load held in memory at its largest.
+#[derive(Clone, Debug, Default)]
+pub struct LoadStats {
+    pub chunks: u64,
+    /// The most segments of one chunk.
+    pub peak_segments: usize,
+    /// The most bytes a sorted load's table buffer held.
+    pub peak_bytes: usize,
+}
+
+enum Mode {
+    Txn(Txn),
+    Sorted { bls: Vec<(u16, Box<oliviadb_core::BulkLoad>)>, ts: u64, codec: Option<std::sync::Arc<crate::meta::MetaCodec>> },
+}
+
+/// A streaming load in progress ([`System::loader`]).
+pub struct Loader {
+    store: std::sync::Arc<crate::store::Store>,
+    rt: Runtime,
+    pub chunk: usize,
+    /// The key of the last segment at each level.
+    stack: Vec<Vec<u8>>,
+    /// The last ordinal of each twin chain, per level (a chain ends with its parent).
+    last_ord: Vec<HashMap<Vec<u8>, Vec<u8>>>,
+    mode: Mode,
+    n: u64,
+    keys: bool,
+    out_keys: Vec<Vec<u8>>,
+    /// Segments loaded with at least one non-plain ASCII key (`is_plain_ascii_key`),
+    /// committed as `knonplain:` catalog markers when a sorted bulk load finishes.
+    nonplain: std::collections::BTreeSet<usize>,
+    pub stats: LoadStats,
+}
+
+impl Loader {
+    pub fn stats(&self) -> &LoadStats {
+        &self.stats
+    }
+}
+
 fn io(e: std::io::Error) -> Error {
     Error::Invalid(format!("unload file: {e}"))
 }
@@ -115,6 +180,11 @@ impl System {
     /// Load an unload file into database `dbd` (normally empty); `rt` gives the
     /// character set for NULLVAL of secondary indexes. Returns the segment count.
     pub fn import_database(&mut self, dbd: &str, inp: &mut dyn Read, rt: Runtime) -> Result<u64> {
+        Ok(self.import_database_with(dbd, inp, rt, &LoadOptions::default())?.0)
+    }
+
+    /// As [`System::import_database`], with the load's options (chunk size, sorted or not).
+    pub fn import_database_with(&mut self, dbd: &str, inp: &mut dyn Read, rt: Runtime, opts: &LoadOptions) -> Result<(u64, LoadStats)> {
         let store = self.store(dbd)?;
         let mut magic = [0u8; 8];
         inp.read_exact(&mut magic).map_err(io)?;
@@ -149,7 +219,9 @@ impl System {
                 table.push(e.number);
             }
         }
-        // Read the records, then load them.
+        // Read the records a chunk at a time and load each as it comes: memory holds one chunk
+        // of segments whatever the size of the file.
+        let mut ld = self.loader(&store, rt, opts)?;
         let mut recs: Vec<(usize, Vec<u8>)> = vec![];
         let mut metas: Vec<oliviadb_core::meta::Meta> = vec![];
         loop {
@@ -182,8 +254,13 @@ impl System {
                 metas.push(oliviadb_core::meta::Meta { layout, variant: (v != 0).then_some(v) });
             }
             recs.push((seg, data));
+            if recs.len() >= ld.chunk {
+                self.load_chunk(&mut ld, std::mem::take(&mut recs), v2.then(|| std::mem::take(&mut metas)))?;
+            }
         }
-        self.load_records_meta(&store, recs, v2.then_some(metas), rt, None)
+        self.load_chunk(&mut ld, recs, v2.then_some(metas))?;
+        let stats = ld.stats().clone();
+        Ok((self.finish_load(ld)?, stats))
     }
 
     /// Insert segments given in hierarchic sequence as (segment index, data) into the
@@ -204,71 +281,201 @@ impl System {
         self.load_records_meta(store, recs, None, rt, Some(keys))
     }
 
-    /// As [`System::load_records`], each segment written with its version header (writer
-    /// layout and variant) when `metas` gives one per record and the store keeps headers.
     fn load_records_meta(
         &mut self,
         store: &std::sync::Arc<crate::store::Store>,
         recs: Vec<(usize, Vec<u8>)>,
         metas: Option<Vec<oliviadb_core::meta::Meta>>,
         rt: Runtime,
-        mut keys: Option<&mut Vec<Vec<u8>>>,
+        keys: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<u64> {
+        let opts = LoadOptions { sorted: Some(false), ..LoadOptions::default() };
+        let mut ld = self.loader(store, rt, &opts)?;
+        ld.keys = keys.is_some();
+        self.load_chunk(&mut ld, recs, metas)?;
+        if let Some(k) = keys {
+            k.append(&mut ld.out_keys);
+        }
+        self.finish_load(ld)
+    }
+
+    /// Start a streaming load of segments in hierarchic sequence into `store`'s database.
+    /// Feed it chunks with [`System::load_chunk`] and end it with [`System::finish_load`];
+    /// memory holds the chunk being loaded and the keys of the segments open at each level,
+    /// whatever the size of the load.
+    pub fn loader(&mut self, store: &std::sync::Arc<crate::store::Store>, rt: Runtime, opts: &LoadOptions) -> Result<Loader> {
         let dx = store.db_ix;
-        let mut txn = self.data_txn(dx)?;
-        // The key of the last segment at each level, and the last ordinal per twin chain.
-        let mut stack: Vec<Vec<u8>> = vec![];
-        let mut last_ord: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        let mut n = 0u64;
+        let no_entries = store.indexes.is_empty() && store.lc_links.iter().all(|l| l.is_none());
+        // A sorted load of a grouped database writes one run of keys per group (each group
+        // has its own namespace, so its keys are in order among themselves).
+        let grouped = store.grouped();
+        let sorted = match opts.sorted {
+            Some(true) if !no_entries => {
+                return Err(Error::Invalid(format!(
+                    "{}: a sorted load cannot maintain secondary index or logical relationship entries (their keys are not in segment order); load unsorted",
+                    store.dbd.name
+                )));
+            }
+            Some(s) => s,
+            None => no_entries,
+        };
+        let mode = if sorted {
+            let codec = self.meta_codec(dx, None)?;
+            let db = self.db_at(dx);
+            let bls = if grouped { vec![] } else { vec![(0, Box::new(db.bulk_load_disjoint()?))] };
+            Mode::Sorted { bls, ts: db.next_version(), codec }
+        } else {
+            Mode::Txn(self.data_txn(dx)?)
+        };
+        Ok(Loader {
+            store: store.clone(),
+            rt,
+            chunk: opts.chunk.max(1),
+            stack: vec![],
+            last_ord: vec![],
+            mode,
+            n: 0,
+            keys: false,
+            out_keys: vec![],
+            nonplain: std::collections::BTreeSet::new(),
+            stats: LoadStats::default(),
+        })
+    }
+
+    /// Load the next `recs` (hierarchic sequence continues where the last chunk ended).
+    /// `metas` gives each record's version header (writer layout and variant) when the
+    /// store keeps headers.
+    pub fn load_chunk(&mut self, ld: &mut Loader, recs: Vec<(usize, Vec<u8>)>, metas: Option<Vec<oliviadb_core::meta::Meta>>) -> Result<()> {
+        let store = ld.store.clone();
+        let dx = store.db_ix;
+        ld.stats.peak_segments = ld.stats.peak_segments.max(recs.len());
+        ld.stats.chunks += 1;
         for (i, (seg, data)) in recs.into_iter().enumerate() {
             let sname =
                 store.dbd.segments.get(seg).map(|g| g.name.clone()).ok_or_else(|| Error::Invalid(format!("segment code {} not in the DBD", seg + 1)))?;
             let level = store.dbd.segments[seg].level as usize;
-            if stack.len() + 1 < level {
+            if ld.stack.len() + 1 < level {
                 return Err(Error::Invalid(format!("{sname} at level {level} out of hierarchic sequence")));
             }
-            stack.truncate(level - 1);
-            let parent = if level == 1 { store.prefix().to_vec() } else { stack[level - 2].clone() };
+            ld.stack.truncate(level - 1);
+            ld.last_ord.truncate(level);
+            let parent = if level == 1 { store.prefix().to_vec() } else { ld.stack[level - 2].clone() };
             if level > 1 && store.dbd.segments[seg].parent.is_some_and(|p| store.split_last_type(&parent) != Some(p)) {
                 return Err(Error::Invalid(format!("{sname} does not follow its parent segment type")));
             }
             let keybytes = store.key_of(seg, &data).to_vec();
             let kp = store.key_prefix(&parent, seg, &keybytes).map_err(Error::Invalid)?;
             let full = if store.schema.types[seg].ordinal {
-                let ord = ordinal_between(last_ord.get(&kp).map(|v| v.as_slice()), None);
-                last_ord.insert(kp.clone(), ord.clone());
+                while ld.last_ord.len() < level {
+                    ld.last_ord.push(HashMap::new());
+                }
+                let chains = &mut ld.last_ord[level - 1];
+                let ord = ordinal_between(chains.get(&kp).map(|v| v.as_slice()), None);
+                chains.insert(kp.clone(), ord.clone());
                 let mut f = kp;
                 f.extend_from_slice(&ord);
                 f.push(0);
                 f
             } else {
-                if txn.get(self.db_at(dx), &kp)?.is_some() {
+                if let Mode::Txn(txn) = &ld.mode
+                    && txn.get(self.db_at(dx), &kp)?.is_some()
+                {
                     return Err(Error::Invalid(format!("{sname} key appears twice")));
                 }
                 kp
             };
-            match metas.as_ref().and_then(|m| m.get(i)) {
-                Some(m) if store.meta => txn.put_stored(&full, &m.wrap(&data)),
-                _ => txn.put(&full, &data),
-            }
-            let lpk = |d: &str, g: &str, ck: &[u8]| self.lp_key(d, g, ck);
-            for (k, v) in store.index_writes(&full, None, Some(&data), rt.charset, &lpk).map_err(Error::Invalid)? {
-                match v {
-                    Some(v) => txn.put(&k, &v),
-                    None => txn.delete(&k),
+            let meta = metas.as_ref().and_then(|m| m.get(i)).filter(|_| store.meta);
+            let nonplain = !crate::store::is_plain_ascii_key(&keybytes);
+            match &mut ld.mode {
+                Mode::Txn(txn) => {
+                    match meta {
+                        Some(m) => txn.put_stored(&full, &m.wrap(&data)),
+                        None => txn.put(&full, &data),
+                    }
+                    if nonplain {
+                        txn.put(&store.nonplain_key(seg), &[1]);
+                    }
+                    let lpk = |d: &str, g: &str, ck: &[u8]| self.lp_key(d, g, ck);
+                    for (k, v) in store.index_writes(&full, None, Some(&data), ld.rt.charset, &lpk).map_err(Error::Invalid)? {
+                        match v {
+                            Some(v) => txn.put(&k, &v),
+                            None => txn.delete(&k),
+                        }
+                    }
+                }
+                Mode::Sorted { bls, ts, codec } => {
+                    if nonplain {
+                        ld.nonplain.insert(seg);
+                    }
+                    use oliviadb_core::meta::ValueCodec;
+                    let stored = match (meta, codec) {
+                        (Some(m), _) => m.wrap(&data),
+                        (None, Some(c)) if c.has_meta(&full) => c.writer_meta(&full).wrap(&data),
+                        _ => data,
+                    };
+                    let db = self.db_at(dx);
+                    let (phys, ns) = match db.stored_key(&full) {
+                        Some(k) => {
+                            let ns = u16::from_be_bytes([k[0], k[1]]);
+                            (Some(k), ns)
+                        }
+                        None => (None, u16::from_be_bytes([full[0], full[1]])),
+                    };
+                    let at = match bls.iter().position(|(n, _)| *n == ns) {
+                        Some(i) => i,
+                        None => {
+                            bls.push((ns, Box::new(db.bulk_load_disjoint()?)));
+                            bls.len() - 1
+                        }
+                    };
+                    let bl = &mut bls[at].1;
+                    bl.add(phys.as_deref().unwrap_or(&full), *ts, Some(&stored)).map_err(|e| match e {
+                        oliviadb_core::Error::Invalid(m) => Error::Invalid(format!(
+                            "{sname}: the input is not in key order or repeats a key, so it cannot be loaded sorted ({m}); load unsorted"
+                        )),
+                        e => Error::Engine(e),
+                    })?;
+                    ld.stats.peak_bytes = ld.stats.peak_bytes.max(bls[at].1.peak_buffered_bytes());
                 }
             }
-            if let Some(k) = keys.as_deref_mut() {
-                k.push(full.clone());
+            if ld.keys {
+                ld.out_keys.push(full.clone());
             }
-            stack.push(full);
-            n += 1;
-            if n.is_multiple_of(COMMIT_EVERY) {
+            ld.stack.push(full);
+            ld.n += 1;
+            if let Mode::Txn(txn) = &mut ld.mode
+                && ld.n.is_multiple_of(COMMIT_EVERY)
+            {
                 txn.commit(self.db_mut(dx))?;
             }
         }
-        txn.commit(self.db_mut(dx))?;
-        Ok(n)
+        Ok(())
+    }
+
+    /// End a load: commit what is buffered (or install the sorted tables); returns the
+    /// segment count.
+    pub fn finish_load(&mut self, mut ld: Loader) -> Result<u64> {
+        let dx = ld.store.db_ix;
+        match ld.mode {
+            Mode::Txn(mut txn) => {
+                txn.commit(self.db_mut(dx))?;
+            }
+            Mode::Sorted { bls, ts, .. } => {
+                let wm = self.db_at(dx).gc_watermark();
+                for (_, bl) in bls {
+                    self.db_mut(dx).finish_bulk_load(*bl, ts, wm)?;
+                }
+                if !ld.nonplain.is_empty() {
+                    let mut t = Txn::latest();
+                    for seg in &ld.nonplain {
+                        t.put(&ld.store.nonplain_key(*seg), &[1]);
+                    }
+                    t.commit(self.db_mut(dx))?;
+                }
+            }
+        }
+        ld.mode = Mode::Txn(Txn::latest());
+        Ok(ld.n)
     }
 
     /// Remove every segment of a database (and its index and relationship entries kept in

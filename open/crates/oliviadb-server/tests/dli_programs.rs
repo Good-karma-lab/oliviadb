@@ -18,11 +18,15 @@
 // socket: Unix only for now (Windows: TCP only, not yet covered here).
 #![cfg(unix)]
 
+#[path = "support/collector.rs"]
+mod collector;
+
 use oliviadb_core::Options;
 use oliviadb_core::vfs::OsVfs;
 use oliviadb_dli::System;
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::{Config, Memory};
+use oliviadb_observe::otlp::{Config as OtlpConfig, Otlp, Transport};
 use oliviadb_server::auth::{ApiKey, AuthConfig, Caller, sha256};
 use oliviadb_server::dli::{Dli, DliConfig};
 use oliviadb_server::dli_programs::{ProgramsConfig, op as dop};
@@ -66,6 +70,7 @@ fn tmp(tag: &str) -> PathBuf {
     std::fs::create_dir_all(d.join("library")).unwrap();
     std::fs::write(d.join("library/acctdb.dbd"), DBD).unwrap();
     std::fs::write(d.join("library/acctpsb.psb"), PSB).unwrap();
+    std::fs::write(d.join("library/loadpsb.psb"), PSB.replace("ACCTPSB", "LOADPSB").replace("PROCOPT=A", "PROCOPT=L")).unwrap();
     std::fs::write(d.join("library/readpsb.psb"), OTHER).unwrap();
     std::fs::write(d.join("view.psb"), VIEW).unwrap();
     d
@@ -77,8 +82,13 @@ fn identity(p: &str) -> Identity {
 
 /// The server on `d`: principal `batch` may schedule ACCTPSB, `viewer` reads the view.
 fn app(d: &Path, lock_timeout: Option<Duration>) -> Arc<App> {
+    app_pattern(d, lock_timeout, None)
+}
+
+/// [`app`] with `programs.pattern_bytes` set.
+fn app_pattern(d: &Path, lock_timeout: Option<Duration>, pattern_bytes: Option<usize>) -> Arc<App> {
     let mut grants = HashMap::new();
-    grants.insert("batch".to_string(), vec!["ACCTPSB".to_string()]);
+    grants.insert("batch".to_string(), vec!["ACCTPSB".to_string(), "LOADPSB".to_string()]);
     let cfg = DliConfig {
         store: d.join("system"),
         store_name: "dli/system".into(),
@@ -87,7 +97,7 @@ fn app(d: &Path, lock_timeout: Option<Duration>) -> Arc<App> {
         runtime: oliviadb_dli::Runtime::ASCII_BE,
         views: vec![("viewer".into(), d.join("view.psb"))],
         randomizers: vec![],
-        programs: Some(ProgramsConfig { unix: None, lock_timeout, grants }),
+        programs: Some(ProgramsConfig { unix: None, lock_timeout, grants, pattern_bytes, ..Default::default() }),
     };
     let dli = Dli::open(&cfg).unwrap();
     let mem = Arc::new(Memory::open(Config::new(d.join("mem"), oliviadb_testkit::key("master-4"))).unwrap());
@@ -135,6 +145,8 @@ struct Res {
     mask: Vec<u8>,
     areas: Vec<(u64, Vec<u8>)>,
 }
+
+type GroupMember<'a> = (&'a [u8; 4], &'a [&'a [u8]]);
 
 impl Client {
     fn tcp(a: std::net::SocketAddr, key: &str, session: &str) -> Client {
@@ -223,7 +235,11 @@ impl Client {
         }
         let (o, body) = self.ask(dop::DLI_CALL, &b);
         assert_eq!(o, dop::DLI_RESULT, "{}", String::from_utf8_lossy(&body));
-        let mut r = wire::Rd::new(&body);
+        Self::result(&body)
+    }
+
+    fn result(body: &[u8]) -> Res {
+        let mut r = wire::Rd::new(body);
         let rc = r.u32().unwrap() as i32;
         let abend = String::from_utf8(r.lp().unwrap().to_vec()).unwrap();
         let _used = r.varint().unwrap();
@@ -231,6 +247,44 @@ impl Client {
         let n = r.varint().unwrap();
         let areas = (0..n).map(|_| (r.varint().unwrap(), r.lp().unwrap().to_vec())).collect();
         Res { rc, abend, mask, areas }
+    }
+
+    fn group_body(p: u32, mask: &[u8], calls: &[GroupMember<'_>]) -> Vec<u8> {
+        let mut b = p.to_be_bytes().to_vec();
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&u16::MAX.to_be_bytes());
+        wire::put_lp(&mut b, mask);
+        wire::put_varint(&mut b, calls.len() as u64);
+        for (f, args) in calls {
+            b.extend_from_slice(*f);
+            wire::put_varint(&mut b, args.len() as u64);
+            for a in *args {
+                wire::put_lp(&mut b, a);
+            }
+        }
+        b
+    }
+
+    fn group(&mut self, p: u32, mask: &[u8], calls: &[GroupMember<'_>]) -> Vec<Res> {
+        let (o, b) = self.ask(dop::DLI_CALL_GROUP, &Self::group_body(p, mask, calls));
+        assert_eq!(o, dop::DLI_GROUP_RESULT, "{}", String::from_utf8_lossy(&b));
+        let mut r = wire::Rd::new(&b);
+        let got = (0..r.varint().unwrap()).map(|_| Self::result(r.lp().unwrap())).collect();
+        r.end().unwrap();
+        got
+    }
+
+    /// DLI_CALL_GROUP_SYNC (spec 3.7): the group's results and whether the commit point was made.
+    fn group_sync(&mut self, p: u32, mask: &[u8], calls: &[GroupMember<'_>], seq: u64) -> (Vec<Res>, u8) {
+        let mut b = Self::group_body(p, mask, calls);
+        b.extend_from_slice(&seq.to_be_bytes());
+        let (o, b) = self.ask(dop::DLI_CALL_GROUP_SYNC, &b);
+        assert_eq!(o, dop::DLI_GROUP_SYNC_RESULT, "{}", String::from_utf8_lossy(&b));
+        let mut r = wire::Rd::new(&b);
+        let got = (0..r.varint().unwrap()).map(|_| Self::result(r.lp().unwrap())).collect();
+        let committed = r.u8().unwrap();
+        r.end().unwrap();
+        (got, committed)
     }
 
     /// DLI_CALL_AHEAD (spec 3.6): the call's result and the results run ahead of it, each
@@ -265,6 +319,47 @@ impl Client {
             out.push(one(r.lp().unwrap()));
         }
         out
+    }
+
+    /// DLI_CALL_AHEAD with a call pattern after `ahead` (spec 3.6, Patterns): the opcode and body of the answer.
+    #[allow(clippy::too_many_arguments)]
+    fn call_pattern(&mut self, prog: u32, pcb: u16, func: &[u8; 4], mask: &[u8], areas: &[&[u8]], ahead: u16, pattern: &[u8]) -> (u8, Vec<u8>) {
+        let mut b = prog.to_be_bytes().to_vec();
+        b.extend_from_slice(&pcb.to_be_bytes());
+        b.extend_from_slice(func);
+        b.extend_from_slice(&0u64.to_be_bytes());
+        wire::put_lp(&mut b, mask);
+        wire::put_varint(&mut b, areas.len() as u64);
+        for a in areas {
+            wire::put_lp(&mut b, a);
+        }
+        b.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        b.extend_from_slice(&ahead.to_be_bytes());
+        b.push(1);
+        wire::put_lp(&mut b, pattern);
+        self.ask(dop::DLI_CALL_AHEAD, &b)
+    }
+
+    /// DLI_CALL_AHEAD with `ahead` 0xFFFF on a REPL (spec 3.6, "A read-ahead across a REPL"): the
+    /// call's return code and whether the server kept the read-ahead.
+    fn repl_keep(&mut self, prog: u32, pcb: u16, mask: &[u8], io: &[u8], served: u16) -> (i32, bool) {
+        let mut b = prog.to_be_bytes().to_vec();
+        b.extend_from_slice(&pcb.to_be_bytes());
+        b.extend_from_slice(b"REPL");
+        b.extend_from_slice(&0u64.to_be_bytes());
+        wire::put_lp(&mut b, mask);
+        wire::put_varint(&mut b, 1);
+        wire::put_lp(&mut b, io);
+        b.extend_from_slice(&served.to_be_bytes());
+        b.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        let (o, body) = self.ask(dop::DLI_CALL_AHEAD, &b);
+        assert_eq!(o, dop::DLI_RESULTS, "{}", String::from_utf8_lossy(&body));
+        let mut r = wire::Rd::new(&body);
+        let first = r.lp().unwrap().to_vec();
+        assert_eq!(r.varint().unwrap(), 0, "no results ahead");
+        let kept = r.u8().unwrap() == 1;
+        r.end().unwrap();
+        (wire::Rd::new(&first).u32().unwrap() as i32, kept)
     }
 
     fn settle(&mut self, prog: u32, served: u16) {
@@ -447,6 +542,75 @@ fn programs_run_through_the_server() {
     assert_eq!(c.end(p, 0, 0), 0);
     // The program is gone after its end.
     assert_eq!(c.refused(dop::DLI_END, &[0, 0, 0, p as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 404);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn retrieval_diagnostics_are_admin_only_and_do_not_return_data() {
+    // GU on an exact key uses one target segment (Application Programming APIs,
+    // "GU/GHU call", Usage); the diagnostic must not return that segment's I/O bytes.
+    let d = tmp("profile");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (endpoint, rx) = rt.block_on(collector::start(true));
+    let otlp =
+        Otlp::start(&OtlpConfig { transport: Some(Transport::Http), endpoint: Some(endpoint), metrics: false, ..OtlpConfig::default() }, "dli-test").unwrap();
+    let app = Arc::into_inner(app(&d, None)).unwrap_or_else(|| panic!("the app is not yet shared"));
+    let mut app = Arc::new(app.with_observability(&otlp));
+    let auth = &mut Arc::get_mut(&mut app).unwrap().auth;
+    for (token, principal) in [(b"fixture-batch-admin".as_slice(), "batch"), (b"fixture-view-admin".as_slice(), "viewer")] {
+        let mut identity = identity(principal);
+        identity.profiles.push(Profile::Admin);
+        auth.api_keys.push(ApiKey { id: None, expires_ms: None, sha256: sha256(token), identity, attrs: HashMap::new() });
+    }
+    let at = serve(app.clone(), None);
+    let mut reader = Client::tcp(at, "k-batch", "PROFILE-READER");
+    load(&mut reader, &[("A00001", "678")]);
+    let (scheduled, masks) = reader.schedule("ACCTPSB");
+    let explain_body = |p: u32, func: &[u8; 4], mask: &[u8]| {
+        let mut b = p.to_be_bytes().to_vec();
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(func);
+        b.extend_from_slice(&0u64.to_be_bytes());
+        wire::put_lp(&mut b, mask);
+        wire::put_varint(&mut b, 2);
+        wire::put_lp(&mut b, &[0; 16]);
+        wire::put_lp(&mut b, &q("A00001"));
+        b
+    };
+    assert_eq!(reader.refused(dop::DLI_EXPLAIN, &explain_body(scheduled, b"GU  ", &masks[1])), 403);
+    let mut admin = Client::tcp(at, "fixture-batch-admin", "PROFILE-ADMIN");
+    let (scheduled, masks) = admin.schedule("ACCTPSB");
+    assert_eq!(admin.refused(dop::DLI_EXPLAIN, &explain_body(scheduled, b"DLET", &masks[1])), 400);
+    let (opcode, b) = admin.ask(dop::DLI_EXPLAIN, &explain_body(scheduled, b"GU  ", &masks[1]));
+    assert_eq!(opcode, op::JSON);
+    let mut r = wire::Rd::new(&b);
+    assert_eq!(r.u16().unwrap(), 200);
+    let data: serde_json::Value = serde_json::from_slice(r.lp().unwrap()).unwrap();
+    assert_eq!(data["plan"], serde_json::json!({"path":["ACCT"], "access":"point", "index":"primary", "segments_visited":1}));
+    assert_eq!(data["abended"], false);
+    assert!(data["stats"]["reads"].as_u64().unwrap() >= 1);
+    let rendered = data.to_string();
+    assert!(!rendered.contains("A00001") && !rendered.contains("\"678\""));
+
+    let caller = app.auth.authenticate(Some("Token fixture-view-admin")).unwrap();
+    let (st, plan) = oliviadb_server::dli::handle(&app, &caller, "GET", "/v1/dli/ACCTDB/ACCT/A00001", &BTreeMap::from([("profile".into(), "explain".into())]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(plan["plan"], serde_json::json!({"path":"ACCTDB/ACCT", "access":"point", "index":"primary", "segments_visited":1}));
+    assert!(!plan.to_string().contains("A00001"));
+    // CHKP of a nonempty unit of work in one store uses group commit; end syncs inline.
+    update(&mut admin, scheduled, &masks[1], "A00001", "679");
+    assert_eq!(admin.call(scheduled, 0, b"CHKP", 1, &masks[0], &[b"CHKP0001"]).rc, 0);
+    assert_eq!(admin.end(scheduled, 0, 0), 0);
+    otlp.flush().unwrap();
+    let (traces, _) = collector::collected(&rx);
+    assert!(traces.iter().any(|span| span.name == "dli.explain"
+        && span.parent_span_id.is_empty()
+        && traces.iter().any(|child| child.parent_span_id == span.span_id && child.name == "storage.read")));
+    assert!(traces.iter().any(|s| s.name == "storage.group_commit_wait"));
+    assert!(!format!("{traces:?}").contains("A00001"));
+    drop((admin, reader));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -809,6 +973,124 @@ fn sql_reads_committed_versions_beside_programs() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A load-mode group still enforces the original insert ordering and stops at LB.
+#[test]
+fn grouped_load_returns_the_failing_member_and_does_not_run_the_rest() {
+    let d = tmp("group-load");
+    let a = serve(app(&d, None), None);
+    let mut c = Client::tcp(a, "k-batch", "S-LOAD");
+    let (p, masks) = c.schedule("LOADPSB");
+    let row: &[&[u8]] = &[b"0000011         ", b"ACCT     "];
+    let later: &[&[u8]] = &[b"0000033         ", b"ACCT     "];
+    let bad = Client::group_body(p, &masks[1], &[(b"ISRT", row), (b"SYNC", &[&[0; 16]])]);
+    assert_eq!(c.refused(dop::DLI_CALL_GROUP, &bad), 400);
+    let bad = Client::group_body(p, &masks[1], &[(b"ISRT", row), (b"ISRT", &[&vec![0; 1 << 19]])]);
+    assert_eq!(c.refused(dop::DLI_CALL_GROUP, &bad), 400);
+    let r = c.group(p, &masks[1], &[(b"ISRT", row), (b"ISRT", row), (b"ISRT", later)]);
+    assert_eq!(r.iter().map(|x| x.rc).collect::<Vec<_>>(), [0, rc(b"LB")]);
+    assert_eq!(&r[1].mask[10..12], b"LB");
+    c.end(p, 0, 0);
+    let (p, masks) = c.schedule("ACCTPSB");
+    assert_eq!(read(&mut c, p, &masks[1], "000001"), (0, "1".into()));
+    assert_eq!(read(&mut c, p, &masks[1], "000003").0, rc(b"GE"));
+    c.end(p, 0, 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The two calls run in order, not as a speculative read and not as a commit point.
+#[test]
+fn grouped_replace_and_delete_run_before_the_next_hold_without_releasing_update_locks() {
+    let d = tmp("group-update");
+    let app = app(&d, None);
+    let a = serve(app.clone(), None);
+    let (mut c, ready) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-GROUP", &[("dli_call_group", "1")]);
+    assert_eq!(ready.get("dli_call_group").map(String::as_str), Some("1"));
+    load(&mut c, &[("000001", "1"), ("000003", "3"), ("000005", "5")]);
+    let (p, m) = c.schedule("ACCTPSB");
+    let next: &[&[u8]] = &[&[0; 16], b"ACCT     "];
+    let repl: &[&[u8]] = &[b"0000019         "];
+    let failed = c.group(p, &m[1], &[(b"REPL", repl), (b"GHN ", next)]);
+    assert_eq!(failed.iter().map(|x| x.rc).collect::<Vec<_>>(), [rc(b"DJ")]);
+    let held = c.call(p, 1, b"GHN ", 0, &m[1], next);
+    assert_eq!(&held.areas[0].1[..6], b"000001");
+    let replaced = c.group(p, &held.mask, &[(b"REPL", repl), (b"GHN ", next)]);
+    assert_eq!(replaced.iter().map(|x| x.rc).collect::<Vec<_>>(), [0, 0]);
+    assert_eq!(&replaced[1].areas[0].1[..6], b"000003");
+    let deleted = c.group(p, &replaced[1].mask, &[(b"DLET", &[&replaced[1].areas[0].1]), (b"GHN ", next)]);
+    assert_eq!(deleted.iter().map(|x| x.rc).collect::<Vec<_>>(), [0, 0]);
+    assert_eq!(&deleted[1].areas[0].1[..6], b"000005");
+    let before = waits(&app);
+    let reader = answer(move || {
+        let mut other = Client::tcp(a, "k-batch", "S-GROUP-OTHER");
+        let (p, m) = other.schedule("ACCTPSB");
+        let updated = read(&mut other, p, &m[1], "000001");
+        let deleted = read(&mut other, p, &m[1], "000003");
+        (updated, deleted)
+    });
+    until_waits(&app, before + 1);
+    assert!(matches!(reader.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    c.end(p, 0, 0);
+    let (updated, deleted) = reader.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(updated, (0, "9".into()));
+    assert_eq!(deleted.0, rc(b"GE"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A group closed by a commit point (spec/dli-programs.md 3.7): the same statuses and data as
+/// the separate calls and the sync point, in one request. The expected values are the
+/// documented ones: a REPL without a get hold is status DJ (Messages and Codes, Volume 4,
+/// GC19-4243-03, "DJ"), a commit point releases the program's locks and makes its changes
+/// visible to other programs, and DLI_OUTCOME says the commit point committed.
+#[test]
+fn a_group_closed_by_a_commit_point_commits_only_when_every_member_was_blank() {
+    let d = tmp("group-sync");
+    let app = app(&d, None);
+    let a = serve(app.clone(), None);
+    let (mut c, ready) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-GSYNC", &[("dli_call_group", "2")]);
+    assert_eq!(ready.get("dli_call_group").map(String::as_str), Some("2"));
+    let (_, ready1) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-GSYNC1", &[("dli_call_group", "1")]);
+    assert_eq!(ready1.get("dli_call_group").map(String::as_str), Some("1"), "the version asked for is the one offered");
+    load(&mut c, &[("000001", "1"), ("000003", "3")]);
+    let (p, m) = c.schedule("ACCTPSB");
+    // A replacement and its commit point in one request.
+    let held = c.call(p, 1, b"GHU ", 0, &m[1], &[&[0u8; 16], &q("000001")]);
+    assert_eq!(held.rc, 0);
+    let repl: &[&[u8]] = &[b"0000019         "];
+    let (r, committed) = c.group_sync(p, &held.mask, &[(b"REPL", repl)], 1);
+    assert_eq!((r.iter().map(|x| x.rc).collect::<Vec<_>>(), committed), (vec![0], 1));
+    assert_eq!(c.outcome(1), 1, "the commit point committed");
+    // Another program reads it at once: the locks are gone and the change is committed.
+    let mut other = Client::tcp(a, "k-batch", "S-GSYNC-OTHER");
+    let (po, mo) = other.schedule("ACCTPSB");
+    assert_eq!(read(&mut other, po, &mo[1], "000001"), (0, "9".into()));
+    // A member that ends with a nonblank status stops the group: nothing is committed.
+    let (r, committed) = c.group_sync(p, &r[0].mask, &[(b"REPL", &[b"0000039         "])], 2);
+    assert_eq!((r.iter().map(|x| x.rc).collect::<Vec<_>>(), committed), (vec![rc(b"DJ")], 0));
+    assert_eq!(c.outcome(2), 0, "no commit point was made");
+    // Inserts and their commit point; the second fails (a duplicate): the first stays in the
+    // unit of work, uncommitted, and the program decides.
+    let row: &[&[u8]] = &[b"0000051         ", b"ACCT     "];
+    let dup: &[&[u8]] = &[b"0000011         ", b"ACCT     "];
+    let (r, committed) = c.group_sync(p, &r[0].mask, &[(b"ISRT", row), (b"ISRT", dup)], 3);
+    assert_eq!((r.iter().map(|x| x.rc).collect::<Vec<_>>(), committed), (vec![0, rc(b"II")], 0));
+    // (Another program would wait for the uncommitted insert: program isolation.)
+    assert_eq!(c.end(p, 1, 0), 0, "the program backs out");
+    assert_eq!(read(&mut other, po, &mo[1], "000005").0, rc(b"GE"), "never committed");
+    let (p, m) = c.schedule("ACCTPSB");
+    let (r, committed) = c.group_sync(p, &m[1], &[(b"ISRT", row)], 4);
+    assert_eq!((r.iter().map(|x| x.rc).collect::<Vec<_>>(), committed), (vec![0], 1));
+    assert_eq!(read(&mut other, po, &mo[1], "000005"), (0, "1".into()));
+    // The shapes and the number are checked before anything runs.
+    let bad = Client::group_body(p, &m[1], &[(b"REPL", repl), (b"GHN ", &[&[0; 16], b"ACCT     "])]);
+    let mut with_seq = bad.clone();
+    with_seq.extend_from_slice(&5u64.to_be_bytes());
+    assert_eq!(c.refused(dop::DLI_CALL_GROUP_SYNC, &with_seq), 400);
+    let mut zero = Client::group_body(p, &m[1], &[(b"ISRT", row)]);
+    zero.extend_from_slice(&0u64.to_be_bytes());
+    assert_eq!(c.refused(dop::DLI_CALL_GROUP_SYNC, &zero), 400);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// GN through DLI_CALL_AHEAD (spec/dli-programs.md 3.6). Offered in READY when HELLO asks
 /// for it; the results are the roots in key sequence and GB after the last (Application
 /// Programming APIs, SC19-3647-04, "GN/GHN call", PDF p.29; Messages and Codes, Volume 4,
@@ -823,7 +1105,7 @@ fn gn_read_ahead_frames() {
     let (_, ready) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-AHEAD0", &[]);
     assert!(!ready.contains_key("dli_read_ahead"), "not offered unless asked for");
     let (mut c, ready) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-AHEAD", &[("dli_read_ahead", "8")]);
-    assert_eq!(ready.get("dli_read_ahead").map(String::as_str), Some("64"));
+    assert_eq!(ready.get("dli_read_ahead").map(String::as_str), Some(oliviadb_dli_serve::MAX_READ_AHEAD.to_string().as_str()));
     let keys = ["000001", "000003", "000005", "000007", "000009"];
     load(&mut c, &keys.iter().map(|k| (*k, "1")).collect::<Vec<_>>());
     let gb = rc(b"GB");
@@ -846,8 +1128,8 @@ fn gn_read_ahead_frames() {
     assert_eq!(got, want);
     // From 000001 the GN gets 000003 and four results ahead (000005, 000007, 000009, GB).
     // Given two of them: DLI_SETTLE, then a DLI_CALL gets 000009.
-    let r = c.call_ahead(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &q("000001")], 0xFFFF, 8);
-    assert_eq!(r.len(), 1, "GU is not run ahead");
+    let r = c.call_ahead(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &q("000001")], 0xFFFF, 0);
+    assert_eq!(r.len(), 1, "no read-ahead asked for");
     let r = c.call_ahead(p, 1, b"GN  ", &masks[1], &[&[0u8; 16], ssa], 0xFFFF, 8);
     assert_eq!(r.len(), 5);
     c.settle(p, 2);
@@ -1008,4 +1290,187 @@ fn retrieval_that_waits(ahead: bool) {
     assert_eq!(read(&mut c2, p2, &m2[1], "A00002"), (0, "200".into()));
     assert_eq!(c2.end(p2, 0, 0), 0);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A REPL of the segment a hold walk's last given result returned, sent with `ahead` 0xFFFF
+/// (spec/dli-programs.md 3.6, "A read-ahead across a REPL"): the server carries the
+/// read-ahead on, answers the REPL's own status, and the program's next GHNs are the results
+/// already read, with the REPL in effect for the segment it replaced (IMS 15 Application
+/// Programming APIs, "REPL call": a get hold call first; "GN/GHN call": the sequence).
+#[test]
+fn a_repl_keeps_the_read_ahead_of_a_hold_walk() {
+    let d = tmp("keep");
+    let app = app(&d, None);
+    let a = serve(app.clone(), None);
+    let (mut c, _) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-KEEP", &[("dli_read_ahead", "64")]);
+    let keys = ["000001", "000003", "000005", "000007", "000009"];
+    load(&mut c, &keys.iter().map(|k| (*k, "1")).collect::<Vec<_>>());
+    let mut ctl = Client::tcp(a, "k-batch", "S-KEEP");
+    ctl.watch();
+    let (p, masks) = c.schedule("ACCTPSB");
+    let ssa: &[u8] = b"ACCT     ";
+    // 000001 and 000003 .. 000009, GB ahead; the program was given 000003 and 000005.
+    let r = c.call_ahead(p, 1, b"GHN ", &masks[1], &[&[0u8; 16], ssa], 0xFFFF, 64);
+    assert_eq!(r.len(), 6);
+    let mut io = r[2].1.clone();
+    assert_eq!(&io[..6], b"000005");
+    io[6] = b'9';
+    let (rc0, kept) = c.repl_keep(p, 1, &masks[1], &io, 2);
+    assert_eq!((rc0, kept), (0, true));
+    // Another REPL, of 000007 after one more result given.
+    let mut io = r[3].1.clone();
+    io[6] = b'8';
+    assert_eq!(c.repl_keep(p, 1, &masks[1], &io, 3), (0, true));
+    // The program makes another call: GHN is the next after 000007: 000009.
+    let n = c.call_ahead(p, 1, b"GHN ", &masks[1], &[&[0u8; 16], ssa], 3, 0);
+    assert_eq!((n[0].0, &n[0].1[..6]), (0, &b"000009"[..]));
+    assert_eq!(c.end(p, 0, 0), 0);
+    // Committed: both replaced segments have their new data.
+    let mut v = Client::tcp(a, "k-batch", "S-KEEP-V");
+    let (pv, mv) = v.schedule("ACCTPSB");
+    assert_eq!(read(&mut v, pv, &mv[1], "000005"), (0, "9".to_string()));
+    assert_eq!(read(&mut v, pv, &mv[1], "000007"), (0, "8".to_string()));
+    assert_eq!(v.end(pv, 0, 0), 0);
+    drop(ctl);
+}
+
+/// CPU time of this thread and of the process, in nanoseconds.
+fn cpu_ns() -> (u64, u64) {
+    let get = |clock| {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid timespec the call fills.
+        unsafe { libc::clock_gettime(clock, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    };
+    (get(libc::CLOCK_THREAD_CPUTIME_ID), get(libc::CLOCK_PROCESS_CPUTIME_ID))
+}
+
+/// The bench's batch-update through the server's frames, to see what a warm update costs the
+/// server beyond the engine: GHN walks run ahead, each REPL a DLI_CALL_AHEAD with the count of
+/// results given, a commit point every 100. Prints the process's CPU minus the client thread's,
+/// per update (the server's runtime and engine; plain TCP, no TLS). For profiling:
+/// `BATCH_ACCTS=30000 BATCH_PASSES=4 cargo test --release -p oliviadb-server --test dli_programs
+/// batch_update_server_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "profiling: BATCH_ACCTS, BATCH_PASSES; prints"]
+fn batch_update_server_cost() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, passes) = (env("BATCH_ACCTS", 30000), env("BATCH_PASSES", 4));
+    let d = tmp("batchcost");
+    let app = app(&d, None);
+    let a = serve(app.clone(), None);
+    let (mut c, _) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-COST", &[("dli_read_ahead", "99")]);
+    let keys: Vec<String> = (0..n).map(|i| format!("{:06}", i * 2 + 1)).collect();
+    for ch in keys.chunks(5000) {
+        load(&mut c, &ch.iter().map(|k| (k.as_str(), "1")).collect::<Vec<_>>());
+    }
+    // The read-ahead runs only while the session has a control connection that watches.
+    let mut ctl = Client::tcp(a, "k-batch", "S-COST");
+    ctl.watch();
+    let ssa: &[u8] = b"ACCT     ";
+    let mut seq = 0u64;
+    for pass in 0..passes {
+        let (p, masks) = c.schedule("ACCTPSB");
+        let (t0, p0) = cpu_ns();
+        let w0 = Instant::now();
+        let mut done = 0usize;
+        let mut buf: Vec<(i32, Vec<u8>)> = vec![];
+        let mut given = 0usize;
+        let mut from: Option<String> = None;
+        while done < n {
+            if given >= buf.len() {
+                buf = match &from {
+                    None => c.call_ahead(p, 1, b"GHN ", &masks[1], &[&[0u8; 16], ssa], 0xFFFF, 99),
+                    Some(k) => {
+                        let r = c.call(p, 1, b"GU  ", 0, &masks[1], &[&[0u8; 16], &q(k)]);
+                        assert_eq!(r.rc, 0);
+                        c.call_ahead(p, 1, b"GHN ", &masks[1], &[&[0u8; 16], ssa], 0xFFFF, 99)
+                    }
+                };
+                given = 0;
+                from = None;
+            }
+            let (rc0, io) = &buf[given];
+            if *rc0 != 0 {
+                break;
+            }
+            given += 1;
+            let mut io = io.clone();
+            io[6] = b'0' + (done % 10) as u8;
+            let (r, _) = c.repl_keep(p, 1, &masks[1], &io, (given - 1) as u16);
+            assert_eq!(r, 0);
+            done += 1;
+            if done.is_multiple_of(100) {
+                seq += 1;
+                assert_eq!(c.end(p, 2, seq), 0);
+                from = Some(String::from_utf8_lossy(&io[..6]).to_string());
+                buf.clear();
+            }
+        }
+        let (t1, p1) = cpu_ns();
+        let us = |x: u64| x as f64 / 1000.0 / done as f64;
+        eprintln!(
+            "pass {pass}: {done} updates, {:.1} us wall, client thread {:.1} us, server (process minus client) {:.1} us CPU per update",
+            w0.elapsed().as_micros() as f64 / done as f64,
+            us(t1 - t0),
+            us((p1 - p0).saturating_sub(t1 - t0))
+        );
+        assert_eq!(c.end(p, 0, 0), 0);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A call pattern (spec 3.6, Patterns): offered in READY when asked for and not switched off
+/// (`programs.pattern_bytes` 0), run after a call, and a malformed one refused. The results
+/// are those of the same calls made one by one.
+#[test]
+fn call_pattern_frames() {
+    use oliviadb_dli::pattern::{Call, Pattern, Step};
+    let d = tmp("pattern-wire");
+    let off = tmp("pattern-wire-off");
+    let app_off = app_pattern(&off, None, Some(0));
+    let a_off = serve(app_off, None);
+    let (_, ready) =
+        Client::start_with(Box::new(std::net::TcpStream::connect(a_off).unwrap()), "k-batch", "S-PAT0", &[("dli_read_ahead", "8"), ("dli_pattern", "1")]);
+    assert!(!ready.contains_key("dli_pattern"), "pattern_bytes 0: not offered");
+    let app = app(&d, None);
+    let a = serve(app.clone(), None);
+    let (_, ready) = Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-PAT1", &[("dli_read_ahead", "8")]);
+    assert!(!ready.contains_key("dli_pattern"), "not offered unless asked for");
+    let (mut c, ready) =
+        Client::start_with(Box::new(std::net::TcpStream::connect(a).unwrap()), "k-batch", "S-PAT", &[("dli_read_ahead", "8"), ("dli_pattern", "1")]);
+    assert_eq!(ready.get("dli_pattern").map(String::as_str), Some("1"));
+    let keys = ["000001", "000003", "000005", "000007", "000009"];
+    load(&mut c, &keys.iter().map(|k| (*k, "1")).collect::<Vec<_>>());
+    let (p, masks) = c.schedule("ACCTPSB");
+    let mut w = Client::tcp(a, "k-batch", "S-PAT");
+    w.watch();
+    let step =
+        |f: &[u8; 4], ssas: &[&[u8]], repeat| Step { call: Call { func: *f, io_len: 16, ssas: ssas.iter().map(|s| s.to_vec()).collect() }, repeat, times: 0 };
+    let gn: &[u8] = b"ACCT     ";
+    let pt = Pattern { steps: vec![step(b"GU  ", &[&q("000001")], false), step(b"GN  ", &[gn], true)], cycle: false };
+    let gu = q("000001");
+    let (o, body) = c.call_pattern(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &gu], 8, &pt.encode());
+    assert_eq!(o, dop::DLI_RESULTS, "{}", String::from_utf8_lossy(&body));
+    let mut r = wire::Rd::new(&body);
+    r.lp().unwrap();
+    let n = r.varint().unwrap();
+    // 000003, 000005, 000007, 000009 and GB: the GNs the program makes next.
+    assert_eq!(n, 5);
+    c.settle(p, 0);
+    let n1 = c.call(p, 1, b"GN  ", 0, &masks[1], &[&[0u8; 16], gn]);
+    assert_eq!((n1.rc, &n1.areas[0].1[..6]), (0, &b"000003"[..]));
+    // A pattern with a step that holds is not run, and a malformed one is refused.
+    let hold = Pattern { steps: vec![step(b"GU  ", &[&gu], false), step(b"GHN ", &[gn], true)], cycle: false };
+    let c0 = c.call_ahead(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &gu], 0xFFFF, 0);
+    assert_eq!(c0.len(), 1);
+    let (o, body) = c.call_pattern(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &gu], 8, &hold.encode());
+    assert_eq!(o, dop::DLI_RESULTS);
+    let mut r = wire::Rd::new(&body);
+    r.lp().unwrap();
+    assert_eq!(r.varint().unwrap(), 0, "a step that holds is not run ahead");
+    let (o, _) = c.call_pattern(p, 1, b"GU  ", &masks[1], &[&[0u8; 16], &gu], 8, &[7, 7, 7]);
+    assert_ne!(o, dop::DLI_RESULTS, "a malformed pattern is refused");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&off);
 }

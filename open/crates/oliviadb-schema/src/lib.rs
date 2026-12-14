@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! OliviaDB schemas and access profiles (`spec/schema.md`).
 //!
 //! * [`ir`]: the intermediate representation every input produces and every consumer
@@ -21,6 +23,7 @@ pub mod fmt;
 pub mod guard;
 pub mod ir;
 pub mod lex;
+pub mod lint;
 pub mod parse;
 pub mod path;
 pub mod plan;

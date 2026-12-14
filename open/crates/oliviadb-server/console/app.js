@@ -27,14 +27,30 @@ async function get(url) {
 
 // ---- catalog -----------------------------------------------------------------------
 
+// The native aggregates of the catalog, read through /v1/aggregates (the others through /v1/path).
+let nativeRoots = new Set();
+// Child type names by `Aggregate/Type` of the parent, from the catalog.
+let nativeKids = {};
+
 async function loadCatalog() {
   const box = $("catalog");
   try {
     const c = await get("/v1/data/catalog");
     box.replaceChildren();
     const cols = c.collections || [];
-    if (!cols.length) { box.append(el("span", { class: "muted" }, "No operational data for this key.")); return; }
+    const aggs = c.aggregates || [];
+    nativeRoots = new Set(aggs.map((a) => a.name));
+    nativeKids = {};
+    for (const a of aggs) for (const t of a.types || []) if (t.parent) (nativeKids[`${a.name}/${t.parent}`] ||= []).push(t.name);
+    if (!cols.length && !aggs.length) { box.append(el("span", { class: "muted" }, "No data for this key.")); return; }
     const ul = el("ul", { class: "links" });
+    // Native aggregates (a schema's own): the roots are listed with the key's profile; the
+    // child types are reached by browsing a node.
+    for (const a of aggs) {
+      const types = el("ul");
+      for (const t of a.types || []) if (t.parent) types.append(el("li", {}, el("span", { class: "muted" }, t.name)));
+      ul.append(el("li", {}, link(a.name, a.name), types));
+    }
     for (const col of cols) {
       const types = el("ul");
       for (const t of col.types || []) {
@@ -77,7 +93,15 @@ async function read(path, page) {
   const full = path + "?" + q.toString();
   crumbs(path);
   try {
-    const r = await get("/v1/path?p=" + encodeURIComponent(full));
+    let r;
+    if (nativeRoots.has(path.split("/")[0])) {
+      if (asof !== null) throw new Error("as of is not available for native aggregates here; untick Latest");
+      const nq = new URLSearchParams({ limit: "50" });
+      if (page) nq.set("after", page);
+      r = await get("/v1/aggregates/" + path + "?" + nq.toString());
+    } else {
+      r = await get("/v1/path?p=" + encodeURIComponent(full));
+    }
     render(path, r, !!page);
   } catch (e) {
     showError(e.message);
@@ -102,6 +126,11 @@ function fieldNames(nodes) {
 }
 
 function render(path, r, append) {
+  // A native node (`fields`, `type`; its child listings are the catalog's child types) shows as the
+  // other nodes do; a native listing (`nodes`, `next`) is already in the listing form.
+  if (!Array.isArray(r.nodes) && !r.node && r.fields && r.type) {
+    r = { version: r.version, node: { type: r.type, fields: r.fields }, children: nativeKids[`${path.split("/")[0]}/${r.type}`] || [] };
+  }
   const box = $("result");
   const meta = el("div", { class: "meta" }, `version ${r.version ?? "?"}` + (asOfMillis() !== null ? ` · as of ${new Date(asOfMillis()).toISOString()}` : " · latest"));
   if (Array.isArray(r.nodes)) {

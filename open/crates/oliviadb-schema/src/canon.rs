@@ -99,6 +99,10 @@ fn field_json(f: &Field) -> Json {
     put(&mut o, "number", Json::Int(f.number as i64));
     put(&mut o, "name", s(&f.name));
     put(&mut o, "type", type_json(&f.ty));
+    put_true(&mut o, "optional", f.optional);
+    if let Some(b) = &f.backfill {
+        put(&mut o, "backfill", s(b));
+    }
     put_str(&mut o, "pii", &f.pii);
     put_str(&mut o, "label", &f.label);
     put_str(&mut o, "description", &f.description);
@@ -161,6 +165,9 @@ fn node_json(n: &NodeType) -> Json {
     }
     if let Some(c) = n.code {
         put(&mut o, "code", Json::Int(c as i64));
+    }
+    if let Some(g) = &n.group {
+        put(&mut o, "group", Json::Str(g.clone()));
     }
     if let Some(i) = &n.ims {
         put(&mut o, "ims", i.clone());
@@ -511,7 +518,9 @@ fn field_from(v: &Json, at: &str) -> Res<Field> {
     let number = u32::try_from(r.uint("number")?).map_err(|_| format!("{at}.number: too large"))?;
     let name = r.str("name")?;
     let ty = type_from(r.req("type")?, &format!("{at}.type"))?;
-    let f = Field { number, name, ty, pii: r.ostr("pii")?, label: r.ostr("label")?, description: r.ostr("description")?, ims: r.ims() };
+    let optional = r.flag("optional")?;
+    let backfill = r.ostr("backfill")?;
+    let f = Field { number, name, ty, optional, backfill, pii: r.ostr("pii")?, label: r.ostr("label")?, description: r.ostr("description")?, ims: r.ims() };
     r.done()?;
     Ok(f)
 }
@@ -580,6 +589,7 @@ fn node_from(v: &Json, at: &str) -> Res<NodeType> {
         None => None,
         Some(c) => Some(u16::try_from(c).map_err(|_| format!("{at}.code: {c} out of range"))?),
     };
+    n.group = r.ostr("group")?;
     n.ims = r.ims();
     r.done()?;
     Ok(n)

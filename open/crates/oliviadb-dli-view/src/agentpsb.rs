@@ -67,15 +67,30 @@ impl AgentPsb {
             if !cont {
                 in_ext = op_of(line).is_some_and(|o| EXT.contains(&o.as_str()));
             }
-            let target = if in_ext { &mut ext_src } else { &mut psb_src };
+            // Each source gets a blank line for the other's lines, so that the line numbers
+            // of both are those of the file.
+            let (target, other) = if in_ext { (&mut ext_src, &mut psb_src) } else { (&mut psb_src, &mut ext_src) };
             target.push_str(line);
             target.push('\n');
+            other.push('\n');
             cont = !line.starts_with('*') && line.chars().nth(71).is_some_and(|c| c != ' ');
         }
         let psb = Psb::parse(&psb_src).map_err(|e| e.to_string())?;
         let mut a = AgentPsb { psb, rows: vec![], masks: vec![], pdata: vec![] };
         for s in statements(&ext_src).map_err(|e| e.to_string())? {
-            let err = |m: &str| format!("agent PSB line {}: {} {m}", s.line, s.op);
+            let psb_name = a.psb.name.clone();
+            let err = |m: &str| format!("PSB {psb_name} (line {}): {}: {m}", s.line, s.op);
+            let known: &[&str] = match s.op.as_str() {
+                "ROWS" => &["DBDNAME", "ALL", "SEGMENT", "FIELD", "OP", "VALUE"],
+                "MASK" => &["DBDNAME", "SEGMENT", "FIELD", "HOW"],
+                _ => &["DBDNAME"],
+            };
+            if let Some(k) = s.operands.iter().find_map(|(k, _)| k.as_deref().filter(|k| !known.contains(k))) {
+                return Err(err(&format!("unknown operand {k} (known: {})", known.join(", "))));
+            }
+            if let Some((None, _)) = s.operands.iter().find(|(k, _)| k.is_none()) {
+                return Err(err("positional operands are not accepted; write KEYWORD=value"));
+            }
             let dbd = s.word("DBDNAME").ok_or_else(|| err("DBDNAME= missing"))?.to_string();
             match s.op.as_str() {
                 "ROWS" => {

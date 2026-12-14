@@ -1,0 +1,18 @@
+[package]
+name = "oliviadb-observe"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB request tracing and profiling primitives"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+otlp = ["dep:opentelemetry-otlp", "dep:tokio", "dep:tonic"]
+
+[dependencies]
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "grpc-tonic", "http-proto", "reqwest-blocking-client", "reqwest-rustls", "tls-ring", "tls-roots"] }
+tokio = { version = "1.54", optional = true, features = ["rt-multi-thread", "net", "time"] }
+tonic = { version = "0.14", optional = true, default-features = false }

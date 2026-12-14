@@ -22,10 +22,17 @@
 //! results carry no `resultType`, `ttlMs` or `cacheScope` (removed from the result); there is no
 //! `server/discover` (answered "Method not found" here) and no `subscriptions/listen`;
 //! `input_required` results (multi round-trip requests, a 2026-07-28 feature) do not exist, so a
-//! tool that needs one answers a tool error that says which revision serves it. Nothing is
+//! tool that needs one answers a tool error that says which revision serves it, except
+//! `memory_erase_subject`: its first call answers a result with `structuredContent`
+//! `{status: "confirmation_required", request_state, confirm_with}` (nothing erased, no elicitation,
+//! which these revisions' clients may lack), and the same call with the arguments `request_state`
+//! and `confirm: true` erases once another admin principal confirmed at `confirm_with`. Nothing is
 //! returned that the revision's client could not read: each field kept is part of both revisions.
 
 use super::*;
+
+/// The tool whose confirmation the adapter carries as tool arguments (`request_state`, `confirm`).
+const CONFIRMED_TOOL: &str = "memory_erase_subject";
 
 /// The revisions served through the adapter, oldest first.
 pub const LEGACY_PROTOCOLS: [&str; 2] = ["2025-06-18", "2025-11-25"];
@@ -44,6 +51,20 @@ pub fn negotiate(requested: &str) -> &'static str {
 }
 
 impl Server {
+    /// [`Server::handle_legacy`] returning pre-encoded JSON-RPC bytes, serializing host tool
+    /// payloads once.
+    pub fn handle_legacy_bytes(&self, msg: &Value, version: &str) -> Vec<EncodedMessage> {
+        if let Some(params) = msg.get("params")
+            && params.is_object()
+            && params.get("_meta").is_none_or(|m| m.is_object())
+            && s(params, "name") != Some(CONFIRMED_TOOL)
+            && let Some(m) = self.try_handle_host_call_bytes(msg, true)
+        {
+            return vec![m];
+        }
+        self.handle_legacy(msg, version).iter().map(encode_message).collect()
+    }
+
     /// Handle one message of a client that negotiated (or sends the header of) the earlier
     /// revision `version`: the messages to send, as [`Server::handle`].
     pub fn handle_legacy(&self, msg: &Value, version: &str) -> Vec<Value> {
@@ -83,9 +104,38 @@ impl Server {
             }
             _ => {}
         }
+        // The erasure's confirmation without a round trip: the first call answers
+        // `confirmation_required` with a `request_state`, and the same call repeated with that
+        // `request_state` and `confirm: true` erases once another admin confirmed it.
+        if method == "tools/call" && s(&inner["params"], "name") == Some(CONFIRMED_TOOL) {
+            let args = inner["params"].get_mut("arguments").and_then(|a| a.as_object_mut());
+            if let Some(args) = args {
+                let state = args.remove("request_state");
+                let confirm = args.remove("confirm");
+                if let Some(state) = state {
+                    if confirm != Some(json!(true)) {
+                        return vec![ok(
+                            &id,
+                            json!({"content": [{"type": "text", "text": "confirm: true is needed with request_state: it says you are repeating the request once the confirmation was completed"}], "isError": true}),
+                        )];
+                    }
+                    inner["params"]["requestState"] = state;
+                }
+            }
+        }
         let mut out = self.handle(&inner);
         for m in out.iter_mut() {
             let Some(r) = m.get_mut("result").and_then(|r| r.as_object_mut()) else { continue };
+            if r.get("resultType").and_then(|t| t.as_str()) == Some("input_required") && s(&inner["params"], "name") == Some(CONFIRMED_TOOL) {
+                let url = r["inputRequests"]["confirm"]["params"]["url"].clone();
+                let state = r["requestState"].clone();
+                let message = format!(
+                    "Nothing is erased yet. Another operator with the admin profile confirms the erasure at confirm_with; then call {CONFIRMED_TOOL} again with the same arguments, request_state and confirm: true."
+                );
+                m["result"] = json!({"content": [{"type": "text", "text": message}], "isError": false,
+                    "structuredContent": {"status": "confirmation_required", "request_state": state, "confirm_with": url, "message": message}});
+                continue;
+            }
             if r.get("resultType").and_then(|t| t.as_str()) == Some("input_required") {
                 let name = s(&inner["params"], "name").unwrap_or("this tool");
                 m["result"] = json!({"content": [{"type": "text", "text": format!(

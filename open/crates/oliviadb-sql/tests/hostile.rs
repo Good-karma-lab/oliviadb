@@ -125,3 +125,51 @@ fn connections_over_the_limit_are_refused_with_53300() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// With a certificate configured, TLS is required by default (`require_tls`, issue 147): a
+/// plaintext startup (libpq `sslmode=disable`, or a stripped negotiation) is refused with
+/// FATAL 28000 before any authentication exchange, and `"require_tls": false` is the
+/// documented way to admit plaintext beside TLS. The SSLRequest is still answered `S`.
+/// Expected codes: PostgreSQL 16 documentation, Appendix A, 28000
+/// invalid_authorization_specification; the answer to SSLRequest is "Frontend/Backend
+/// Protocol", 53.2.10 "SSL Session Encryption" (`S`).
+#[test]
+fn plaintext_is_refused_when_tls_is_configured() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let tls = serde_json::json!({"cert": "cert.pem", "key": "key.pem"});
+    let write = |tag: &str, extra: serde_json::Value| -> String {
+        let d = dir(tag);
+        std::fs::write(d.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        let mut cfg = serde_json::json!({"replica": "replica", "library": "library", "users": [], "tls": tls});
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        std::fs::write(d.join("sql.json"), cfg.to_string()).unwrap();
+        let (s, _) = oliviadb_sql::server::from_config(&d.join("sql.json"), oliviadb_sql::server::single()).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || Arc::new(s).serve(l));
+        addr
+    };
+    // Default: required.
+    let addr = write("tls-default", serde_json::json!({}));
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.write_all(&startup("nobody")).unwrap();
+    let got = until_closed(&mut c, Duration::from_secs(10));
+    assert_eq!(got.first(), Some(&b'E'), "{got:?}");
+    assert!(got.windows(5).any(|w| w == b"28000"), "{}", String::from_utf8_lossy(&got));
+    // The negotiation itself is accepted.
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).unwrap();
+    let mut b = [0u8; 1];
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(b[0], b'S');
+    // Switched off: plaintext goes on to the SASL exchange.
+    let addr = write("tls-off", serde_json::json!({"require_tls": false}));
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.write_all(&startup("nobody")).unwrap();
+    let mut b = [0u8; 1];
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(b[0], b'R');
+}

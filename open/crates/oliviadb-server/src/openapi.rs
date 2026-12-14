@@ -36,6 +36,9 @@ pub const TOOL_ROUTES: &[(&str, &str)] = &[
     ("/v1/state/list", "state_list"),
     ("/v1/state/namespaces", "state_namespaces"),
     ("/v1/state/search", "state_search"),
+    ("/v1/swarm/claim", "swarm_claim"),
+    ("/v1/swarm/heartbeat", "swarm_heartbeat"),
+    ("/v1/swarm/release", "swarm_release"),
 ];
 
 fn scope(p: Profile) -> &'static str {
@@ -43,6 +46,7 @@ fn scope(p: Profile) -> &'static str {
         Profile::Read => "oliviadb.read",
         Profile::Memory => "oliviadb.memory",
         Profile::Admin => "oliviadb.admin",
+        Profile::MemoryAudit => "oliviadb.memory_audit",
     }
 }
 
@@ -104,6 +108,70 @@ pub fn document() -> Value {
     paths.insert("/v1/path".into(), json!({"get": {"operationId": "memory_browse", "summary": "Read a path of the path language (memory: ENTITY=..., PRINCIPAL=.../THREAD=...; operational data: <collection>/<type>=<key>/..., ?as_of=, ?page=)", "security": read,
         "parameters": [{"name": "p", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "the node", "content": {"application/json": {"schema": {"type": "object"}}}}}}}));
     let admin = json!([{"oauth2": ["oliviadb.admin"]}, {"apiKey": []}]);
+    let reorg = json!({"type": "object", "required": ["id", "state", "trees", "before_bytes", "after_bytes"],
+        "properties": {"id": {"type": "string"}, "state": {"enum": ["running", "complete", "failed"]},
+            "before_bytes": {"type": "integer", "minimum": 0}, "after_bytes": {"type": "integer", "minimum": 0},
+            "elapsed_ms": {"type": "integer", "minimum": 0},
+            "trees": {"type": "array", "items": {"type": "object", "required": ["tree"],
+                "properties": {"tree": {"type": "string"}, "before_bytes": {"type": "integer", "minimum": 0},
+                    "after_bytes": {"type": "integer", "minimum": 0}, "error": {"type": "string"}}}}}});
+    paths.insert(
+        crate::reorg::PATH.into(),
+        json!({
+            "get": {"operationId": "admin_reorg_status", "summary": "Progress of the latest online reorg", "security": admin,
+                "parameters": [{"name": "id", "in": "query", "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"}}],
+                "responses": {"200": {"description": "Reorg report", "content": {"application/json": {"schema": reorg}}},
+                    "400": with("invalid parameters"), "401": problem, "403": problem, "404": with("no such latest job")}},
+            "post": {"operationId": "admin_reorg_start", "summary": "Queue one server-wide online reorg", "security": admin,
+                "responses": {"202": {"description": "Reorg queued", "content": {"application/json": {"schema": reorg}}},
+                    "400": with("invalid parameters or body"), "401": problem, "403": problem,
+                    "409": with("a reorg is already running"), "503": with("could not start a reorg worker")}}
+        }),
+    );
+    paths.insert(
+        crate::typestats::PATH.into(),
+        json!({"get": {"operationId": "admin_type_stats", "summary": "Records, bytes and growth per node type and index, from the latest sample (refresh=1 takes a new one)", "security": admin,
+            "parameters": [{"name": "refresh", "in": "query", "schema": {"enum": ["0", "1", "true", "false"]}}],
+            "responses": {"200": {"description": "The sample", "content": {"application/json": {"schema": {"type": "object", "required": ["sampled_at_ms", "version", "scan_ms", "samples", "types", "indexes", "system", "totals"],
+                "properties": {"sampled_at_ms": {"type": "integer"}, "version": {"type": "string"}, "scan_ms": {"type": "integer"}, "samples": {"type": "integer"}, "window_hours": {"type": "number"},
+                    "types": {"type": "array", "items": {"type": "object"}}, "indexes": {"type": "array", "items": {"type": "object"}},
+                    "system": {"type": "array", "items": {"type": "object"}}, "totals": {"type": "object"}}}}}},
+                "400": with("invalid parameters"), "401": problem, "403": problem, "404": with("this server serves no native aggregates")}}}),
+    );
+    let rec = json!({"type": "object", "required": ["path", "fields"], "additionalProperties": false,
+        "properties": {"path": {"type": "string"}, "fields": {"type": "object"}}});
+    let kind = json!({"name": "kind", "in": "query", "required": true, "schema": {"enum": ["aggregate", "dli"]}});
+    paths.insert(
+        crate::bulk::EXPORT.into(),
+        json!({"get": {"operationId": "admin_bulk_export", "summary": "One page of a type listing at a fixed version, as the operator's own grants and masks show it", "security": admin,
+            "parameters": [kind, {"name": "path", "in": "query", "required": true, "schema": {"type": "string"}},
+                {"name": "as_of", "in": "query", "schema": {"type": "string", "pattern": "^[0-9]+$"}},
+                {"name": "after", "in": "query", "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 256}}],
+            "responses": {"200": {"description": "Records, the cursor of the next page (null at the end) and the version", "content": {"application/json": {"schema":
+                {"type": "object", "required": ["records", "next", "version"], "properties": {"records": {"type": "array", "items": rec}, "next": {"type": ["string", "null"]}, "version": {}}}}}},
+                "400": with("invalid parameters"), "401": problem, "403": problem, "410": with("the version is older than the history kept"), "413": with("the page is over 512 KiB")}}}),
+    );
+    let load_status = json!({"type": "object", "required": ["next"], "properties": {"next": {"type": "string"}, "replayed": {"type": "boolean"}}});
+    paths.insert(
+        crate::bulk::LOAD.into(),
+        json!({
+            "get": {"operationId": "admin_bulk_load_status", "summary": "The next record offset of a load job", "security": admin,
+                "parameters": [{"name": "kind", "in": "query", "required": true, "schema": {"enum": ["aggregate", "dli"]}},
+                    {"name": "job", "in": "query", "required": true, "schema": {"type": "string"}},
+                    {"name": "source", "in": "query", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}],
+                "responses": {"200": {"description": "Offset", "content": {"application/json": {"schema": load_status}}},
+                    "400": with("invalid parameters"), "401": problem, "403": problem, "409": with("the job belongs to another input")}},
+            "post": {"operationId": "admin_bulk_load_batch", "summary": "Insert one batch and advance the job's checkpoint in the same transaction", "security": admin,
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["kind", "job", "source", "offset", "records"],
+                    "additionalProperties": false, "properties": {"kind": {"enum": ["aggregate", "dli"]}, "job": {"type": "string"}, "source": {"type": "string"},
+                    "offset": {"type": "string", "pattern": "^[0-9]+$"}, "records": {"type": "array", "minItems": 1, "maxItems": 256, "items": rec},
+                    "sync": {"type": "boolean", "description": "kind=dli: false commits without the log sync (the reply has durable: false); a later batch with sync, or the same last batch again, makes it durable. Default true."}}}}}},
+                "responses": {"200": {"description": "Committed (replayed: this exact batch had already committed)", "content": {"application/json": {"schema": load_status}}},
+                    "400": with("invalid body"), "401": problem, "403": problem, "404": with("unknown type"), "409": with("offset or input mismatch, or a record that exists"),
+                    "413": with("body over 512 KiB or transaction over the server's limits")}}
+        }),
+    );
     let pending = json!({"type": "object", "properties": {"tenant": {"type": "string"}, "requested_by": {"type": "string"}, "action": {"type": "string"}, "entity": {"type": "string"}, "purge": {"type": "boolean"}, "expires_ms": {"type": "integer"}, "confirmed": {"type": "boolean"}, "confirmed_by": {"type": "string"}}});
     let nonce = json!([{"name": "nonce", "in": "path", "required": true, "schema": {"type": "string"}}]);
     paths.insert("/v1/admin/confirmations/{nonce}".into(), json!({
@@ -174,14 +242,14 @@ pub fn document() -> Value {
 fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::Map<String, Value>) {
     let read = json!([{"oauth2": ["oliviadb.read"]}, {"apiKey": []}]);
     let write = json!([{"oauth2": ["oliviadb.memory"]}, {"apiKey": []}]);
-    schemas.insert("NativeNode".into(), json!({"type": "object", "description": "a node as the caller's profile shows it: fields decoded by the layout its writer recorded (strings for decimals, dates, timestamps, bytes in hexadecimal, enum members by name; integers above 2^53 - 1 as strings), granted fields only, masked as the profile says",
+    schemas.insert("NativeNode".into(), json!({"type": "object", "description": "a node as the caller's profile shows it: fields decoded by the layout its writer recorded (strings for decimals, dates, timestamps, bytes in hexadecimal, enum members by name; integers above 2^53 - 1 as strings; null for an optional field that has no value), granted fields only, masked as the profile says",
         "required": ["path", "type", "key", "fields", "layout"], "properties": {
         "path": {"type": "string", "description": "Agg/key/Type/key..., key parts separated by commas, each percent-encoded"},
         "type": {"type": "string"}, "key": {"type": "object"}, "fields": {"type": "object"},
         "layout": {"type": "string", "description": "the writer's layout id (sha256:...)"},
         "version": {"type": ["integer", "string"], "description": "the version read"},
         "children": {"type": "object", "description": "?tree=true: the child nodes by type", "additionalProperties": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}}}}));
-    schemas.insert("NativeWrite".into(), json!({"type": "object", "properties": {"fields": {"type": "object", "description": "insert: the fields of the type (and of the variant case the discriminator selects; a ref is the target's levels below where it starts, separated by /); update: the fields to change"}, "add": {"type": "object", "description": "update: numbers added to the current values of these integer, decimal or float64 fields in the same transaction (a relative update); an update gives fields, add or both, each field in one of them"}, "position": {"description": "inserting a twin (a path without ~ordinal, or ending with an unkeyed type): first, last (the default), {before: level} or {after: level}", "oneOf": [{"type": "string", "enum": ["first", "last"]}, {"type": "object", "properties": {"before": {"type": "string"}, "after": {"type": "string"}}}]}}}));
+    schemas.insert("NativeWrite".into(), json!({"type": "object", "properties": {"fields": {"type": "object", "description": "insert: the fields of the type (and of the variant case the discriminator selects; a ref is the target's levels below where it starts, separated by /); update: the fields to change; null for an optional field leaves it absent (insert) or clears it (update), and is refused for a required one"}, "add": {"type": "object", "description": "update: numbers added to the current values of these integer, decimal or float64 fields in the same transaction (a relative update); an update gives fields, add or both, each field in one of them"}, "position": {"description": "inserting a twin (a path without ~ordinal, or ending with an unkeyed type): first, last (the default), {before: level} or {after: level}", "oneOf": [{"type": "string", "enum": ["first", "last"]}, {"type": "object", "properties": {"before": {"type": "string"}, "after": {"type": "string"}}}]}}}));
     let written =
         json!({"type": "object", "properties": {"path": {"type": "string"}, "version": {"type": ["integer", "string"]}, "deleted": {"type": "integer"}}});
     let ok = |d: &str, s: Value| json!({"description": d, "content": {"application/json": {"schema": s}}});
@@ -197,6 +265,10 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     ins["201"] = ok("inserted", written.clone());
     let mut upd = e.clone();
     upd["200"] = ok("written", written.clone());
+    let mut put_r = e.clone();
+    let put_written = json!({"type": "object", "properties": {"path": {"type": "string"}, "op": {"type": "string", "enum": ["insert", "update"]}, "version": {"type": ["integer", "string"]}}});
+    put_r["200"] = ok("the node existed and was written", put_written.clone());
+    put_r["201"] = ok("the node did not exist and was inserted", put_written);
     let body = json!({"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NativeWrite"}}}});
     let mut gp = param.as_array().unwrap().clone();
     for (n, d) in [
@@ -207,12 +279,22 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         ("to", "listing: through these first key parts (the listing ends before the first node whose first key parts sort after them)"),
         ("tree", "true: the node with its subtree as the profile grants it"),
         ("each", "with tree=true: at most this many children (1 to 1000) in each listing of the subtree, the first in key order"),
+        (
+            "where",
+            "listing: a JSON object of conditions on fields the profile shows, field: value or field: {eq|ne|gt|ge|lt|le: value}, all must hold; `limit` is then the number of nodes examined and `next` continues after the last one",
+        ),
+        ("count", "true on a listing: answer {count, next, scanned, version} for the nodes examined (at most limit, matching where) instead of the nodes"),
+        (
+            "aggregate",
+            "listing: sum:FIELD, min:FIELD or max:FIELD over the nodes examined (at most limit, matching where) that have a value of the field, a field the profile shows; answer {count, next, scanned, version, aggregate: {op, field, value, values}} instead of the nodes, value null when no node had a value; add the sums, or take the minimum or maximum, of the pages until next is null",
+        ),
     ] {
         gp.push(json!({"name": n, "in": "query", "required": false, "schema": {"type": "string"}, "description": d}));
     }
     paths.insert("/v1/aggregates/{path}".into(), json!({
         "get": {"operationId": "aggregate_read", "summary": "Native aggregates: read a node or list the nodes of a type, as the caller's access profile grants", "security": read, "parameters": gp, "responses": get_r},
         "post": {"operationId": "aggregate_insert", "summary": "Native aggregates: insert the node the path names (its parent must exist; 409 when it exists)", "security": write, "parameters": param, "requestBody": body, "responses": ins},
+        "put": {"operationId": "aggregate_put", "summary": "Native aggregates: write the whole node the path names: an update when it exists, an insert when not (its parent must exist), each under its own grant (the put of POST /v1/txn)", "security": write, "parameters": param, "requestBody": body, "responses": put_r},
         "patch": {"operationId": "aggregate_update", "summary": "Native aggregates: change fields of the node (the fields the grant allows)", "security": write, "parameters": param, "requestBody": body, "responses": upd},
         "delete": {"operationId": "aggregate_delete", "summary": "Native aggregates: delete the node and its subtree", "security": write, "parameters": param, "responses": upd},
     }));
@@ -224,6 +306,24 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     paths.insert("/v1/txn".into(), json!({"post": {"operationId": "aggregate_txn", "summary": "Native aggregates: several writes as one serializable transaction (all or none) over any records the caller's profile may write: one aggregate record under txn scope aggregate (403 for a second), several under txn scope cross within its bound (413 txn-too-large over it, or over the server's byte limit). put inserts or updates; delete with if_exists ignores a missing node; unchanged (with since) is a precondition: 412 when the node changed since that version; update with add adds numbers to the current values (integer, decimal and float64 fields) in the transaction and answers the new values (values), which as names for a later operation's path ($name as a key); check is a precondition on field values (where: a value, or one comparison eq, ne, gt, ge, lt, le per field): 412 when one does not hold", "security": write,
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["ops"], "properties": {"ops": {"type": "array", "items": {"type": "object", "required": ["op", "path"], "properties": {"op": {"type": "string", "enum": ["insert", "update", "put", "delete", "unchanged", "check"]}, "path": {"type": "string"}, "fields": {"type": "object"}, "position": {}, "since": {"type": ["integer", "string"]}, "if_exists": {"type": "boolean"}, "add": {"type": "object"}, "as": {"type": ["string", "object"]}, "where": {"type": "object"}}}}}}}}},
         "responses": tx}}));
+    let mut bg = e.clone();
+    bg["200"] = ok(
+        "one answer per path, in the order asked, all read in one snapshot (`version`)",
+        json!({"type": "object", "required": ["results", "version"], "properties": {
+            "version": {"type": ["integer", "string"]},
+            "results": {"type": "array", "items": {"type": "object", "required": ["path", "status"], "properties": {
+                "path": {"type": "string"}, "status": {"type": "integer", "description": "200, or the status the single read of that path would answer (403, 404, 429, ...)"},
+                "node": {"type": "object", "description": "with status 200: the node as GET /v1/aggregates/{path} answers it"},
+                "error": {"type": "object", "description": "otherwise: the problem document of that read"}}}}}}),
+    );
+    paths.insert("/v1/aggregates:batchGet".into(), json!({"post": {"operationId": "aggregate_batch_get",
+        "summary": "Native aggregates: read up to 100 nodes (10 with tree) in one snapshot, each as GET /v1/aggregates/{path} shows it to the caller (rights, rows and masks per path); a refused or missing path fails alone, with its status and problem",
+        "security": read,
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["paths"], "additionalProperties": false, "properties": {
+            "paths": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string"}},
+            "tree": {"type": "boolean"}, "each": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "as_of": {"type": ["integer", "string"]}}}}}},
+        "responses": bg}}));
     // Proposals (`spec/schema.md` 6.3).
     let pid = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "the proposal's id"}]);
     let proposal = json!({"type": "object", "properties": {"id": {"type": "string"}, "status": {"enum": ["pending", "approved", "rejected", "stale", "expired", "withdrawn", "erased"]},
@@ -263,7 +363,12 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         "version": {"type": ["integer", "string"]}, "async": {"type": "boolean"}, "applied_through": {"type": ["integer", "string"], "description": "asynchronous index: the version applied through"}, "pending": {"type": "boolean", "description": "asynchronous index: newer changes not applied yet"}}}),
     );
     paths.insert("/v1/lookup/{index}".into(), json!({"get": {"operationId": "aggregate_lookup", "summary": "Native aggregates: enter through a declared index (lookup <index> -> <aggregate>): the nodes whose index parts start with key=, each with its record's root as the profile's get shows it", "security": read,
-        "parameters": [{"name": "index", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "key", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the first index parts, separated by commas, each percent-encoded"}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}}],
+        "parameters": [{"name": "index", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "key", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the first index parts, separated by commas, each percent-encoded"}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}, "description": "at most this many results (with count: entries examined)"},
+            {"name": "from", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the index parts after those of key, from these (inclusive), separated by commas"},
+            {"name": "to", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the index parts after those of key, through these (inclusive)"},
+            {"name": "prefix", "in": "query", "required": false, "schema": {"type": "string"}, "description": "instead of from and to: the first part after key's is an ascending string that starts with this"},
+            {"name": "after", "in": "query", "required": false, "schema": {"type": "string"}, "description": "continue behind the next of an earlier answer"},
+            {"name": "count", "in": "query", "required": false, "schema": {"type": "string"}, "description": "true: answer {count, next, scanned, version} for at most limit entries examined instead of the results"}],
         "responses": lk}}));
     let mut ly = errors();
     ly["200"] = ok(
@@ -293,7 +398,8 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
                 "results": {"type": "array", "items": {"allOf": [{"$ref": "#/components/schemas/NativeNode"}, {"type": "object", "required": ["distance"],
                     "properties": {"distance": {"type": "number", "minimum": 0, "maximum": 2}, "rerank_score": {"type": "number"}}}]}},
                 "tokens": {"type": "integer"}, "version": version, "applied_through": version,
-                "search_method": {"type": "string", "enum": ["hnsw", "exact"]}
+                "search_method": {"type": "string", "enum": ["hnsw", "exact"]},
+                "complete": {"type": "boolean", "enum": [false], "description": "Present and false when fewer than `limit` records are returned only because a filter kept too few graph candidates and the tenant is too large for the exact fallback scan; `exact: true` scans."}
             }
         }),
     );

@@ -170,6 +170,48 @@ async fn mcp_over_http() {
 /// The console's files are served without credentials and hold no data; operator reports
 /// need the admin profile and a provider that has them (memory alone has none: 404).
 #[tokio::test(flavor = "multi_thread")]
+async fn reorg_tools_available_to_an_operator_on_a_memory_only_server() {
+    let dir = std::env::temp_dir().join(format!("oliviadb-mcp-reorg-{}", std::process::id()));
+    let core = Core::new(Arc::new(Memory::open(Config::new(&dir, oliviadb_testkit::key("master-reorg"))).unwrap()));
+    let auth = AuthConfig { jwt: None, api_keys: vec![key("k-admin", "ops", vec![Profile::Admin]), key("k-reader", "reader", vec![Profile::Read])] };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = listener.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve(Arc::new(App::new(core, auth, Arc::new(MemoryOnly))), listener, None));
+    for (auth, offer) in [("Token k-admin", true), ("Token k-reader", false)] {
+        let body = msg(1, "tools/list", json!({})).to_string();
+        let headers = [("authorization", auth), ("mcp-protocol-version", V), ("mcp-method", "tools/list")];
+        let (st, res) = req(a, "POST", &headers, &body).await;
+        assert_eq!(st, 200);
+        let tools = res["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.iter().any(|t| t["name"] == "admin_reorg_start"), offer);
+        assert_eq!(tools.iter().any(|t| t["name"] == "admin_reorg_status"), offer);
+    }
+    let body = msg(1, "tools/call", json!({"name": "admin_reorg_start", "arguments": {}})).to_string();
+    let headers = [("authorization", "Token k-admin"), ("mcp-protocol-version", V), ("mcp-method", "tools/call"), ("mcp-name", "admin_reorg_start")];
+    let (st, res) = req(a, "POST", &headers, &body).await;
+    assert_eq!(st, 200);
+    assert_eq!(res["result"]["structuredContent"]["state"], "running", "{res}");
+    let id = res["result"]["structuredContent"]["id"].as_str().unwrap();
+    let body = msg(2, "tools/call", json!({"name": "admin_reorg_status", "arguments": {"id": id}})).to_string();
+    let mut headers = headers;
+    headers[3].1 = "admin_reorg_status";
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let (st, res) = req(a, "POST", &headers, &body).await;
+            assert_eq!(st, 200);
+            let report = &res["result"]["structuredContent"];
+            if report["state"] != "running" {
+                assert_eq!(report["state"], "complete", "{res}");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reorg finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn console_and_reports() {
     let d = std::env::temp_dir().join(format!("oliviadb-server-console-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -289,5 +331,48 @@ async fn a_repeated_transport_header_is_refused() {
         let (st, b) = req(a, "POST", &headers, body).await;
         assert_eq!((st, &b["error"]["code"]), (400, &json!(-32020)), "{what}: {b}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue 168: an MCP call is audited with its protocol, the tool and the data it names (never
+/// the values), and a refused key is told apart by its id or a hash prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_audit_names_the_tool_and_the_path() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let d = std::env::temp_dir().join(format!("oliviadb-server-mcp-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let core = Core::new(Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-9"))).unwrap()));
+    let auth = AuthConfig { jwt: None, api_keys: vec![key("key-a", "agent-a", vec![Profile::Read, Profile::Memory])] };
+    let log = Log::default();
+    let app = App::new(core, auth, Arc::new(MemoryOnly)).with_audit(Box::new(log.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve(Arc::new(app), l, None));
+    let call = msg(1, "tools/call", json!({"name": "memory_browse", "arguments": {"path": "ENTITY=Ann", "note": "secret value"}}));
+    let h = |k: &'static str| vec![("authorization", k), ("mcp-protocol-version", V), ("mcp-method", "tools/call"), ("mcp-name", "memory_browse")];
+    let (st, _) = req(a, "POST", &h("Token key-a"), &call.to_string()).await;
+    assert_eq!(st, 200);
+    let (st, _) = req(a, "POST", &h("Token not-a-key"), &call.to_string()).await;
+    assert_eq!(st, 401);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ok = lines.iter().find(|l| l["status"] == 200).unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(ok["protocol"], "mcp", "{ok}");
+    assert_eq!((ok["mcp"][0]["tool"].as_str(), ok["mcp"][0]["path"].as_str()), (Some("memory_browse"), Some("ENTITY=Ann")), "{ok}");
+    assert!(!text.contains("secret value") && !text.contains("key-a"), "{text}");
+    let bad = lines.iter().find(|l| l["status"] == 401).unwrap();
+    let want = format!("sha256:{}", sha256(b"not-a-key").iter().take(4).map(|b| format!("{b:02x}")).collect::<String>());
+    assert_eq!(bad["key"], json!(want), "{bad}");
+    assert!(!text.contains("not-a-key"), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }

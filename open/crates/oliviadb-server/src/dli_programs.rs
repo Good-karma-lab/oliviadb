@@ -9,6 +9,8 @@
 use crate::Problem;
 use crate::auth::Caller;
 use crate::wire::{Rd, put_lp, put_varint};
+use oliviadb_dli::program::{MAX_CALL_GROUP, call_group_shape, call_group_sync_shape};
+use oliviadb_dli::psb::PcbKind;
 use oliviadb_dli::{Runtime, Status};
 use oliviadb_dli_serve::{Batch, Called, Engine, MaskUpdate, Refusal, Revocation, Revoker, Scheduled};
 use std::collections::HashMap;
@@ -35,10 +37,36 @@ pub mod op {
     pub const DLI_SETTLE: u8 = 0x3D;
     pub const DLI_WATCH: u8 = 0x3E;
     pub const DLI_TAKE_BACK: u8 = 0x3F;
+    /// Admin-only retrieval diagnostics; same body as DLI_CALL, a JSON reply.
+    pub const DLI_EXPLAIN: u8 = 0x40;
+    pub const DLI_CALL_GROUP: u8 = 0x41;
+    pub const DLI_GROUP_RESULT: u8 = 0x42;
+    /// A group closed by a commit point (spec/dli-programs.md 3.7).
+    pub const DLI_CALL_GROUP_SYNC: u8 = 0x43;
+    pub const DLI_GROUP_SYNC_RESULT: u8 = 0x44;
+    /// Independent retrievals through distinct database PCBs (spec/dli-programs.md 3.8).
+    pub const DLI_CALL_READS: u8 = 0x45;
+    pub const DLI_READS_RESULT: u8 = 0x46;
 
     /// A frame a client sends to run DL/I programs.
     pub fn is_request(op: u8) -> bool {
-        matches!(op, DLI_SCHEDULE | DLI_CALL | DLI_END | DLI_OUTCOME | DLI_LIBRARY | DLI_LAYOUT | DLI_CALL_AHEAD | DLI_SETTLE | DLI_WATCH | DLI_TAKE_BACK)
+        matches!(
+            op,
+            DLI_SCHEDULE
+                | DLI_CALL
+                | DLI_END
+                | DLI_OUTCOME
+                | DLI_LIBRARY
+                | DLI_LAYOUT
+                | DLI_CALL_AHEAD
+                | DLI_SETTLE
+                | DLI_WATCH
+                | DLI_TAKE_BACK
+                | DLI_EXPLAIN
+                | DLI_CALL_GROUP
+                | DLI_CALL_GROUP_SYNC
+                | DLI_CALL_READS
+        )
     }
 }
 
@@ -57,6 +85,12 @@ pub struct ProgramsConfig {
     pub unix: Option<PathBuf>,
     /// The lock wait limit (U3310); none: a call waits until granted or a deadlock is found.
     pub lock_timeout: Option<Duration>,
+    /// The most bytes the results run ahead of a GU carry (the database record a program
+    /// walks next; spec/dli-programs.md 3.6); none: 256 KiB; 0: no record is run ahead.
+    pub record_prefetch_bytes: Option<usize>,
+    /// The most bytes the results run ahead by a client's call pattern carry (spec/dli-programs.md
+    /// 3.6, "Patterns"); none: 256 KiB; 0: no pattern is run, and the server does not offer it.
+    pub pattern_bytes: Option<usize>,
     /// Principal to the PSBs it may schedule.
     pub grants: HashMap<String, Vec<String>>,
 }
@@ -75,6 +109,20 @@ impl ProgramsConfig {
                 _ => return Err("dli.programs.lock_timeout_s: a positive number of seconds, or null".into()),
             },
         };
+        let record_prefetch_bytes = match &v["record_prefetch_bytes"] {
+            serde_json::Value::Null => None,
+            n => match n.as_u64() {
+                Some(b) => Some(b as usize),
+                None => return Err("dli.programs.record_prefetch_bytes: a number of bytes (0: off), or null".into()),
+            },
+        };
+        let pattern_bytes = match &v["pattern_bytes"] {
+            serde_json::Value::Null => None,
+            n => match n.as_u64() {
+                Some(b) => Some(b as usize),
+                None => return Err("dli.programs.pattern_bytes: a number of bytes (0: off), or null".into()),
+            },
+        };
         let mut grants = HashMap::new();
         match &v["grants"] {
             serde_json::Value::Null => {}
@@ -89,7 +137,7 @@ impl ProgramsConfig {
             }
             _ => return Err("dli.programs.grants: an object".into()),
         }
-        Ok(ProgramsConfig { unix, lock_timeout, grants })
+        Ok(ProgramsConfig { unix, lock_timeout, record_prefetch_bytes, pattern_bytes, grants })
     }
 }
 
@@ -189,6 +237,18 @@ fn put_updates(b: &mut Vec<u8>, updates: &[MaskUpdate]) {
 /// given (or there was none).
 const ALL_SERVED: u16 = 0xFFFF;
 
+/// DLI_CALL_AHEAD's `ahead` on a REPL: carry on the program's read-ahead of a hold walk
+/// across this call (spec/dli-programs.md 3.6, "A read-ahead across a REPL").
+const KEEP_AHEAD: u16 = 0xFFFF;
+
+/// The answer of a REPL that asked to keep the read-ahead: the call's result, no results ahead,
+/// and a last byte 1 when the read-ahead is kept.
+fn keep_answer(b: &[u8], kept: bool) -> (u8, Vec<u8>) {
+    let mut r = results(b, &[]);
+    r.push(u8::from(kept));
+    (op::DLI_RESULTS, r)
+}
+
 /// A DLI_RESULT body: return code, abend, bytes of the I/O area used, the PCB mask, the
 /// areas the call wrote (from the first), the other masks' statuses, the error text.
 fn put_result(b: &mut Vec<u8>, c: &Called, mask: &[u8], written: &[Vec<u8>]) {
@@ -280,6 +340,254 @@ fn revoker(caller: &Caller, session: &str, n: u32) -> Option<Revoker> {
     }))
 }
 
+/// An ordered group read from its frame, claimed, validated, and partly run: `next` members
+/// have their results in `bodies`.
+pub struct Group {
+    claim: Claim,
+    pcb: usize,
+    served: u16,
+    mask: Vec<u8>,
+    calls: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    bodies: Vec<Vec<u8>>,
+    next: usize,
+    /// The first member's attempt has applied the PCB's mask (a later attempt passes none).
+    masked: bool,
+    settled: bool,
+    /// A group closed by a commit point: its sequence number (0: an ordinary group).
+    seq: u64,
+    /// A member ended with a nonblank status, an abend or a refusal.
+    stopped: bool,
+}
+
+/// The most members of a group run on the receiving task ([`frame_now`]): the members are
+/// CPU work on the system's memory, and a longer group (a bulk load's inserts) would keep
+/// the task from its other connections for milliseconds.
+const GROUP_NOW_MAX: usize = 16;
+
+/// Read and validate an ordered group's envelope before attempting its first call. An ordered
+/// group is one transport request, not one engine call or a commit point.
+fn parse_group(progs: &Mutex<ConnPrograms>, mut r: Rd<'_>, budget: usize, sync: bool) -> Result<Group, Problem> {
+    let invalid = |msg| Problem::new(400, "invalid-request", msg);
+    let n = r.u32().map_err(bad)?;
+    let pcb = r.u16().map_err(bad)? as usize;
+    let served = r.u16().map_err(bad)?;
+    let mask = r.lp().map_err(bad)?.to_vec();
+    let count = r.varint().map_err(bad)?;
+    if !(1..=MAX_CALL_GROUP as u64).contains(&count) {
+        return Err(invalid("DLI_CALL_GROUP: bad call count"));
+    }
+    let mut calls = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let func = r.take(4).map_err(bad)?.to_vec();
+        let argc = r.varint().map_err(bad)?;
+        if !(1..=64).contains(&argc) {
+            return Err(invalid("DLI_CALL_GROUP: bad area count"));
+        }
+        let areas = (0..argc).map(|_| r.lp().map(<[u8]>::to_vec).map_err(bad)).collect::<Result<Vec<_>, _>>()?;
+        calls.push((func, areas));
+    }
+    let seq = if sync { u64_of(&mut r)? } else { 0 };
+    if sync && seq == 0 {
+        return Err(invalid("DLI_CALL_GROUP_SYNC: the commit point's sequence number is 0"));
+    }
+    r.end().map_err(bad)?;
+    let claim = Claim::of(progs, n)?;
+    {
+        let s = claim.get();
+        let Some(p) = s.program() else { return Err(invalid("DLI_CALL_GROUP: program is not scheduled")) };
+        if !pcb.checked_sub(1).and_then(|i| p.pcb_def(i)).is_some_and(|d| d.kind == PcbKind::Db) {
+            return Err(invalid("DLI_CALL_GROUP: expected a database PCB"));
+        }
+        let funcs = calls.iter().map(|(f, _)| p.rt.charset.decode(f)).collect::<Vec<_>>();
+        if sync {
+            if !call_group_sync_shape(&funcs) {
+                return Err(invalid("DLI_CALL_GROUP_SYNC: expected ISRTs, one REPL or one DLET"));
+            }
+        } else if !call_group_shape(&funcs) {
+            return Err(invalid("DLI_CALL_GROUP: expected ISRTs, or REPL/DLET followed by GHU/GHN/GHNP"));
+        }
+        let mask_len = s.masks[pcb].len();
+        let bytes = 16 + calls.iter().map(|(_, a)| 32 + mask_len + a[0].len()).sum::<usize>();
+        if bytes > budget {
+            return Err(invalid("DLI_CALL_GROUP: reply budget exceeded; use a smaller group"));
+        }
+    }
+    Ok(Group { claim, pcb, served, mask, calls, bodies: vec![], next: 0, masked: false, settled: false, seq, stopped: false })
+}
+
+/// Run the members of `g` from where it stands. With `no_wait` (the receiving task) `None`
+/// when a member needs to wait for a lock or the system's lock: the group stays as it is, to
+/// be run on the blocking pool ([`Engine::call_now`] leaves the first attempt's state, as
+/// [`frame_now`]'s single calls do). Otherwise the group's answer.
+fn run_group(engine: &Engine, g: &mut Group, no_wait: bool) -> Option<Result<(u8, Vec<u8>), Problem>> {
+    let mut s = g.claim.get();
+    if !g.settled {
+        let served = (g.served != ALL_SERVED).then_some(g.served as usize);
+        if no_wait {
+            if !engine.try_settle_ahead(&mut s, served) {
+                return None;
+            }
+        } else {
+            engine.settle_ahead(&mut s, served);
+        }
+        g.settled = true;
+    }
+    let cancel = s.cancel_token();
+    while g.next < g.calls.len() {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let i = g.next;
+        let pcb = g.pcb;
+        let mask = (!g.masked).then_some(g.mask.as_slice());
+        let (func, areas) = &mut g.calls[i];
+        let r = if no_wait {
+            match engine.call_now(&mut s, func, pcb, mask, areas) {
+                Ok(Some(c)) => {
+                    g.masked = true;
+                    Ok(c)
+                }
+                Ok(None) => {
+                    // The attempt applied the mask when it got as far as the lock.
+                    g.masked = true;
+                    return None;
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            g.masked = true;
+            engine.call(&mut s, func, pcb, mask, areas, None)
+        };
+        let mut b = Vec::new();
+        let stop = match r {
+            Ok(c) => {
+                put_result(&mut b, &c, &s.masks[pcb], &areas[..1]);
+                c.status != Status::OK || c.abend.is_some()
+            }
+            Err(e) => {
+                // A server refusal is the last result, not a refusal of the whole group:
+                // preceding calls already ran and their results must still be returned.
+                b.extend_from_slice(&(-1i32).to_be_bytes());
+                b.extend_from_slice(&[0, 0, 0, 0, 0]); // abend, used, mask, areas, updates
+                put_lp(&mut b, e.error.as_bytes());
+                true
+            }
+        };
+        g.bodies.push(b);
+        g.next += 1;
+        if stop {
+            g.stopped = true;
+            break;
+        }
+    }
+    let mut b = Vec::new();
+    put_varint(&mut b, g.bodies.len() as u64);
+    for item in &g.bodies {
+        put_lp(&mut b, item);
+    }
+    Some(Ok((op::DLI_GROUP_RESULT, b)))
+}
+
+fn call_group(engine: &Engine, progs: &Mutex<ConnPrograms>, r: Rd<'_>, budget: usize) -> Result<(u8, Vec<u8>), Problem> {
+    let mut g = parse_group(progs, r, budget, false)?;
+    run_group(engine, &mut g, false).expect("a group that may wait answers")
+}
+
+/// A group closed by a commit point (spec/dli-programs.md 3.7): the members as for
+/// DLI_CALL_GROUP, then, when every one ran and returned blank, the commit point DLI_END with
+/// `how` 2 makes, before the answer is sent. Never on the receiving task: the commit point waits
+/// for the log.
+fn call_group_sync(engine: &Engine, session: &str, progs: &Mutex<ConnPrograms>, r: Rd<'_>, budget: usize) -> Result<(u8, Vec<u8>), Problem> {
+    let mut g = parse_group(progs, r, budget, true)?;
+    let (_, mut b) = run_group(engine, &mut g, false).expect("a group that may wait answers")?;
+    let committed = !g.stopped && g.next == g.calls.len();
+    if committed {
+        let mut s = g.claim.get();
+        engine.commit(&mut s, false, Some((session, g.seq))).map_err(refusal)?;
+    }
+    b.push(committed as u8);
+    Ok((op::DLI_GROUP_SYNC_RESULT, b))
+}
+
+/// Independent retrievals over distinct database PCBs (spec/dli-programs.md 3.8): validated
+/// whole before the first runs, then run in member order as the ordinary calls they are. A
+/// member's nonblank status does not stop the others (the PCBs share no position); an abnormal
+/// end or a refusal is the last result.
+fn call_reads(engine: &Engine, progs: &Mutex<ConnPrograms>, mut r: Rd<'_>, budget: usize) -> Result<(u8, Vec<u8>), Problem> {
+    use oliviadb_dli::program::Func;
+    let invalid = |msg: &str| Problem::new(400, "invalid-request", msg.to_string());
+    let n = r.u32().map_err(bad)?;
+    let served = r.u16().map_err(bad)?;
+    let count = r.varint().map_err(bad)?;
+    if !(2..=64).contains(&count) {
+        return Err(invalid("DLI_CALL_READS: 2 to 64 members"));
+    }
+    /// A member: PCB, function, mask, areas.
+    type Member = (usize, Vec<u8>, Vec<u8>, Vec<Vec<u8>>);
+    let mut calls: Vec<Member> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let pcb = r.u16().map_err(bad)? as usize;
+        let func = r.take(4).map_err(bad)?.to_vec();
+        let mask = r.lp().map_err(bad)?.to_vec();
+        let argc = r.varint().map_err(bad)?;
+        if argc > 64 {
+            return Err(invalid("DLI_CALL_READS: at most 64 areas"));
+        }
+        let areas = (0..argc).map(|_| r.lp().map(<[u8]>::to_vec).map_err(bad)).collect::<Result<Vec<_>, _>>()?;
+        calls.push((pcb, func, mask, areas));
+    }
+    r.end().map_err(bad)?;
+    let claim = Claim::of(progs, n)?;
+    let mut s = claim.get();
+    {
+        let Some(p) = s.program() else { return Err(invalid("DLI_CALL_READS: program is not scheduled")) };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bytes = 16;
+        for (pcb, func, _, areas) in &calls {
+            if !pcb.checked_sub(1).and_then(|i| p.pcb_def(i)).is_some_and(|d| d.kind == PcbKind::Db) {
+                return Err(invalid("DLI_CALL_READS: expected a database PCB"));
+            }
+            if !seen.insert(*pcb) {
+                return Err(invalid("DLI_CALL_READS: a database PCB twice"));
+            }
+            if !matches!(s.db_function(func), Some(Func::Gu | Func::Gn | Func::Gnp)) {
+                return Err(invalid("DLI_CALL_READS: expected GU, GN or GNP"));
+            }
+            bytes += 32 + s.masks[*pcb].len() + areas.first().map_or(0, Vec::len);
+        }
+        if bytes > budget {
+            return Err(invalid("DLI_CALL_READS: reply budget exceeded; use fewer members"));
+        }
+    }
+    engine.settle_ahead(&mut s, (served != ALL_SERVED).then_some(served as usize));
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(calls.len());
+    for (pcb, func, mask, mut areas) in calls {
+        let mut b = Vec::new();
+        let stop = match engine.call(&mut s, &func, pcb, Some(&mask), &mut areas, None) {
+            Ok(c) => {
+                put_result(&mut b, &c, &s.masks[pcb], &areas[..areas.len().min(1)]);
+                c.abend.is_some()
+            }
+            Err(e) => {
+                b.extend_from_slice(&(-1i32).to_be_bytes());
+                b.extend_from_slice(&[0, 0, 0, 0, 0]);
+                put_lp(&mut b, e.error.as_bytes());
+                true
+            }
+        };
+        bodies.push(b);
+        if stop {
+            break;
+        }
+    }
+    let mut b = Vec::new();
+    put_varint(&mut b, bodies.len() as u64);
+    for item in &bodies {
+        put_lp(&mut b, item);
+    }
+    Ok((op::DLI_READS_RESULT, b))
+}
+
 /// The DLI_RESULT body of a database or system service call through `pcb` (spec/dli-programs.md 3.4).
 fn call_body(s: &Scheduled, pcb: u16, areas: &[Vec<u8>], c: &Called) -> Vec<u8> {
     let mut b = vec![];
@@ -287,6 +595,17 @@ fn call_body(s: &Scheduled, pcb: u16, areas: &[Vec<u8>], c: &Called) -> Vec<u8> 
     let written = if pcb == 0 { areas.len() } else { areas.len().min(1) };
     put_result(&mut b, c, &s.masks[pcb as usize], &areas[..written]);
     b
+}
+
+/// The DLI_RESULT bodies of the results run ahead of a call.
+fn ahead_bodies(more: &[oliviadb_dli_serve::AheadResult]) -> Vec<Vec<u8>> {
+    more.iter()
+        .map(|x| {
+            let mut o = vec![];
+            put_result(&mut o, &x.called, &x.mask, std::slice::from_ref(&x.io));
+            o
+        })
+        .collect()
 }
 
 /// The answer to a call that ran no read-ahead: DLI_RESULT, or for DLI_CALL_AHEAD a
@@ -317,14 +636,33 @@ pub enum Now {
 /// call. A call that meets a record only another program's read-ahead holds asks for it to
 /// be taken back in that first attempt, as [`Engine::call`]'s attempts do, and waits for the
 /// answer on the pool.
-pub fn frame_now(app: &crate::App, progs: &Mutex<ConnPrograms>, opcode: u8, body: &[u8]) -> Now {
+pub fn frame_now(app: &crate::App, caller: Option<&Caller>, session: &str, progs: &Mutex<ConnPrograms>, opcode: u8, body: &[u8], budget: usize) -> Now {
     let ahead_frame = opcode == op::DLI_CALL_AHEAD;
-    if opcode != op::DLI_CALL && !ahead_frame {
+    if opcode != op::DLI_CALL && !ahead_frame && opcode != op::DLI_CALL_GROUP {
         return Now::Pool;
     }
     let Some(dli) = app.dli.as_ref() else { return Now::Pool };
     if dli.programs.is_none() {
         return Now::Pool;
+    }
+    if opcode == op::DLI_CALL_GROUP {
+        let engine = dli.engine();
+        // A malformed group is `frame`'s to refuse.
+        let Ok(mut g) = parse_group(progs, Rd::new(body), budget, false) else { return Now::Pool };
+        let fits = g.calls.len() <= GROUP_NOW_MAX && {
+            let s = g.claim.get();
+            g.calls.iter().all(|(f, _)| engine.may_try(&s, f, g.pcb))
+        };
+        if !fits {
+            return Now::Pool;
+        }
+        return match run_group(engine, &mut g, true) {
+            Some(out) => Now::Done(out),
+            None => {
+                let engine = engine.clone();
+                Now::Rest(Box::new(move || run_group(&engine, &mut g, false).expect("a group that may wait answers")))
+            }
+        };
     }
     // The frame's fields as `frame` reads them; anything unusual is `frame`'s to answer.
     let parsed = (|| -> Result<_, crate::wire::ProtoErr> {
@@ -343,13 +681,31 @@ pub fn frame_now(app: &crate::App, progs: &Mutex<ConnPrograms>, opcode: u8, body
             areas.push(r.lp()?.to_vec());
         }
         let (served, ahead) = if ahead_frame { (r.u16()?, r.u16()?) } else { (ALL_SERVED, 0) };
+        // A call pattern (3.6, "Patterns"): whether it is new to the server, and its bytes.
+        let pat = if ahead_frame && !r.at_end() { Some((r.u8()? == 1, r.lp()?.to_vec())) } else { None };
         r.end()?;
-        Ok(Some((n, pcb, func, seq, mask, areas, served, ahead)))
+        Ok(Some((n, pcb, func, seq, mask, areas, served, ahead, pat)))
     })();
-    let Ok(Some((n, pcb, func, seq, mask, mut areas, served, ahead))) = parsed else { return Now::Pool };
+    let Ok(Some((n, pcb, func, seq, mask, mut areas, served, ahead, pat))) = parsed else { return Now::Pool };
+    let pattern = match pat {
+        Some((new, b)) => match oliviadb_dli::pattern::Pattern::decode(&b) {
+            Ok(p) => Some((new, p)),
+            // A malformed pattern is `frame`'s to refuse.
+            Err(_) => return Now::Pool,
+        },
+        None => None,
+    };
+    let keep = ahead_frame && ahead == KEEP_AHEAD;
+    let ahead = if keep { 0 } else { ahead };
     // A commit point (a sequence number), INQY through the AIB and a read-ahead go the usual
     // way.
-    if seq > 0 || pcb == AIB_INQY || ahead > 0 {
+    if seq > 0 || pcb == AIB_INQY {
+        return Now::Pool;
+    }
+    // A call that asks for a read-ahead runs it here too ([`Engine::try_read_ahead`]): the
+    // batch is CPU work on cached blocks (a few microseconds a call), and answering it on the
+    // blocking pool cost a task, a pool thread and two wake-ups.
+    if ahead > 0 && (pcb == 0 || caller.is_none()) {
         return Now::Pool;
     }
     let engine = dli.engine();
@@ -358,12 +714,80 @@ pub fn frame_now(app: &crate::App, progs: &Mutex<ConnPrograms>, opcode: u8, body
         Err(p) => return Now::Done(Err(p)),
     };
     let mut s = claim.get();
+    if keep {
+        if pcb == 0 || !engine.may_try(&s, &func, pcb as usize) {
+            return Now::Pool;
+        }
+        let served = (served != ALL_SERVED).then_some(served as usize);
+        let Some(kept) = engine.pause_ahead(&mut s, &func, pcb as usize, served, true) else { return Now::Pool };
+        let r = engine.call_now(&mut s, &func, pcb as usize, Some(&mask), &mut areas);
+        return match r {
+            Ok(Some(c)) => {
+                let out = Ok(keep_answer(&call_body(&s, pcb, &areas, &c), kept));
+                if engine.resume_ahead(&mut s, true) {
+                    Now::Done(out)
+                } else {
+                    drop(s);
+                    let engine = engine.clone();
+                    Now::Rest(Box::new(move || {
+                        engine.resume_ahead(&mut claim.get(), false);
+                        out
+                    }))
+                }
+            }
+            Err(r) => {
+                if !engine.resume_ahead(&mut s, true) {
+                    drop(s);
+                    let engine = engine.clone();
+                    return Now::Rest(Box::new(move || {
+                        engine.resume_ahead(&mut claim.get(), false);
+                        Err(refusal(r))
+                    }));
+                }
+                Now::Done(Err(refusal(r)))
+            }
+            Ok(None) => {
+                drop(s);
+                let engine = engine.clone();
+                Now::Rest(Box::new(move || {
+                    let mut s = claim.get();
+                    let r = engine.call(&mut s, &func, pcb as usize, None, &mut areas, None);
+                    engine.resume_ahead(&mut s, false);
+                    let c = r.map_err(refusal)?;
+                    Ok(keep_answer(&call_body(&s, pcb, &areas, &c), kept))
+                }))
+            }
+        };
+    }
     // The program's last read-ahead is settled first, as `frame` does; when that needs the
     // system's lock another call holds, the whole frame goes to the pool (nothing changed).
     if !engine.may_try(&s, &func, pcb as usize) || !engine.try_settle_ahead(&mut s, (served != ALL_SERVED).then_some(served as usize)) {
         return Now::Pool;
     }
+    if ahead > 0
+        && !s.has_revoker()
+        && let Some(rv) = caller.and_then(|c| revoker(c, session, n))
+    {
+        engine.set_revoker(&mut s, rv);
+    }
     match engine.call_now(&mut s, &func, pcb as usize, Some(&mask), &mut areas) {
+        Ok(Some(c)) if ahead > 0 => {
+            let b = call_body(&s, pcb, &areas, &c);
+            let more = if c.abend.is_none() && matches!(c.status, Status::OK | Status::GA | Status::GK) {
+                let (io, ssas) = areas.split_first().map_or((&[][..], &[][..]), |(io, ssas)| (io.as_slice(), ssas));
+                if let Some((new, pt)) = &pattern {
+                    if *new {
+                        oliviadb_core::srvcount::add(&oliviadb_core::srvcount::PATTERN_LEARNED, 1);
+                    }
+                    engine.try_read_ahead_pattern(&mut s, pcb as usize, pt, ahead as usize, budget.saturating_sub(b.len()))
+                } else {
+                    engine.try_read_ahead(&mut s, &func, pcb as usize, io, ssas, ahead as usize, budget.saturating_sub(b.len()))
+                }
+            } else {
+                vec![]
+            };
+            Now::Done(Ok((op::DLI_RESULTS, results(&b, &ahead_bodies(&more)))))
+        }
         Ok(Some(c)) => Now::Done(Ok(answer(ahead_frame, call_body(&s, pcb, &areas, &c)))),
         Err(r) => Now::Done(Err(refusal(r))),
         Ok(None) => {
@@ -478,7 +902,14 @@ pub fn frame(
             engine.settle_ahead(&mut s, (served != ALL_SERVED).then_some(served as usize));
             Ok((op::DLI_DONE, vec![0]))
         }
-        op::DLI_CALL | op::DLI_CALL_AHEAD => {
+        op::DLI_CALL_GROUP => call_group(engine, progs, r, budget),
+        op::DLI_CALL_GROUP_SYNC => call_group_sync(engine, session, progs, r, budget),
+        op::DLI_CALL_READS => call_reads(engine, progs, r, budget),
+        op::DLI_CALL | op::DLI_CALL_AHEAD | op::DLI_EXPLAIN => {
+            let explain = opcode == op::DLI_EXPLAIN;
+            if explain {
+                crate::native::need(caller, oliviadb_mcp::Profile::Admin, "DL/I profiling needs the admin profile")?;
+            }
             let ahead_frame = opcode == op::DLI_CALL_AHEAD;
             let n = r.u32().map_err(bad)?;
             let pcb = r.u16().map_err(bad)?;
@@ -496,9 +927,52 @@ pub fn frame(
             // DLI_CALL_AHEAD (spec/dli-programs.md 3.6): how many results of the program's
             // last read-ahead it was given, and how many calls to run ahead of this one.
             let (served, ahead) = if ahead_frame { (r.u16().map_err(bad)?, r.u16().map_err(bad)?) } else { (ALL_SERVED, 0) };
+            // A call pattern (3.6, "Patterns"): whether it is new to the server, and its bytes.
+            let pattern = if ahead_frame && !r.at_end() {
+                let new = r.u8().map_err(bad)? == 1;
+                let p = oliviadb_dli::pattern::Pattern::decode(r.lp().map_err(bad)?)
+                    .map_err(|e| Problem::new(400, "invalid-request", format!("DLI_CALL_AHEAD: {e}")))?;
+                Some((new, p))
+            } else {
+                None
+            };
             r.end().map_err(bad)?;
+            let keep = ahead_frame && ahead == KEEP_AHEAD && pcb > 0 && pcb != AIB_INQY && seq == 0;
+            let ahead = if ahead == KEEP_AHEAD { 0 } else { ahead };
             let claim = Claim::of(progs, n)?;
             let mut s = claim.get();
+            if keep {
+                let served = (served != ALL_SERVED).then_some(served as usize);
+                let kept = engine.pause_ahead(&mut s, &func, pcb as usize, served, false).unwrap_or(false);
+                let r = engine.call(&mut s, &func, pcb as usize, Some(&mask), &mut areas, None);
+                engine.resume_ahead(&mut s, false);
+                let c = r.map_err(refusal)?;
+                let mut b = vec![];
+                put_result(&mut b, &c, &s.masks[pcb as usize], &areas[..areas.len().min(1)]);
+                return Ok(keep_answer(&b, kept));
+            }
+            if explain {
+                use oliviadb_dli::program::Func;
+                if pcb == 0 || pcb == AIB_INQY || seq != 0 || !matches!(s.db_function(&func), Some(Func::Gu | Func::Gn | Func::Gnp)) {
+                    return Err(Problem::new(400, "invalid-request", "DLI_EXPLAIN takes GU, GN or GNP on a database PCB, without a commit sequence"));
+                }
+                let (called, stats) = oliviadb_observe::profile(|| engine.call(&mut s, &func, pcb as usize, Some(&mask), &mut areas, None));
+                let called = called.map_err(refusal)?;
+                let json = serde_json::json!({
+                    "plan": {
+                        "path": stats.dli.path,
+                        "access": stats.dli.access,
+                        "index": stats.dli.index,
+                        "segments_visited": stats.dli.segments_visited,
+                    },
+                    "stats": crate::observability::stats_json(&stats),
+                    "status": called.status.to_string(),
+                    "abended": called.abend.is_some(),
+                });
+                let mut reply = 200u16.to_be_bytes().to_vec();
+                put_lp(&mut reply, json.to_string().as_bytes());
+                return Ok((crate::wire::op::JSON, reply));
+            }
             engine.settle_ahead(&mut s, (served != ALL_SERVED).then_some(served as usize));
             if ahead_frame
                 && ahead > 0
@@ -538,19 +1012,18 @@ pub fn frame(
             }
             let more = if ahead > 0 && seq == 0 && pcb > 0 && c.abend.is_none() && matches!(c.status, Status::OK | Status::GA | Status::GK) {
                 let (io, ssas) = areas.split_first().map_or((&[][..], &[][..]), |(io, ssas)| (io.as_slice(), ssas));
-                engine.read_ahead(&mut s, &func, pcb as usize, io, ssas, ahead as usize, budget.saturating_sub(b.len()))
+                if let Some((new, pt)) = &pattern {
+                    if *new {
+                        oliviadb_core::srvcount::add(&oliviadb_core::srvcount::PATTERN_LEARNED, 1);
+                    }
+                    engine.read_ahead_pattern(&mut s, pcb as usize, pt, ahead as usize, budget.saturating_sub(b.len()))
+                } else {
+                    engine.read_ahead(&mut s, &func, pcb as usize, io, ssas, ahead as usize, budget.saturating_sub(b.len()))
+                }
             } else {
                 vec![]
             };
-            let bodies: Vec<Vec<u8>> = more
-                .iter()
-                .map(|x| {
-                    let mut o = vec![];
-                    put_result(&mut o, &x.called, &x.mask, std::slice::from_ref(&x.io));
-                    o
-                })
-                .collect();
-            Ok((op::DLI_RESULTS, results(&b, &bodies)))
+            Ok((op::DLI_RESULTS, results(&b, &ahead_bodies(&more))))
         }
         op::DLI_LAYOUT => {
             // A call site's layout (spec/dli-programs.md 3.5): the I/O area of the program's

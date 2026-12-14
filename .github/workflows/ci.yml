@@ -130,6 +130,23 @@ jobs:
           pip install --require-hashes -r docs/requirements.txt
           mkdocs build --strict
 
+  # The crates `oliviadb-embedded` is built from, packaged and built from their packages as
+  # crates.io would (`cargo publish --dry-run`: the packaged files are enough to build, and the
+  # dependency graph resolves with the versions the manifests name). The release publishes them in
+  # this order (release.yml, job crates).
+  crates-package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo publish --dry-run
+        run: |
+          args=""
+          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do args="$args -p oliviadb-$c"; done
+          cargo publish --dry-run --locked $args
+
   # The documentation's examples (tools/docs-snippets.py): the HTTP examples (with redis-cli on
   # the Redis facade) against a server built here, the SQL page's psql session, the DL/I examples in C and GnuCOBOL against liboliviadb_dli. The SDK and DL/I
   # binding examples need the SDKs' checkouts and are reported SKIPPED here; the release smoke
@@ -147,6 +164,30 @@ jobs:
         run: cargo build --release --locked -p oliviadb-server -p oliviadb-ops -p oliviadb-sql -p oliviadb-dli-lib
       - name: Run the examples
         run: python3 tools/docs-snippets.py
+
+  # The upgrade test (tools/upgrade-test/upgrade.sh): the previous published release writes
+  # aggregates, agent memory, vectors, proposals and DL/I segments to a directory; the build here
+  # starts on it and reads and writes everything; the format mark and the way back (the refusal of
+  # a release that knows the mark, else the restored backup) are checked. UPGRADE_FROM is the
+  # release before the one in Cargo.toml: change it with the version.
+  upgrade:
+    runs-on: ubuntu-24.04
+    env:
+      UPGRADE_FROM: "0.4.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the server, the command line and the DL/I library
+        run: cargo build --release --locked -p oliviadb-server -p oliviadb-ops -p oliviadb-dli-lib
+      - name: Upgrade from the last release
+        run: |
+          sh tools/upgrade-test/new-dir.sh target "$RUNNER_TEMP/new"
+          # Before the version bump the tree still has the released number.
+          here=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$here" = "$UPGRADE_FROM" ] && export OLIVIADB_UPGRADE_ALLOW_SAME=1
+          bash tools/upgrade-test/upgrade.sh "$UPGRADE_FROM" "$RUNNER_TEMP/new" "$RUNNER_TEMP/upgrade"
 
   deny:
     runs-on: ubuntu-24.04

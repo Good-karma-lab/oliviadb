@@ -1636,6 +1636,13 @@ impl Memory {
             it.r#ref = format!("m{}", it.node % 1_000_000);
         }
         kept.retain(|it| !already.contains(&it.r#ref));
+        // Text the guard flagged is not in the pack: those items go last, however they scored.
+        kept.sort_by_key(|it| it.kind == "episode" && idx.nodes.get(&it.node).is_some_and(|n| n.risk >= 0.5));
+        // An item's `tokens` is what its line adds to the prompt (`[ref] text`), not the budget
+        // reservation used while choosing.
+        for it in kept.iter_mut() {
+            it.tokens = tk.count(&format!("[{}] {}\n", it.r#ref, it.text));
+        }
         // Without an injection guard no episode text was checked: the pack says so above its
         // episodes, so that the reader does not take the text for vetted. The notice counts
         // in the budget: lowest-ranked items go until the pack fits again.

@@ -5,6 +5,9 @@
 //! loaded here, ordered by bytes as the C collation of PostgreSQL 16 does (documentation,
 //! 23.2 "Collation Support").
 
+// The tests take turns (`serial`); each runs on its own thread, so holding the lock across an await is intended.
+#![allow(clippy::await_holding_lock)]
+
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::{Config, Memory};
 use oliviadb_server::auth::{ApiKey, AuthConfig, sha256};
@@ -101,6 +104,7 @@ fn user(principal: &str, attrs: &[(&str, &str)], scan_rows: Option<u64>) -> SqlU
         principal: principal.into(),
         attrs: attrs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
         limits: Limits { scan_rows, timeout_ms: Some(10_000) },
+        profile: false,
     }
 }
 
@@ -131,6 +135,14 @@ fn t(v: &[&str]) -> Vec<Option<String>> {
 
 /// Ids chosen to disturb an order that is not byte order: prefixes of each other, a space,
 /// upper and lower case, a character outside ASCII.
+/// The listing test below flips a process-wide switch (`LISTING_INDEX_OFF`) that changes how many
+/// entries every other statement of this binary reads: the tests take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const ODD: &[&str] = &["A", "AB", "A B", "B", "a", "ab", "\u{e9}", "Z9"];
 
 async fn put(a: std::net::SocketAddr, path: &str, fields: Value) {
@@ -172,6 +184,7 @@ fn page(s: &mut Session, after: &str, limit: usize) -> Vec<String> {
 
 #[tokio::test]
 async fn a_keyset_page_reads_about_a_page_of_entries() {
+    let _turn = serial();
     let (a, app) = start("page").await;
     let ids = big(a, 150).await;
     // 158 customers hold 158 * (1 + 2 + 6 + 1) = 1580 entries: a scan limit of 100 refuses any
@@ -204,6 +217,7 @@ async fn a_keyset_page_reads_about_a_page_of_entries() {
 
 #[tokio::test]
 async fn bounds_and_orders_the_plan_cannot_use_still_give_the_right_rows() {
+    let _turn = serial();
     let (a, app) = start("page-other").await;
     let ids = big(a, 30).await;
     let mut s = session(&app, "svc-admin", &[], None);
@@ -238,6 +252,7 @@ async fn bounds_and_orders_the_plan_cannot_use_still_give_the_right_rows() {
 
 #[tokio::test]
 async fn a_lookup_through_an_index_reads_the_entry_and_the_record() {
+    let _turn = serial();
     let (a, app) = start("lookup").await;
     let _ids = big(a, 150).await;
     let mut s = session(&app, "svc-admin", &[], Some(100));
@@ -256,4 +271,69 @@ async fn a_lookup_through_an_index_reads_the_entry_and_the_record() {
     // A condition that is not an equality on every part of the index still scans (and the scan limit applies).
     let e = err(&mut s, "SELECT k.pan FROM card k WHERE k.pan > 'PAN00100'");
     assert!(e.starts_with("54000"), "{e}");
+}
+
+#[tokio::test]
+async fn listing_index_and_direct_decode_match_main_tree_walk() {
+    let _turn = serial();
+    use std::sync::atomic::Ordering;
+    let (a, app) = start("listing-fast").await;
+    let _ids = big(a, 60).await;
+    app.native.as_ref().unwrap().maintain().unwrap();
+
+    let queries = [
+        "SELECT id, name, branch FROM customer WHERE id > 'C010' ORDER BY id LIMIT 15",
+        "SELECT id, name, branch FROM customer WHERE id >= 'C010' AND id < 'C025' ORDER BY id LIMIT 50",
+        "SELECT id, name, branch FROM customer WHERE id <= 'C040' ORDER BY id DESC LIMIT 10",
+        "SELECT id, name, branch FROM customer ORDER BY id DESC LIMIT 5 OFFSET 2",
+        "SELECT id, name, branch FROM customer WHERE id > 'C005' AND branch = 'B1' ORDER BY id LIMIT 6",
+        "SELECT id, id, name FROM customer WHERE id > 'C020' ORDER BY id LIMIT 4",
+        "SELECT id, upper(name) FROM customer WHERE id > 'C020' ORDER BY id LIMIT 4",
+        "SELECT DISTINCT branch FROM customer WHERE id > 'C000' ORDER BY branch",
+        "SELECT id, name, branch FROM customer WHERE id = 'C015'",
+    ];
+
+    let mut s_on = session(&app, "svc-admin", &[], None);
+    let li_before = oliviadb_server::native::listing_index_reads();
+    let dr_before = oliviadb_server::sql::direct_row_decodes();
+    let mut with_index = Vec::with_capacity(queries.len());
+    for q in queries {
+        with_index.push(rows(&mut s_on, q));
+    }
+    assert!(oliviadb_server::native::listing_index_reads() > li_before, "SQL page should use the listing index");
+    assert!(oliviadb_server::sql::direct_row_decodes() > dr_before, "SQL page should use direct row decoding");
+
+    oliviadb_server::native::LISTING_INDEX_OFF.store(true, Ordering::Relaxed);
+    let mut s_off = session(&app, "svc-admin", &[], None);
+    let mut without_index = Vec::with_capacity(queries.len());
+    for q in queries {
+        without_index.push(rows(&mut s_off, q));
+    }
+    oliviadb_server::native::LISTING_INDEX_OFF.store(false, Ordering::Relaxed);
+
+    for ((q, a), b) in queries.iter().zip(with_index).zip(without_index) {
+        assert_eq!(a, b, "listing index vs main tree mismatch for: {q}");
+    }
+
+    // No LIMIT: the rows come in key order from the store and the statement does not sort them
+    // again, so the order must be the bytes' order (PostgreSQL 16 documentation, 23.2, the C
+    // collation) of the ids loaded, whatever the odd ids (prefixes, a blank, case, a non-ASCII
+    // letter) are; descending is its reverse.
+    let ids = {
+        let mut v: Vec<String> = (0..60).map(|i| format!("C{i:03}")).collect();
+        v.extend(ODD.iter().map(|s| s.to_string()));
+        v.sort();
+        v
+    };
+    let mut s = session(&app, "svc-admin", &[], None);
+    assert_eq!(col0(rows(&mut s, "SELECT id FROM customer ORDER BY id")), ids);
+    assert_eq!(col0(rows(&mut s, "SELECT id, name FROM customer ORDER BY id")), ids);
+    let mut rev = ids.clone();
+    rev.reverse();
+    assert_eq!(col0(rows(&mut s, "SELECT id FROM customer ORDER BY id DESC")), rev);
+    assert_eq!(
+        col0(rows(&mut s, "SELECT id FROM customer WHERE id > 'C010' ORDER BY id")),
+        ids.iter().filter(|i| i.as_str() > "C010").cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(col0(rows(&mut s, "SELECT id FROM customer ORDER BY id DESC NULLS FIRST")), rev, "NULLS FIRST changes nothing without NULLs");
 }

@@ -101,3 +101,18 @@ fn kyc_agent_psb_round_trips() {
 fn ops_agent_psb_round_trips() {
     round_trip(OPS);
 }
+
+/// Issue 149: a MASK statement with operands that do not exist is named, with its line, the
+/// way an unknown operand of any statement is; the error does not claim a missing PSBGEN.
+#[test]
+fn a_mask_with_unknown_operands_is_named() {
+    let bad = "         PCB   TYPE=DB,DBDNAME=CUSTDB,PROCOPT=G,KEYLEN=8
+         SENSEG NAME=CUST,PARENT=0
+         PSBGEN LANG=COBOL,PSBNAME=AGENTPSB
+         MASK  DBDNAME=CUSTDB,SEGMENT=CUST,FIELD=NAME,TYPE=PARTIAL,KEEP=3
+         END
+";
+    let e = AgentPsb::parse(bad).unwrap_err();
+    assert!(e.contains("PSB AGENTPSB") && e.contains("line 4") && e.contains("MASK") && e.contains("TYPE"), "{e}");
+    assert!(!e.contains("no PSBGEN"), "{e}");
+}

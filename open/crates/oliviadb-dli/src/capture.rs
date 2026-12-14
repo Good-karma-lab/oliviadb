@@ -302,6 +302,9 @@ impl System {
                 };
                 let fresh = !twins.iter().any(|(k, _)| *k == full);
                 writes.push((full.clone(), Some(c.data.clone())));
+                if !crate::store::is_plain_ascii_key(st.key_of(seg, &c.data)) {
+                    writes.push((st.nonplain_key(seg), Some(vec![1])));
+                }
                 writes.extend(st.index_writes(&full, None, Some(&c.data), rt.charset, &lpk).map_err(Error::Invalid)?);
                 fresh
             }

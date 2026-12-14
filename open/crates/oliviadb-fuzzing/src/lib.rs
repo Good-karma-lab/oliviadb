@@ -222,7 +222,13 @@ fn dli_app() -> &'static Arc<oliviadb_server::App> {
             runtime: oliviadb_dli::Runtime::ASCII_BE,
             views: vec![],
             randomizers: vec![],
-            programs: Some(ProgramsConfig { unix: None, lock_timeout: Some(std::time::Duration::from_millis(10)), grants }),
+            programs: Some(ProgramsConfig {
+                unix: None,
+                lock_timeout: Some(std::time::Duration::from_millis(10)),
+                record_prefetch_bytes: None,
+                pattern_bytes: None,
+                grants,
+            }),
         };
         let dli = Dli::open(&cfg).expect("DL/I system");
         let mem = oliviadb_memory::Memory::open(oliviadb_memory::Config::new(d.join("mem"), oliviadb_testkit::key("fuzz-dli"))).expect("memory");
@@ -243,13 +249,16 @@ fn dli_app() -> &'static Arc<oliviadb_server::App> {
 /// reaches the call path. At the end the connection ends as a dropped socket does.
 pub fn dli_frames(data: &[u8]) {
     use oliviadb_server::dli_programs::{ConnPrograms, end_connection, frame, op};
-    const OPS: [u8; 16] = [
+    const OPS: [u8; 19] = [
         op::DLI_SCHEDULE,
         op::DLI_CALL,
         op::DLI_CALL_AHEAD,
         op::DLI_SETTLE,
         op::DLI_WATCH,
         op::DLI_TAKE_BACK,
+        op::DLI_CALL_GROUP,
+        op::DLI_CALL_GROUP_SYNC,
+        op::DLI_CALL_READS,
         op::DLI_RESULTS,
         op::DLI_END,
         op::DLI_OUTCOME,

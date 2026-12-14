@@ -75,6 +75,22 @@ public class Teller {
         }
         // prefix: the first key part.
         eq(amounts(db.list(Customer.key("C1").account("A1").txns()).prefix(T1).send()), List.of("-4.50", "-3.00"), "prefix");
+        // count (native-protocol.md 4.6): the nodes the profile shows. A count past the first page reads
+        // at that page's version (as_of), which this profile (consistency strong) does not allow: 403.
+        var txns = Customer.key("C1").account("A1").txns();
+        eq(db.list(txns).count(), 3L, "count");
+        try {
+            db.list(txns).limit(2).count();
+            throw new AssertionError("a count over pages under consistency strong");
+        } catch (OliviaDbException e) {
+            eq(e.status(), 403, "count pages");
+        }
+        // where: the nodes of a page that hold the value.
+        eq(amounts(db.list(txns, w -> w.merchant(new com.oliviadb.client.dsl.Ref<>("M1"))).send()), List.of("-4.50", "-3.00"), "where");
+        eq(db.list(txns, w -> w.merchant(new com.oliviadb.client.dsl.Ref<>("M2"))).count(), 1L, "where count");
+        // A page of `limit` examined: the first examines the newest only (M2), has no match and goes on.
+        var first = db.list(txns, w -> w.merchant(new com.oliviadb.client.dsl.Ref<>("M1"))).limit(1).send();
+        eq(List.of(first.nodes().size(), first.next() != null), List.of(0, true), "where first page");
         // More than the grant's limit is refused before anything is sent (the server's 403 is the same
         // refusal), and a listing without limit(n) asks for the limit, not the server's default.
         try {
@@ -90,14 +106,14 @@ public class Teller {
         eq(db.list(Customer.key("C1").accounts()).send().nodes().get(0).status(), AccountStatus.CLOSED, "closed");
 
         // insert Customer/{id}/Note: an unkeyed twin, at the end, then one before it.
-        String o1 = db.insert(Customer.key("C1").notes(), new Note.New("called back")).send().path().replace("Customer/C1/Note/~", "");
-        String o2 = db.insert(Customer.key("C1").notes(), new Note.New("first")).position(Position.before(o1)).send().path()
+        String o1 = db.insert(Customer.key("C1").notes(), new Note.New("called back")).path().replace("Customer/C1/Note/~", "");
+        String o2 = db.insert(Customer.key("C1").notes(), new Note.New("first"), Position.before(o1)).path()
                 .replace("Customer/C1/Note/~", "");
         if (o2.compareTo(o1) >= 0) {
             throw new AssertionError("before: a smaller ordinal (" + o2 + " < " + o1 + ")");
         }
         // Under another branch's customer the parent is not visible.
-        eq(status(() -> db.insert(Customer.key("C2").notes(), new Note.New("x")).send()), 404, "C2 note");
+        eq(status(() -> db.insert(Customer.key("C2").notes(), new Note.New("x"))), 404, "C2 note");
 
         // lookup card_by_pan -> Customer: the record's root as the get grant shows it.
         eq(db.lookup(Index.cardByPan("4111111111111111")).send().map(h -> h.root().name()), Optional.of("Ada Lovelace"), "lookup");

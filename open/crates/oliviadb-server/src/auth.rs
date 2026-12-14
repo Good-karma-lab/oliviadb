@@ -10,6 +10,12 @@
 //!   `azp` or `sub`.
 //! * Scopes to profiles: `oliviadb.read`, `oliviadb.memory`, `oliviadb.admin` (`scope` string or `scp`
 //!   list).
+//! * The issuer's keys come from a file (`jwks_file`, read again each second) or from the
+//!   issuer's URL (`jwks_url`, [`RemoteJwks`]): fetched in the background, again when the
+//!   response's `Cache-Control` freshness (RFC 9111) runs out, within the configured bounds, at
+//!   once when a token names a `kid` the set does not hold (RFC 7517 section 4.5: a rotation),
+//!   and the last good set is used for at most `jwks_max_stale_s` after the last good fetch:
+//!   after that every token is refused (fail closed).
 //! * API keys (development, and clients such as Mem0's that send `Authorization: Token
 //!   <key>`): configured by SHA-256 digest with a fixed identity; compared in constant
 //!   time. A key may have an `id` (named in the audit log instead of the key) and an expiry
@@ -57,6 +63,8 @@ pub struct JwtConfig {
     /// error).
     pub jwks_file: Option<std::path::PathBuf>,
     pub jwks_cache: JwksCache,
+    /// The issuer's key set fetched from a URL, instead of `jwks_file`.
+    pub jwks_remote: Option<std::sync::Arc<RemoteJwks>>,
 }
 
 /// The keys last read from [`JwtConfig::jwks_file`], shared by the clones of a configuration.
@@ -65,6 +73,206 @@ pub struct JwksCache(std::sync::Arc<std::sync::Mutex<Option<(Value, std::time::I
 
 /// How often the JWKS file is read again, at most.
 pub const JWKS_REREAD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The issuer's JSON Web Key Set (RFC 7517) fetched from a URL by a background thread.
+///
+/// * The first fetch is waited for (at most 5 s) by the first token checked; until a set has
+///   been fetched every token is refused.
+/// * A fetch is repeated when the freshness the response states (`Cache-Control: max-age`
+///   less `Age`; `no-store`/`no-cache` mean the lower bound) has passed, kept within
+///   `min_refresh..=max_refresh`; `refresh` is used when the response states none. A failed
+///   fetch (no answer, a status other than 200, a body that is not a key set or has no keys)
+///   leaves the last good set in use and is retried after `min_refresh`, doubling up to
+///   `refresh`.
+/// * A token whose `kid` the set does not hold asks for a fetch, at most once per
+///   `min_refresh` (so a token with a made-up `kid` cannot make the server fetch in a loop);
+///   that token is refused, the next one with the new `kid` is checked against the new set.
+/// * The last good set stays in use for `max_stale` after it was fetched; later every token
+///   is refused until a fetch succeeds.
+#[derive(Debug)]
+pub struct RemoteJwks {
+    pub url: String,
+    pub ca_file: Option<std::path::PathBuf>,
+    pub refresh: std::time::Duration,
+    pub min_refresh: std::time::Duration,
+    pub max_refresh: std::time::Duration,
+    pub max_stale: std::time::Duration,
+    state: std::sync::Mutex<RemoteState>,
+    changed: std::sync::Condvar,
+    /// A fetch is wanted: 1 when a token named an unknown `kid`, 2 when an operator asked.
+    wanted: std::sync::atomic::AtomicU8,
+    started: std::sync::Once,
+    tls: std::sync::Mutex<Option<std::sync::Arc<rustls::ClientConfig>>>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteState {
+    keys: Option<Value>,
+    last_ok: Option<std::time::Instant>,
+    last_attempt: Option<std::time::Instant>,
+    next_due: Option<std::time::Instant>,
+    retries: u32,
+    fetches: u64,
+    failures: u64,
+    last_error: Option<String>,
+}
+
+/// What a [`RemoteJwks`] has done, for the metrics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JwksStatus {
+    pub fetches: u64,
+    pub failures: u64,
+    pub keys: usize,
+    /// Seconds since the last good fetch; None before the first.
+    pub age_s: Option<f64>,
+    /// Whether tokens are refused now: nothing fetched yet, or the last good set is too old.
+    pub expired: bool,
+}
+
+/// The most a JWKS answer may hold.
+const JWKS_MAX_BYTES: usize = 1 << 20;
+
+impl RemoteJwks {
+    pub fn new(
+        url: String,
+        ca_file: Option<std::path::PathBuf>,
+        refresh: std::time::Duration,
+        min_refresh: std::time::Duration,
+        max_refresh: std::time::Duration,
+        max_stale: std::time::Duration,
+    ) -> RemoteJwks {
+        RemoteJwks {
+            url,
+            ca_file,
+            refresh,
+            min_refresh,
+            max_refresh,
+            max_stale,
+            state: Default::default(),
+            changed: Default::default(),
+            wanted: Default::default(),
+            started: std::sync::Once::new(),
+            tls: Default::default(),
+        }
+    }
+
+    /// Fetch again as soon as possible (an operator asked: reload).
+    pub fn refresh_now(&self) {
+        self.wanted.store(2, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn status(&self) -> JwksStatus {
+        let st = self.state.lock().unwrap();
+        JwksStatus {
+            fetches: st.fetches,
+            failures: st.failures,
+            keys: st.keys.as_ref().and_then(|k| k["keys"].as_array()).map_or(0, Vec::len),
+            age_s: st.last_ok.map(|t| t.elapsed().as_secs_f64()),
+            expired: st.last_ok.is_none_or(|t| t.elapsed() > self.max_stale),
+        }
+    }
+
+    fn start(self: &std::sync::Arc<Self>) {
+        self.started.call_once(|| {
+            let w = std::sync::Arc::downgrade(self);
+            let _ = std::thread::Builder::new().name("jwks-refresh".into()).spawn(move || {
+                // The thread ends when the configuration that owns the set is dropped.
+                while let Some(r) = w.upgrade() {
+                    r.tick();
+                    drop(r);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+        });
+    }
+
+    fn tick(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = std::time::Instant::now();
+        let want = self.wanted.load(SeqCst);
+        {
+            let st = self.state.lock().unwrap();
+            let due = st.next_due.is_none_or(|d| now >= d);
+            let asked = want == 2 || (want == 1 && st.last_attempt.is_none_or(|t| now.duration_since(t) >= self.min_refresh));
+            if !due && !asked {
+                return;
+            }
+        }
+        self.wanted.store(0, SeqCst);
+        let got = self.fetch();
+        let mut st = self.state.lock().unwrap();
+        st.last_attempt = Some(std::time::Instant::now());
+        match got {
+            Ok((keys, fresh)) => {
+                st.fetches += 1;
+                st.keys = Some(keys);
+                st.last_ok = Some(std::time::Instant::now());
+                st.retries = 0;
+                st.last_error = None;
+                let wait = fresh.unwrap_or(self.refresh).clamp(self.min_refresh, self.max_refresh);
+                st.next_due = Some(std::time::Instant::now() + wait);
+            }
+            Err(e) => {
+                st.failures += 1;
+                if st.last_ok.is_some() {
+                    crate::elog!(
+                        "oliviadb-server: JWKS {}: {e}; the last good key set stays in use for at most {} s after its fetch",
+                        self.url,
+                        self.max_stale.as_secs()
+                    );
+                } else {
+                    crate::elog!("oliviadb-server: JWKS {}: {e}; no key set yet, tokens are refused", self.url);
+                }
+                st.last_error = Some(e);
+                let wait = self.min_refresh.saturating_mul(1u32 << st.retries.min(16)).min(self.refresh.max(self.min_refresh));
+                st.retries = st.retries.saturating_add(1);
+                st.next_due = Some(std::time::Instant::now() + wait);
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn fetch(&self) -> Result<(Value, Option<std::time::Duration>), String> {
+        let tls = if self.url.starts_with("https://") {
+            let mut t = self.tls.lock().unwrap();
+            if t.is_none() {
+                *t = Some(crate::models_external::client_tls(self.ca_file.as_deref())?);
+            }
+            t.clone()
+        } else {
+            None
+        };
+        let a = crate::models_external::http_get(&self.url, tls.as_ref(), std::time::Duration::from_secs(10), JWKS_MAX_BYTES)?;
+        if a.status != 200 {
+            return Err(format!("answered {}", a.status));
+        }
+        let v: Value = serde_json::from_slice(&a.body).map_err(|e| format!("not JSON: {e}"))?;
+        match v["keys"].as_array() {
+            Some(k) if !k.is_empty() => Ok((v, a.fresh_for)),
+            Some(_) => Err("a key set without keys".into()),
+            None => Err("no keys array (RFC 7517 section 5)".into()),
+        }
+    }
+
+    /// The set in use, or why there is none.
+    fn keys(self: &std::sync::Arc<Self>) -> Result<Value, Unauthorized> {
+        self.start();
+        let mut st = self.state.lock().unwrap();
+        if st.last_attempt.is_none() {
+            let (g, _) = self.changed.wait_timeout_while(st, std::time::Duration::from_secs(5), |s| s.last_attempt.is_none()).unwrap();
+            st = g;
+        }
+        match (&st.keys, st.last_ok) {
+            (Some(k), Some(t)) if t.elapsed() <= self.max_stale => Ok(k.clone()),
+            (Some(_), Some(t)) => Err(Unauthorized(format!(
+                "the issuer's key set could not be refreshed for {} s (limit {} s); tokens are refused until it is",
+                t.elapsed().as_secs(),
+                self.max_stale.as_secs()
+            ))),
+            _ => Err(Unauthorized(format!("the issuer's key set has not been fetched: {}", st.last_error.as_deref().unwrap_or("not yet")))),
+        }
+    }
+}
 
 /// One API key: the hex SHA-256 of the key and the identity it stands for.
 #[derive(Debug, Clone)]
@@ -92,6 +300,19 @@ fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Whether two digests are equal, in time that does not depend on where they differ: the
+/// bytes are folded together with no early exit (`ring`'s own constant-time comparison is
+/// deprecated for use outside `ring`).
+pub fn digest_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    std::hint::black_box(a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
+}
+
+/// How an API key is named in logs and metrics when it has no `id`: `sha256:` and the first 8
+/// hex digits of the stored digest (the digest, never the key).
+pub fn key_label(k: &ApiKey) -> String {
+    k.id.clone().unwrap_or_else(|| format!("sha256:{}", k.sha256.iter().take(4).map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
 pub fn sha256(b: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, b);
     let mut o = [0u8; 32];
@@ -107,6 +328,7 @@ pub fn profiles_of(scopes: &[&str]) -> Vec<Profile> {
             "oliviadb.read" => Profile::Read,
             "oliviadb.memory" => Profile::Memory,
             "oliviadb.admin" => Profile::Admin,
+            "oliviadb.memory_audit" => Profile::MemoryAudit,
             _ => continue,
         };
         if !v.contains(&p) {
@@ -117,8 +339,36 @@ pub fn profiles_of(scopes: &[&str]) -> Vec<Profile> {
 }
 
 impl AuthConfig {
+    /// A name for the API key a refused request used, for the audit log: the key's `id`
+    /// when it is a key of this server (an expired one), else `sha256:` and the first 8 hex
+    /// digits of the hash of what was sent (never the key), so repeated use of one unknown
+    /// key can be told apart. None: no API key was sent (a token, or no credential).
+    pub fn key_hint(&self, header: Option<&str>) -> Option<String> {
+        self.key_hint_of(&self.api_keys, header)
+    }
+
+    /// [`AuthConfig::key_hint`] over `keys` (the server's current set, which a reload replaces).
+    pub fn key_hint_of(&self, keys: &[ApiKey], header: Option<&str>) -> Option<String> {
+        let (scheme, cred) = header?.trim().split_once(' ')?;
+        let cred = cred.trim();
+        if !(scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token")) || cred.split('.').count() == 3 {
+            return None;
+        }
+        let d = sha256(cred.as_bytes());
+        if let Some(id) = keys.iter().find(|k| digest_eq(&k.sha256, &d)).and_then(|k| k.id.clone()) {
+            return Some(id);
+        }
+        Some(format!("sha256:{}", d.iter().take(4).map(|b| format!("{b:02x}")).collect::<String>()))
+    }
+
     /// Authenticate from the `Authorization` header value.
     pub fn authenticate(&self, header: Option<&str>) -> Result<Caller, Unauthorized> {
+        self.authenticate_with(&self.api_keys, header)
+    }
+
+    /// [`AuthConfig::authenticate`] against `keys` (the server's current set, which a reload
+    /// replaces) instead of the keys the configuration was loaded with.
+    pub fn authenticate_with(&self, keys: &[ApiKey], header: Option<&str>) -> Result<Caller, Unauthorized> {
         let h = header.ok_or_else(|| Unauthorized("missing Authorization header".into()))?.trim();
         let (scheme, cred) = h.split_once(' ').ok_or_else(|| Unauthorized("malformed Authorization header".into()))?;
         let cred = cred.trim();
@@ -129,15 +379,18 @@ impl AuthConfig {
         }
         if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token") {
             let d = sha256(cred.as_bytes());
-            for k in &self.api_keys {
-                if k.sha256.iter().zip(d.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 {
-                    if k.expires_ms.is_some_and(|e| now_s() * 1000 >= e) {
-                        return Err(Unauthorized(format!("API key {}expired", k.id.as_ref().map(|i| format!("{i} ")).unwrap_or_default())));
-                    }
-                    return Ok(Caller { identity: k.identity.clone(), user: None, attrs: k.attrs.clone(), method: "api-key", key_id: k.id.clone() });
+            // Every key is compared, whichever matches: the time taken does not tell which.
+            let mut found = None;
+            for k in keys {
+                if digest_eq(&k.sha256, &d) {
+                    found = Some(k);
                 }
             }
-            return Err(Unauthorized("unknown API key".into()));
+            let Some(k) = found else { return Err(Unauthorized("unknown API key".into())) };
+            if k.expires_ms.is_some_and(|e| now_s() * 1000 >= e) {
+                return Err(Unauthorized(format!("API key {}expired", k.id.as_ref().map(|i| format!("{i} ")).unwrap_or_default())));
+            }
+            return Ok(Caller { identity: k.identity.clone(), user: None, attrs: k.attrs.clone(), method: "api-key", key_id: k.id.clone() });
         }
         Err(Unauthorized(format!("unsupported authorization scheme {scheme}")))
     }
@@ -154,8 +407,11 @@ fn key_bytes(k: &Value, name: &str) -> Result<Vec<u8>, Unauthorized> {
 
 impl JwtConfig {
     /// The keys now: `jwks`, or the file's as last read (read again when due).
-    fn keys(&self) -> Value {
-        let Some(f) = &self.jwks_file else { return self.jwks.clone() };
+    fn keys(&self) -> Result<Value, Unauthorized> {
+        if let Some(r) = &self.jwks_remote {
+            return r.keys();
+        }
+        let Some(f) = &self.jwks_file else { return Ok(self.jwks.clone()) };
         let mut c = self.jwks_cache.0.lock().unwrap();
         let due = c.as_ref().is_none_or(|(_, at)| at.elapsed() >= JWKS_REREAD);
         if due {
@@ -173,15 +429,19 @@ impl JwtConfig {
             };
             *c = Some((new, std::time::Instant::now()));
         }
-        c.as_ref().map(|(v, _)| v.clone()).unwrap()
+        Ok(c.as_ref().map(|(v, _)| v.clone()).unwrap())
     }
 
     fn verify_sig(&self, header: &Value, msg: &[u8], sig: &[u8]) -> Result<(), Unauthorized> {
         let alg = header["alg"].as_str().unwrap_or("");
         let kid = header["kid"].as_str();
-        let keys = self.keys()["keys"].as_array().cloned().unwrap_or_default();
+        let keys = self.keys()?["keys"].as_array().cloned().unwrap_or_default();
         let candidates: Vec<&Value> = keys.iter().filter(|k| kid.is_none_or(|id| k["kid"].as_str() == Some(id))).collect();
         if candidates.is_empty() {
+            // A `kid` the set does not hold: the issuer may have rotated (RFC 7517 section 4.5).
+            if let (Some(r), Some(_)) = (&self.jwks_remote, kid) {
+                r.wanted.store(1, std::sync::atomic::Ordering::SeqCst);
+            }
             return Err(Unauthorized("no key of the issuer matches the token".into()));
         }
         for k in candidates {
@@ -247,11 +507,13 @@ impl JwtConfig {
         if !aud_ok {
             return Err(Unauthorized("token not issued for this server (aud)".into()));
         }
-        let tenant = cl[self.tenant_claim.as_str()]
-            .as_str()
-            .map(String::from)
-            .or_else(|| self.default_tenant.clone())
-            .ok_or_else(|| Unauthorized("token without a tenant".into()))?;
+        let tenant = match cl.get(&self.tenant_claim) {
+            Some(claim) => claim.as_str(),
+            None => self.default_tenant.as_deref(),
+        }
+        .filter(|tenant| !tenant.is_empty())
+        .ok_or_else(|| Unauthorized("token without a valid tenant".into()))?
+        .to_string();
         let sub = cl["sub"].as_str().map(String::from);
         let (principal, user) = match cl["act"]["sub"].as_str() {
             Some(agent) => (agent.to_string(), sub),

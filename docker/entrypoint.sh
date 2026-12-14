@@ -10,13 +10,44 @@
 #   /data/admin-key   the operator key (profiles read and admin), only with
 #                     OLIVIADB_ADMIN_KEY=1 or a key given in OLIVIADB_ADMIN_KEY
 #   /data/sql-password the generated SQL password (when OLIVIADB_SQL_PASSWORD is not given)
-#   /data/server.json the network API's configuration, /data/sql.json the SQL projection's,
-#                     written at every start from the environment
+#   /data/server.json the network API's configuration, written from the environment at each start
+#   /data/sql.json    the SQL projection's configuration, written when it runs separately
 set -eu
 umask 077
 D=/data
-cd "$D"
 
+# Without the demo, do not fall back to its paths, even if an old volume still has them.
+# A complete set of custom paths opts in; an explicit but incomplete request is an error.
+SQLW="${OLIVIADB_SQL_WRITES:-0}"
+case "$SQLW" in 0|1) ;; *) echo "OLIVIADB_SQL_WRITES: expected 1 or 0" >&2; exit 2 ;; esac
+SQL=1
+case "${OLIVIADB_SQL:-}" in
+  0) SQL=0 ;;
+  1|'')
+    if [ "${OLIVIADB_DEMO:-1}" = 0 ]; then
+      if [ "${OLIVIADB_SQL:-}" = 1 ] || [ "$SQLW" = 1 ] ||
+         [ -n "${OLIVIADB_REPLICA:-}${OLIVIADB_LIBRARY:-}${OLIVIADB_AGENT_PSB:-}" ]; then
+        if [ -z "${OLIVIADB_REPLICA:-}" ] || [ -z "${OLIVIADB_LIBRARY:-}" ] || [ -z "${OLIVIADB_AGENT_PSB:-}" ]; then
+          echo "SQL with OLIVIADB_DEMO=0 requires OLIVIADB_REPLICA, OLIVIADB_LIBRARY and OLIVIADB_AGENT_PSB" >&2
+          exit 2
+        fi
+      else
+        SQL=0
+      fi
+    fi ;;
+  *) echo "OLIVIADB_SQL: expected 1 or 0" >&2; exit 2 ;;
+esac
+
+if [ "${1:-}" = --health ]; then
+  # oliviadb-server asks /readyz over TLS on the loopback interface (src/health.rs), and with
+  # --tcp opens the SQL port: the image holds no curl. The Docker healthcheck bounds the probe.
+  if [ "$SQL" = 1 ]; then
+    exec oliviadb-server --health 127.0.0.1:8443 --tcp 127.0.0.1:5432
+  fi
+  exec oliviadb-server --health 127.0.0.1:8443
+fi
+
+cd "$D"
 if [ "${OLIVIADB_DEMO:-1}" != "0" ] && [ ! -d "$D/demo/replica" ]; then
   oliviadb demo --out "$D/demo" --customers "${OLIVIADB_DEMO_CUSTOMERS:-200}" --days "${OLIVIADB_DEMO_DAYS:-60}" --seed "${OLIVIADB_DEMO_SEED:-1}"
 fi
@@ -32,7 +63,6 @@ secret() { # file: a value kept there, made once
   cat "$1"
 }
 KEY="${OLIVIADB_API_KEY:-$(secret "$D/api-key")}"
-SQLPW="${OLIVIADB_SQL_PASSWORD:-$(secret "$D/sql-password")}"
 DIGEST=$(printf %s "$KEY" | sha256sum | cut -d' ' -f1)
 # The application's key has no admin profile: an operator key is a second key, opt in.
 # OLIVIADB_ADMIN_KEY=1 makes one in /data/admin-key; any other value is the key itself. Its
@@ -48,7 +78,10 @@ if [ -n "${ADMIN_KEY:-}" ]; then
   ADMIN_DIGEST=$(printf %s "$ADMIN_KEY" | sha256sum | cut -d' ' -f1)
   ADMIN=", {\"sha256\": \"$ADMIN_DIGEST\", \"tenant\": \"${OLIVIADB_TENANT:-demo}\", \"principal\": \"${OLIVIADB_ADMIN_PRINCIPAL:-admin}\", \"profiles\": [\"read\", \"admin\"]}"
 fi
-VERIFIER=$(printf '%s\n' "$SQLPW" | oliviadb-sql-server --scram)
+if [ "$SQL" = 1 ]; then
+  SQLPW="${OLIVIADB_SQL_PASSWORD:-$(secret "$D/sql-password")}"
+  VERIFIER=$(printf '%s\n' "$SQLPW" | oliviadb-sql-server --scram)
+fi
 
 mkdir -p "$D/tls"
 if [ ! -s "$D/tls/server.pem" ] || [ ! -s "$D/tls/server.key" ]; then
@@ -199,10 +232,7 @@ fi
 # engine that holds the store, and takes INSERT, UPDATE and DELETE as DL/I calls for a profile
 # PSB (OLIVIADB_AGENT_PSB) whose PROCOPT allows them (docs/sql.md, "Writes as DL/I calls").
 # Off by default: oliviadb-sql-server serves the store read only.
-SQLW="${OLIVIADB_SQL_WRITES:-0}"
-case "$SQLW" in 0|1) ;; *) echo "OLIVIADB_SQL_WRITES: 1 or 0, not $SQLW" >&2; exit 2 ;; esac
-[ "${OLIVIADB_SQL:-1}" != "0" ] || SQLW=0
-if [ "$SQLW" = 1 ]; then
+if [ "$SQL" = 1 ] && [ "$SQLW" = 1 ]; then
   SCHEMA="$SCHEMA, \"dli\": {\"store\": \"$REPLICA\", \"library\": \"$LIBRARY\", \"programs\": {\"grants\": {}}},
  \"sql\": {\"listen\": \"0.0.0.0:5432\", \"writes\": true,
          \"users\": [{\"name\": \"${OLIVIADB_SQL_USER:-oliviadb}\", \"password\": \"$VERIFIER\", \"psb\": \"$PSB\"}]}"
@@ -212,14 +242,13 @@ cat > "$D/server.json" <<JSON
  "tls": {"cert": "tls/server.pem", "key": "tls/server.key"},
  "api_keys": [{"sha256": "$DIGEST", "tenant": "${OLIVIADB_TENANT:-demo}", "principal": "${OLIVIADB_PRINCIPAL:-operator}", "profiles": ["read", "memory"]}$ADMIN]}
 JSON
-cat > "$D/sql.json" <<JSON
+# In read-only mode SQL runs beside the network API (tini, PID 1, reaps both).
+if [ "$SQL" = 1 ] && [ "$SQLW" = 0 ]; then
+  cat > "$D/sql.json" <<JSON
 {"listen": "0.0.0.0:5432", "replica": "$REPLICA", "library": "$LIBRARY",
  "tls": {"cert": "tls/server.pem", "key": "tls/server.key"},
  "users": [{"name": "${OLIVIADB_SQL_USER:-oliviadb}", "password": "$VERIFIER", "psb": "$PSB"}]}
 JSON
-# The SQL projection runs beside the network API (tini, PID 1, reaps both), unless
-# OLIVIADB_SQL=0.
-if [ "${OLIVIADB_SQL:-1}" != "0" ] && [ "$SQLW" = 0 ]; then
   oliviadb-sql-server --config "$D/sql.json" &
 fi
 exec oliviadb-server --config "$D/server.json"

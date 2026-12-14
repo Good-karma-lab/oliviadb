@@ -16,6 +16,20 @@
 //!
 //! `jwt.jwks_file` is read again on use when a second has passed since it was last read
 //! (`crate::auth::JwtConfig::jwks_file`): replace it to rotate or revoke keys.
+//! `jwt.jwks_url` instead (not both) fetches the issuer's key set from `https://` (`http://`
+//! only to a loopback address) in the background (`crate::auth::RemoteJwks`): `jwks_refresh_s`
+//! (3600; used when the response states no freshness), `jwks_min_refresh_s` (30) and
+//! `jwks_max_refresh_s` (86400) bound how often it is fetched again, `jwks_max_stale_s` (86400)
+//! how long the last good set serves after the last good fetch, `jwks_ca_file` adds trusted CAs.
+//! `api_keys` is read again by `SIGHUP` and `POST /v1/admin/reload` (`crate::App::reload_api_keys`).
+//!
+//! `ephemeral` and `"dir": ":memory:"` (a server for tests): with both, and only then, the data
+//! lives in a directory the server makes under the system's temporary directory when it starts
+//! and removes when it ends, and no file or directory is synced (`oliviadb_core::vfs::disable_sync`).
+//! Each start is an empty store, whatever the previous run wrote. `"dir": ":memory:"` without
+//! `"ephemeral": true` (or `--ephemeral` on the command line), and `ephemeral` with a real `dir`
+//! or with `dli` databases, are refused at start-up, so that a production configuration cannot
+//! end up without durability by a slip; the server logs a warning when it starts this way.
 //!
 //! `cache_mb` (optional): one block cache of that many MiB for the trees of agent memory,
 //! agent state and native aggregates together; without it each tree has 64 MiB of its own.
@@ -41,11 +55,16 @@
 //! `http_limits` (optional): `{"max_connections", "max_connections_per_address",
 //! "handshake_timeout_ms", "header_timeout_ms", "body_timeout_ms", "idle_timeout_ms",
 //! "requests_per_second_per_address", "burst_per_address", "requests_per_second_per_caller",
-//! "burst_per_caller", "max_blocking", "blocking_wait_ms"}` of the HTTP listener, each
+//! "burst_per_caller", "max_blocking", "blocking_wait_ms"}` of the HTTP listener (the two
+//! blocking settings also apply to native REQUESTs), each
 //! optional, defaults in spec/server-limits.md 8 (1024 connections, 256 from one address, 0 for
 //! none; 10 s for the TLS handshake and for a request's head, 60 s for its body, 60 s without a
 //! request in flight; 1000 requests a second from one address with bursts of 2000, 500 of one
 //! caller with bursts of 1000, 0 for none; 256 requests worked on at a time, a 5 s wait).
+//!
+//! `shutdown_grace_ms` (optional, default 30000): how long SIGTERM and SIGINT wait for the requests
+//! in work before the process exits (`drain`: new requests get 503 `shutting-down`, retryable;
+//! a request that may write is waited for without limit).
 //!
 //! `watch_limits` (optional): `{"max_per_principal", "max_total", "max_events", "max_targets",
 //! "idle_ms"}` and `stream_limits` (optional): `{"max_total", "max_per_principal"}`, each
@@ -55,6 +74,16 @@
 //!
 //! `change_interval_ms` (optional, default 250): how often an open change stream (SSE, the
 //! native protocol's `/v1/changes` stream) looks for new changes, 10 to 60000.
+//!
+//! `type_stats_interval_secs` (optional, default 300, 0 turns it off): how often the server
+//! counts records and bytes per node type and index (a pass over the state tree) for
+//! `/metrics`, the OpenTelemetry meter and `GET /v1/admin/stats/types`; 10 to 86400.
+//!
+//! `memory_query` (optional): `{"scan_rows", "timeout_ms"}`, the limits every `memory_query`
+//! statement and `POST /v1/memory/query` run under: records a scan may read (default 100000,
+//! 100 to 10000000) and milliseconds a statement may take (default 10000, 100 to 120000). A
+//! statement over either ends with SQLSTATE 54000 or 57014. A statement of one thread
+//! (`thread = '...'`) reads that thread's index, which the row limit still counts.
 //!
 //! `txn_limits` (optional): `{"default_records", "max_records", "max_bytes"}`, each optional
 //! (spec/server-limits.md 7: 16 records for `txn scope cross` without `max`, at most 256
@@ -105,6 +134,11 @@ use crate::auth::{ApiKey, AuthConfig, JwtConfig};
 use oliviadb_mcp::{Identity, Profile};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The bounds of `memory_query.scan_rows` and `memory_query.timeout_ms` (milliseconds).
+pub const MEMORY_QUERY_ROWS: (u64, u64) = (100, 10_000_000);
+pub const MEMORY_QUERY_TIMEOUT_MS: (u64, u64) = (100, 120_000);
 
 /// The bounds of `change_interval_ms`, in milliseconds.
 const CHANGE_INTERVAL_MS: (u64, u64) = (10, 60_000);
@@ -124,12 +158,17 @@ pub struct Config {
     pub native_limits: crate::wire::Limits,
     /// The HTTP listener's connection limits and deadlines (spec `server-limits.md` 8).
     pub http_limits: crate::limits::HttpLimits,
+    /// How long a shutdown (SIGTERM, SIGINT) waits for the requests in work before it ends the
+    /// ones that only read (`shutdown_grace_ms`, default 30 000; `drain`).
+    pub shutdown_grace: std::time::Duration,
     /// Watches and event streams of the HTTP API (spec `server-limits.md`).
     pub watch_limits: oliviadb_mcp::WatchLimits,
     pub stream_limits: crate::StreamLimits,
     /// Transactions (spec `server-limits.md` 7) and the kill switch of `txn scope cross`.
     pub txn_limits: crate::TxnLimits,
     pub cross_txn: bool,
+    /// How often per-type statistics are sampled (`type_stats_interval_secs`); zero is off.
+    pub type_stats_interval: std::time::Duration,
     /// How often open change streams look for new changes (`change_interval_ms`).
     pub change_interval: std::time::Duration,
     /// The server's data offered to MCP sessions (`mcp_data`, default true).
@@ -138,7 +177,11 @@ pub struct Config {
     pub mcp_data_off: Vec<(String, String)>,
     /// The proposals routes and tools (`proposals`, default true).
     pub proposals: bool,
+    /// The limits of `memory_query` (`memory_query`).
+    pub memory_query: oliviadb_sql::exec::Limits,
     pub dir: PathBuf,
+    /// `"ephemeral": true`: see [`Config::check_ephemeral`].
+    pub ephemeral: bool,
     pub tls: Option<(PathBuf, PathBuf)>,
     pub auth: AuthConfig,
     pub audit_log: Option<PathBuf>,
@@ -152,6 +195,11 @@ pub struct Config {
     /// `recall_index_mb`: the agent memory's recall index budget (spec memory-index.md);
     /// `None`: the memory's default (256 MiB).
     pub recall_index_bytes: Option<usize>,
+    /// Where the backup goes that is made before a directory of an earlier version is raised
+    /// to this version's format (`upgrade_backup`; default beside `dir`, docs/upgrade-0.5.md).
+    pub upgrade_backup: Option<PathBuf>,
+    /// `upgrade_without_backup`: raise it without a backup (dangerous: no way back).
+    pub upgrade_without_backup: bool,
     /// DL/I databases served read only.
     pub dli: Option<crate::dli::DliConfig>,
     /// The `sql` section as written (the SQL projection; read by the server that serves it,
@@ -159,6 +207,51 @@ pub struct Config {
     pub sql: Option<Value>,
     /// The built-in models of the agent memory (`models`; `crate::models`).
     pub models: Option<crate::models::ModelsConfig>,
+}
+
+/// The `api_keys` of a configuration: each key's SHA-256, identity and optional `id` and
+/// `expires`; ids are unique (they name keys in the audit log and the metrics).
+pub fn parse_api_keys(v: &Value) -> Result<Vec<ApiKey>, String> {
+    let mut api_keys = vec![];
+    for k in v.as_array().cloned().unwrap_or_default() {
+        api_keys.push(ApiKey {
+            id: k["id"].as_str().map(String::from),
+            expires_ms: match &k["expires"] {
+                Value::Null => None,
+                e => Some(
+                    oliviadb_schema::codec::parse_timestamp(e.as_str().ok_or("api_keys[].expires: an RFC 3339 timestamp")?)
+                        .map_err(|m| format!("api_keys[].expires: {m}"))?
+                        / 1000,
+                ),
+            },
+            sha256: hex32(k["sha256"].as_str().ok_or("api_keys[].sha256 missing")?)?,
+            identity: Identity {
+                tenant: k["tenant"].as_str().ok_or("api_keys[].tenant missing")?.into(),
+                principal: k["principal"].as_str().ok_or("api_keys[].principal missing")?.into(),
+                teams: strs(&k["teams"]),
+                profiles: strs(&k["profiles"]).iter().map(|p| profile(p)).collect::<Result<_, _>>()?,
+            },
+            attrs: map(&k["attrs"]).into_iter().map(|(a, b)| (a.to_ascii_lowercase(), b)).collect(),
+        });
+    }
+    // Key ids name keys in the audit log: one id, one key.
+    let mut ids = std::collections::HashSet::new();
+    for k in &api_keys {
+        if let Some(i) = &k.id
+            && !ids.insert(i.clone())
+        {
+            return Err(format!("api_keys: id {i:?} is given to two keys"));
+        }
+    }
+    Ok(api_keys)
+}
+
+/// The API keys of the configuration file at `path`, for a reload without a restart
+/// ([`crate::App::reload_api_keys`]); nothing else of the file is read.
+pub fn load_api_keys(path: &Path) -> Result<Vec<ApiKey>, String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_api_keys(&v["api_keys"])
 }
 
 impl Config {
@@ -181,6 +274,7 @@ fn profile(s: &str) -> Result<Profile, String> {
         "read" => Ok(Profile::Read),
         "memory" => Ok(Profile::Memory),
         "admin" => Ok(Profile::Admin),
+        "memory_audit" => Ok(Profile::MemoryAudit),
         o => Err(format!("unknown profile {o}")),
     }
 }
@@ -222,9 +316,41 @@ impl Config {
         let jwt = match &v["jwt"] {
             Value::Object(_) => {
                 let j = &v["jwt"];
-                let jwks_file = rel(j["jwks_file"].as_str().ok_or("jwt.jwks_file missing")?);
-                let jwks: Value = serde_json::from_str(&std::fs::read_to_string(&jwks_file).map_err(|e| format!("{}: {e}", jwks_file.display()))?)
-                    .map_err(|e| format!("{}: {e}", jwks_file.display()))?;
+                let attr_claims = match j.get("attr_claims") {
+                    None => Default::default(),
+                    Some(v) if v.as_object().is_some_and(|o| o.values().all(Value::is_string)) => map(v),
+                    Some(_) => return Err("jwt.attr_claims: expected an object mapping claim names to attribute names (strings)".into()),
+                };
+                let secs = |k: &str, default: u64| -> Result<std::time::Duration, String> {
+                    match &j[k] {
+                        Value::Null => Ok(std::time::Duration::from_secs(default)),
+                        n => n.as_u64().filter(|&n| n >= 1).map(std::time::Duration::from_secs).ok_or(format!("jwt.{k}: a number of seconds from 1")),
+                    }
+                };
+                let (jwks_file, jwks, jwks_remote) = match (j["jwks_file"].as_str(), j["jwks_url"].as_str()) {
+                    (Some(_), Some(_)) => return Err("jwt: give jwks_file or jwks_url, not both".into()),
+                    (None, None) => return Err("jwt.jwks_file or jwt.jwks_url missing".into()),
+                    (Some(f), None) => {
+                        let jwks_file = rel(f);
+                        let jwks: Value = serde_json::from_str(&std::fs::read_to_string(&jwks_file).map_err(|e| format!("{}: {e}", jwks_file.display()))?)
+                            .map_err(|e| format!("{}: {e}", jwks_file.display()))?;
+                        (Some(jwks_file), jwks, None)
+                    }
+                    (None, Some(u)) => {
+                        crate::models_external::check_fetch_url(u).map_err(|e| format!("jwt.jwks_url {e}"))?;
+                        let (refresh, min, max, stale) = (
+                            secs("jwks_refresh_s", 3600)?,
+                            secs("jwks_min_refresh_s", 30)?,
+                            secs("jwks_max_refresh_s", 86400)?,
+                            secs("jwks_max_stale_s", 86400)?,
+                        );
+                        if min > max {
+                            return Err("jwt: jwks_min_refresh_s is more than jwks_max_refresh_s".into());
+                        }
+                        let ca = j["jwks_ca_file"].as_str().map(&rel);
+                        (None, Value::Null, Some(Arc::new(crate::auth::RemoteJwks::new(u.to_string(), ca, refresh, min, max, stale))))
+                    }
+                };
                 Some(JwtConfig {
                     issuer: j["issuer"].as_str().ok_or("jwt.issuer missing")?.into(),
                     audience: j["audience"].as_str().ok_or("jwt.audience missing")?.into(),
@@ -232,44 +358,15 @@ impl Config {
                     tenant_claim: j["tenant_claim"].as_str().unwrap_or("oliviadb_tenant").into(),
                     default_tenant: j["default_tenant"].as_str().map(String::from),
                     teams_claim: j["teams_claim"].as_str().unwrap_or("groups").into(),
-                    attr_claims: map(&j["attr_claims"]),
-                    jwks_file: Some(jwks_file),
+                    attr_claims,
+                    jwks_file,
                     jwks_cache: Default::default(),
+                    jwks_remote,
                 })
             }
             _ => None,
         };
-        let mut api_keys = vec![];
-        for k in v["api_keys"].as_array().cloned().unwrap_or_default() {
-            api_keys.push(ApiKey {
-                id: k["id"].as_str().map(String::from),
-                expires_ms: match &k["expires"] {
-                    Value::Null => None,
-                    e => Some(
-                        oliviadb_schema::codec::parse_timestamp(e.as_str().ok_or("api_keys[].expires: an RFC 3339 timestamp")?)
-                            .map_err(|m| format!("api_keys[].expires: {m}"))?
-                            / 1000,
-                    ),
-                },
-                sha256: hex32(k["sha256"].as_str().ok_or("api_keys[].sha256 missing")?)?,
-                identity: Identity {
-                    tenant: k["tenant"].as_str().ok_or("api_keys[].tenant missing")?.into(),
-                    principal: k["principal"].as_str().ok_or("api_keys[].principal missing")?.into(),
-                    teams: strs(&k["teams"]),
-                    profiles: strs(&k["profiles"]).iter().map(|p| profile(p)).collect::<Result<_, _>>()?,
-                },
-                attrs: map(&k["attrs"]).into_iter().map(|(a, b)| (a.to_ascii_lowercase(), b)).collect(),
-            });
-        }
-        // Key ids name keys in the audit log: one id, one key.
-        let mut ids = std::collections::HashSet::new();
-        for k in &api_keys {
-            if let Some(i) = &k.id
-                && !ids.insert(i.clone())
-            {
-                return Err(format!("api_keys: id {i:?} is given to two keys"));
-            }
-        }
+        let api_keys = parse_api_keys(&v["api_keys"])?;
         let mut cdc_sinks = vec![];
         for s in v["cdc_sinks"].as_array().cloned().unwrap_or_default() {
             let (t, p) = (s["tenant"].as_str().unwrap_or(""), s["principal"].as_str().unwrap_or(""));
@@ -294,6 +391,14 @@ impl Config {
             Value::Null => None,
             c => Some(c.as_u64().filter(|&m| (1..=1 << 20).contains(&m)).ok_or("recall_index_mb: a number of MiB from 1")? as usize * (1 << 20)),
         };
+        let upgrade_without_backup = match &v["upgrade_without_backup"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err("upgrade_without_backup: true or false".into()),
+        };
+        if upgrade_without_backup && !v["upgrade_backup"].is_null() {
+            return Err("upgrade_backup and upgrade_without_backup exclude each other".into());
+        }
         let mut native_limits = crate::wire::Limits::default();
         if let Some(l) = v.get("native_limits").filter(|l| !l.is_null()) {
             let n = |k: &str| -> Result<Option<u64>, String> {
@@ -436,6 +541,32 @@ impl Config {
                     .ok_or_else(|| format!("change_interval_ms: a whole number of milliseconds, {} to {}", CHANGE_INTERVAL_MS.0, CHANGE_INTERVAL_MS.1))?,
             ),
         };
+        let type_stats_interval = match &v["type_stats_interval_secs"] {
+            Value::Null => std::time::Duration::from_secs(300),
+            x => std::time::Duration::from_secs(
+                x.as_u64()
+                    .filter(|n| *n == 0 || (10..=86_400).contains(n))
+                    .ok_or("type_stats_interval_secs: 0 (off) or a whole number of seconds, 10 to 86400")?,
+            ),
+        };
+        let memory_query = {
+            let m = &v["memory_query"];
+            if let Value::Object(o) = m
+                && let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "scan_rows" | "timeout_ms"))
+            {
+                return Err(format!("memory_query.{k}: unknown (scan_rows, timeout_ms)"));
+            } else if !matches!(m, Value::Object(_) | Value::Null) {
+                return Err("memory_query: an object {scan_rows, timeout_ms}".into());
+            }
+            let bounded = |name: &str, default: u64, (lo, hi): (u64, u64)| match &m[name] {
+                Value::Null => Ok(default),
+                x => x.as_u64().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| format!("memory_query.{name}: a whole number from {lo} to {hi}")),
+            };
+            oliviadb_sql::exec::Limits {
+                scan_rows: Some(bounded("scan_rows", oliviadb_sql::memsql::DEFAULT_SCAN_ROWS, MEMORY_QUERY_ROWS)?),
+                timeout_ms: Some(bounded("timeout_ms", oliviadb_sql::memsql::DEFAULT_TIMEOUT_MS, MEMORY_QUERY_TIMEOUT_MS)?),
+            }
+        };
         let cross_txn = match &v["cross_txn"] {
             Value::Null => true,
             Value::Bool(b) => *b,
@@ -489,16 +620,24 @@ impl Config {
             native_plaintext_remote: v["native_plaintext_remote"].as_bool().unwrap_or(false),
             native_limits,
             http_limits,
+            shutdown_grace: std::time::Duration::from_millis(match &v["shutdown_grace_ms"] {
+                Value::Null => 30_000,
+                x => x.as_u64().ok_or("shutdown_grace_ms: a number of milliseconds")?,
+            }),
             watch_limits,
             stream_limits,
             txn_limits,
             cross_txn,
             change_interval,
+            type_stats_interval,
             mcp_data,
             mcp_data_off,
             proposals,
+            memory_query,
             cache_bytes,
             recall_index_bytes,
+            upgrade_backup: s("upgrade_backup").map(|p| rel(&p)),
+            upgrade_without_backup,
             cdc_sinks,
             public_url: match s("public_url") {
                 Some(u) if u.starts_with("https://") || u.starts_with("http://") => u.trim_end_matches('/').to_string(),
@@ -507,7 +646,15 @@ impl Config {
             },
             listen: s("listen").unwrap_or_else(|| "127.0.0.1:8080".into()),
             resp_listen: s("resp_listen"),
-            dir: rel(&s("dir").ok_or("dir missing")?),
+            dir: match s("dir").ok_or("dir missing")? {
+                d if d == MEMORY_DIR => PathBuf::from(MEMORY_DIR),
+                d => rel(&d),
+            },
+            ephemeral: match &v["ephemeral"] {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                _ => return Err("ephemeral: true or false".into()),
+            },
             tls,
             auth: AuthConfig { jwt, api_keys },
             audit_log: s("audit_log").map(|p| rel(&p)),
@@ -520,6 +667,32 @@ impl Config {
         };
         refuse_unix_only(&c, cfg!(unix))?;
         Ok(c)
+    }
+}
+
+/// The `dir` that asks for an ephemeral store (see `ephemeral`).
+pub const MEMORY_DIR: &str = ":memory:";
+
+impl Config {
+    /// The rules of the ephemeral mode, which the server applies before it opens anything:
+    /// `flag` is `--ephemeral` of the command line. `Ok(true)`: run on a temporary store, no
+    /// syncs. The mode needs both the explicit switch and `"dir": ":memory:"`, so neither a
+    /// configuration copied from a test into production nor a real directory with the switch
+    /// left on can lose data silently.
+    pub fn check_ephemeral(&mut self, flag: bool) -> Result<bool, String> {
+        let on = self.ephemeral || flag;
+        let memory = self.dir == Path::new(MEMORY_DIR);
+        if memory && !on {
+            return Err("dir \":memory:\" is an ephemeral store, thrown away when the server ends, with no syncs: it needs \"ephemeral\": true in the configuration (or --ephemeral); production data needs a real dir".into());
+        }
+        if on && !memory {
+            return Err(format!("ephemeral is for \"dir\": \":memory:\" only, not {}: it would turn syncs off for data meant to stay", self.dir.display()));
+        }
+        if on && self.dli.is_some() {
+            return Err("ephemeral cannot be combined with dli: the DL/I databases are data sets that stay".into());
+        }
+        self.ephemeral = on;
+        Ok(on)
     }
 }
 
@@ -581,6 +754,50 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_needs_the_switch_and_the_memory_dir() {
+        let d = std::env::temp_dir().join(format!("oliviadb-config-ephemeral-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("c.json");
+        let load = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            Config::load(&p).unwrap()
+        };
+        // :memory: alone is refused, the flag or the setting allows it.
+        let mut c = load(r#"{"dir": ":memory:"}"#);
+        assert_eq!(c.dir, Path::new(":memory:"), "not made relative to the configuration");
+        let e = c.check_ephemeral(false).unwrap_err();
+        assert!(e.contains("needs \"ephemeral\": true"), "{e}");
+        assert_eq!(c.check_ephemeral(true), Ok(true));
+        assert_eq!(load(r#"{"dir": ":memory:", "ephemeral": true}"#).check_ephemeral(false), Ok(true));
+        // The switch with a real directory is refused too.
+        let e = load(r#"{"dir": "x", "ephemeral": true}"#).check_ephemeral(false).unwrap_err();
+        assert!(e.contains("\":memory:\" only"), "{e}");
+        assert!(load(r#"{"dir": "x"}"#).check_ephemeral(true).is_err());
+        // An ordinary configuration is not ephemeral.
+        assert_eq!(load(r#"{"dir": "x"}"#).check_ephemeral(false), Ok(false));
+        std::fs::write(&p, r#"{"dir": ":memory:", "ephemeral": "yes"}"#).unwrap();
+        assert!(Config::load(&p).err().unwrap().starts_with("ephemeral:"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn upgrade_backup_settings() {
+        let d = std::env::temp_dir().join(format!("oliviadb-config-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("c.json");
+        let load = |extra: &str| {
+            std::fs::write(&p, format!(r#"{{"dir": "x"{extra}}}"#)).unwrap();
+            Config::load(&p).map(|c| (c.upgrade_backup, c.upgrade_without_backup))
+        };
+        assert_eq!(load("").unwrap(), (None, false));
+        assert_eq!(load(r#", "upgrade_without_backup": true"#).unwrap(), (None, true));
+        assert_eq!(load(r#", "upgrade_backup": "/b/pre""#).unwrap(), (Some("/b/pre".into()), false));
+        assert!(load(r#", "upgrade_without_backup": "yes""#).unwrap_err().contains("true or false"));
+        assert!(load(r#", "upgrade_backup": "/b", "upgrade_without_backup": true"#).unwrap_err().contains("exclude each other"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn cache_mb() {
         let d = std::env::temp_dir().join(format!("oliviadb-config-cache-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -616,6 +833,28 @@ mod tests {
         assert_eq!(load(r#", "txn_limits": {"max_bytes": 0}"#), Err("txn_limits.max_bytes: a positive number".into()));
         assert_eq!(load(r#", "txn_limits": {"default_records": 9, "max_records": 8}"#), Err("txn_limits: default_records (9) is over max_records (8)".into()));
         assert_eq!(load(r#", "cross_txn": "no""#), Err("cross_txn: true or false".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `memory_query`: the built-in limits unless set, each inside its documented bounds.
+    #[test]
+    fn memory_query_limits() {
+        let d = std::env::temp_dir().join(format!("oliviadb-config-memq-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("c.json");
+        let load = |extra: &str| {
+            std::fs::write(&p, format!(r#"{{"dir": "x"{extra}}}"#)).unwrap();
+            Config::load(&p).map(|c| (c.memory_query.scan_rows, c.memory_query.timeout_ms))
+        };
+        assert_eq!(load(""), Ok((Some(100_000), Some(10_000))));
+        assert_eq!(load(r#", "memory_query": {"scan_rows": 5000000}"#), Ok((Some(5_000_000), Some(10_000))));
+        assert_eq!(load(r#", "memory_query": {"scan_rows": 100, "timeout_ms": 120000}"#), Ok((Some(100), Some(120_000))));
+        assert_eq!(load(r#", "memory_query": {"scan_rows": 99}"#), Err("memory_query.scan_rows: a whole number from 100 to 10000000".into()));
+        assert_eq!(load(r#", "memory_query": {"scan_rows": 10000001}"#), Err("memory_query.scan_rows: a whole number from 100 to 10000000".into()));
+        assert_eq!(load(r#", "memory_query": {"timeout_ms": 99}"#), Err("memory_query.timeout_ms: a whole number from 100 to 120000".into()));
+        assert_eq!(load(r#", "memory_query": {"timeout_ms": "10s"}"#), Err("memory_query.timeout_ms: a whole number from 100 to 120000".into()));
+        assert_eq!(load(r#", "memory_query": {"rows": 1}"#), Err("memory_query.rows: unknown (scan_rows, timeout_ms)".into()));
+        assert_eq!(load(r#", "memory_query": 5"#), Err("memory_query: an object {scan_rows, timeout_ms}".into()));
         let _ = std::fs::remove_dir_all(&d);
     }
 

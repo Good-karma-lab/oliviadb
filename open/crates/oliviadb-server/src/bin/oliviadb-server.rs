@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `oliviadb-server --config FILE`: the network API (agent memory) over HTTPS.
 //! `oliviadb-server --hash-key KEY`: the digest to put in `api_keys[].sha256`.
+//! `oliviadb-server --config FILE --ephemeral`, with `"dir": ":memory:"` in the file: a server for
+//! tests on a temporary store with no syncs, empty at every start (`oliviadb_server::config`).
 
 use oliviadb_memory::crypto::KeyStore;
 use oliviadb_memory::{Config as MemConfig, Memory};
@@ -36,13 +38,20 @@ fn install_panic_hook() {
     }));
 }
 
+/// Set by SIGHUP; the reload thread of `main` clears it.
+#[cfg(unix)]
+static RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by SIGHUP too: the TLS reload thread reads the certificate and key files again.
+static TLS_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Signals that end or could end a process silently. The handlers only call `write` and
 /// `_exit`, which are async-signal-safe, with fixed messages:
 ///
 /// - SIGPIPE is ignored, so a closed log pipe or a vanished client is an `EPIPE` error of one
 ///   write and never ends the process (Rust's start-up does this too; here it is stated).
-/// - SIGHUP is ignored after a log line: a server started from a shell must not end when
-///   the terminal or the session that started it closes.
+/// - SIGHUP does not end the process (a server started from a shell must not end when the
+///   terminal or the session that started it closes): it asks for a reload of the API keys
+///   (and a fresh fetch of a JWKS URL), which a thread started in `main` does (`RELOAD`).
 /// - SIGTERM and SIGINT are logged before the process exits with 128 plus the signal
 ///   number, the shell's convention. SIGKILL cannot be caught: a supervisor has to record
 ///   that (docs/operations.md).
@@ -52,14 +61,17 @@ fn install_signal_handlers() {
         let msg: &[u8] = match sig {
             libc::SIGTERM => b"oliviadb-server: received SIGTERM, exiting\n",
             libc::SIGINT => b"oliviadb-server: received SIGINT, exiting\n",
-            libc::SIGHUP => b"oliviadb-server: received SIGHUP, ignored (the server keeps running)\n",
+            libc::SIGHUP => b"oliviadb-server: received SIGHUP, reloading the API keys and the TLS certificate (the server keeps running)\n",
             _ => b"oliviadb-server: received a signal\n",
         };
         // SAFETY: write and _exit are async-signal-safe; the buffer is a static slice. A
         // failed write (closed stderr) is ignored.
         unsafe {
             libc::write(2, msg.as_ptr().cast(), msg.len());
-            if sig != libc::SIGHUP {
+            if sig == libc::SIGHUP {
+                RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+                TLS_RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
                 libc::_exit(128 + sig);
             }
         }
@@ -73,9 +85,73 @@ fn install_signal_handlers() {
     }
 }
 
+/// Graceful shutdown (`oliviadb_server::drain`, docs/operations.md): the first SIGTERM or SIGINT
+/// stops new requests (503 `shutting-down`, retryable) and waits for the requests in work, up to
+/// `grace` for those that only read and as long as it takes for those that may write; then the
+/// process exits with 128 plus the signal. A second signal ends it at once. Replaces the start-up
+/// handlers, which only log and exit, once the runtime runs.
+#[cfg(unix)]
+fn shutdown_on_signal(app: Arc<App>, grace: std::time::Duration) {
+    use tokio::signal::unix::{SignalKind, signal};
+    // The start-up handlers log and exit; the runtime's registration chains the handler it finds,
+    // so they go first.
+    // SAFETY: signal(2) with SIG_DFL, before the runtime's handlers are registered.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
+    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+        log_failure(format_args!("cannot install the shutdown handlers: SIGTERM ends the process at once"));
+        return;
+    };
+    tokio::spawn(async move {
+        let (name, code) = tokio::select! {
+            _ = term.recv() => ("SIGTERM", 128 + libc::SIGTERM),
+            _ = int.recv() => ("SIGINT", 128 + libc::SIGINT),
+        };
+        let (active, writers) = app.drain.counts();
+        log_failure(format_args!(
+            "received {name}: no new requests; waiting for {active} in work ({writers} that may write), {} s for the others",
+            grace.as_secs_f64()
+        ));
+        app.drain.begin();
+        let a = app.clone();
+        let waited = tokio::task::spawn_blocking(move || {
+            a.drain.wait(grace, |n, w| log_failure(format_args!("past the deadline: waiting for {w} request(s) that may write ({n} in work)")))
+        });
+        tokio::select! {
+            r = waited => {
+                let cut = r.unwrap_or(0);
+                if cut > 0 {
+                    log_failure(format_args!("exiting: {cut} request(s) that only read were cut at the deadline"));
+                } else {
+                    log_failure(format_args!("exiting: every request finished"));
+                }
+            }
+            _ = term.recv() => log_failure(format_args!("second signal: exiting at once")),
+            _ = int.recv() => log_failure(format_args!("second signal: exiting at once")),
+        }
+        remove_ephemeral_dir();
+        std::process::exit(code);
+    });
+}
+
 fn die(m: String) -> ! {
     log_failure(format_args!("fatal: {m}"));
+    remove_ephemeral_dir();
     std::process::exit(2)
+}
+
+/// The temporary directory of an ephemeral run (`"dir": ":memory:"`), removed when the process
+/// ends by `die`, by SIGTERM or SIGINT after the shutdown, or by returning from `main`. A
+/// SIGKILL or a power cut leaves it in the system's temporary directory under its
+/// `oliviadb-ephemeral-<pid>-` name; the system cleans that directory.
+static EPHEMERAL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn remove_ephemeral_dir() {
+    if let Some(d) = EPHEMERAL_DIR.get() {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// `oliviadb-server memory-index build|drop|purge|reindex (--config FILE | --dir DIR [--master-key FILE])`:
@@ -133,6 +209,12 @@ fn memory_config(cfg: &Config) -> Result<MemConfig, String> {
     oliviadb_memory::crypto::private_dir(&cfg.dir).map_err(|e| e.to_string())?;
     let master = KeyStore::master_from_file(&cfg.dir.join("master.key")).map_err(|e| format!("master key: {e}"))?;
     let mut mc = MemConfig::new(cfg.dir.join("memory"), master);
+    // A directory of an earlier version: the backup that is the way back is made before the
+    // mark is raised, or the start fails with the mark untouched (docs/upgrade-0.5.md).
+    oliviadb_ops::upgrade::prepare(&cfg.dir, cfg.upgrade_backup.as_deref(), cfg.upgrade_without_backup, &mut |l| {
+        oliviadb_server::elog!("oliviadb-server: {l}")
+    })?;
+    mc.allow_format_upgrade = true;
     mc.cache_bytes = cfg.cache_bytes;
     if let Some(b) = cfg.recall_index_bytes {
         mc.index_budget_bytes = b;
@@ -155,8 +237,41 @@ fn main() {
         println!("{}", oliviadb_server::auth::sha256(k.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>());
         return;
     }
+    if args.iter().any(|a| a == "--health") {
+        // The container's health check (src/health.rs): no curl in the image.
+        let after = args.iter().position(|a| a == "--health").map_or(0, |i| i + 1);
+        let addr = args[after..].iter().find(|a| !a.starts_with("--") && Some(a.as_str()) != get("--tcp").as_deref()).cloned();
+        let plain = args.iter().any(|a| a == "--plain");
+        if let Err(e) = oliviadb_server::health::probe(addr.as_deref().unwrap_or("127.0.0.1:8443"), plain, get("--tcp").as_deref()) {
+            eprintln!("oliviadb-server: unhealthy: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let cfg_path = get("--config").unwrap_or_else(|| die("--config FILE is required".into()));
     let mut cfg = Config::load(std::path::Path::new(&cfg_path)).unwrap_or_else(|e| die(e));
+    let ephemeral = cfg.check_ephemeral(args.iter().any(|a| a == "--ephemeral")).unwrap_or_else(|e| die(e));
+    if ephemeral {
+        // A fresh private directory per start: nothing of an earlier run is there, and nothing of
+        // this one stays. No file is synced from here on.
+        let dir = std::env::temp_dir().join(format!(
+            "oliviadb-ephemeral-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        oliviadb_memory::crypto::private_dir(&dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display())));
+        let _ = EPHEMERAL_DIR.set(dir.clone());
+        oliviadb_core::vfs::disable_sync();
+        oliviadb_server::elog!(
+            "oliviadb-server WARNING: EPHEMERAL mode for tests: the data is kept in {} and removed when the server ends, no file is synced, \
+             and every start begins empty. Never use it for data you need to keep",
+            dir.display()
+        );
+        cfg.dir = dir;
+    }
+    let telemetry = oliviadb_observe::otlp::Config::from_env()
+        .and_then(|cfg| oliviadb_observe::otlp::Otlp::start(&cfg, "oliviadb-server"))
+        .unwrap_or_else(|e| die(format!("observability: {e}")));
     if let Some(m) = &cfg.models {
         oliviadb_server::elog!("oliviadb-server: {}", m.summary());
     }
@@ -171,18 +286,36 @@ fn main() {
         };
         die(format!("memory: {e}{hint}"))
     }));
+    // The logs an unclean stop (kill -9, a power cut) leaves are replayed by the open above:
+    // the operator sees that and what an incomplete last record cost.
+    let rec = mem.state.with_tree(|db| db.recovery());
+    if rec.commits > 0 || rec.bytes_cut > 0 {
+        oliviadb_server::elog!(
+            "oliviadb-server: recovered {} commits from the write-ahead log after a stop that did not flush{}",
+            rec.commits,
+            if rec.bytes_cut > 0 { format!("; {} bytes of an incomplete last record were cut (never acknowledged)", rec.bytes_cut) } else { String::new() }
+        );
+    }
     let access = cfg.access_profiles().unwrap_or_else(|e| die(e));
     let sinks = std::mem::take(&mut cfg.cdc_sinks);
     let core = oliviadb_mcp::Core::new(mem);
     core.set_watch_limits(cfg.watch_limits.clone());
     core.set_confirm_base(&format!("{}/v1/admin/confirmations/", cfg.public_url));
-    let mut app = App::new(core, cfg.auth, Arc::new(MemoryOnly));
+    let config_path = std::fs::canonicalize(&cfg_path).unwrap_or_else(|_| std::path::PathBuf::from(&cfg_path));
+    oliviadb_server::warn_expiring(&cfg.auth.api_keys);
+    let mut app = App::new(core, cfg.auth, Arc::new(MemoryOnly)).with_config_path(config_path).with_observability(&telemetry);
+    match std::env::var("OLIVIADB_HOT_PROFILE").as_deref() {
+        Ok("1") => app = app.with_hot_profiling(),
+        Ok("0") | Err(std::env::VarError::NotPresent) => {}
+        _ => die("OLIVIADB_HOT_PROFILE must be 0 or 1".into()),
+    }
     app.streams = cfg.stream_limits.clone();
     app.watch_interval = cfg.change_interval;
     app.http = cfg.http_limits.clone();
     app.mcp_data = cfg.mcp_data;
     app.mcp_data_off = cfg.mcp_data_off.iter().cloned().collect();
     app.proposals = cfg.proposals;
+    app.memory_query = cfg.memory_query.clone();
     app.mcp_origin = oliviadb_server::mcp::origin_from_public_url(&cfg.public_url);
     if let Some(p) = &cfg.audit_log {
         let f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
@@ -198,7 +331,7 @@ fn main() {
     if let Some(d) = &cfg.dli {
         // Holds the databases' stores until the server ends; refused when a DL/I program
         // (or another server) holds one.
-        let dli = oliviadb_server::dli::Dli::open(d).unwrap_or_else(|e| die(format!("DL/I databases: {e}")));
+        let dli = oliviadb_server::dli::Dli::open_with(d, cfg.cache_bytes).unwrap_or_else(|e| die(format!("DL/I databases: {e}")));
         oliviadb_server::elog!("oliviadb-server DL/I databases, read only, held exclusively: {}", dli.databases().join(", "));
         if let Some(p) = &dli.programs {
             let mut g: Vec<String> = p.grants.iter().map(|(k, v)| format!("{k}: {}", v.join(" "))).collect();
@@ -208,7 +341,26 @@ fn main() {
         app.dli = Some(Arc::new(dli));
     }
     let app = Arc::new(app);
-    app.spawn_native_maintenance(std::time::Duration::from_secs(1));
+    #[cfg(unix)]
+    {
+        // SIGHUP: read the API keys again (App::reload_api_keys); the handler only sets a flag.
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = app.reload_api_keys("SIGHUP", None);
+                    }
+                }
+            })
+            .unwrap_or_else(|e| die(format!("reload thread: {e}")));
+    }
+    let _maint = app.spawn_native_maintenance(std::time::Duration::from_secs(1));
+    if app.native.is_some() && !cfg.type_stats_interval.is_zero() {
+        oliviadb_server::typestats::spawn_sampler(&app, cfg.type_stats_interval);
+    }
     for (sink, every) in sinks {
         sink.spawn(app.clone(), every);
     }
@@ -216,7 +368,32 @@ fn main() {
         let rd = |p: &std::path::Path| std::fs::read(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         (rd(c), rd(k))
     });
-    let tls = pem.as_ref().map(|(c, k)| oliviadb_server::tls_config(c, k).unwrap_or_else(|e| die(e)));
+    let reloadable = pem.as_ref().map(|(c, k)| oliviadb_server::tls_config_reloadable(c, k).unwrap_or_else(|e| die(e)));
+    let tls = reloadable.as_ref().map(|r| r.0.clone());
+    // SIGHUP also reads the certificate and key files again: new connections get the new
+    // certificate; one that does not load (a key that does not match) is logged and the old one
+    // stays.
+    #[cfg(unix)]
+    if let (Some(r), Some((c, k))) = (reloadable.as_ref().map(|r| r.1.clone()), cfg.tls.clone()) {
+        std::thread::Builder::new()
+            .name("tls-reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if TLS_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let read = || -> Result<(), String> {
+                            let rd = |p: &std::path::Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+                            r.reload(&rd(&c)?, &rd(&k)?)
+                        };
+                        match read() {
+                            Ok(()) => oliviadb_server::elog!("oliviadb-server: TLS certificate reloaded from {}", c.display()),
+                            Err(e) => oliviadb_server::elog!("oliviadb-server: TLS certificate NOT reloaded, the old one stays: {e}"),
+                        }
+                    }
+                }
+            })
+            .unwrap_or_else(|e| die(format!("tls reload thread: {e}")));
+    }
     if let Some(q) = &cfg.sql {
         let base = std::path::Path::new(&cfg_path).parent().unwrap_or(std::path::Path::new("."));
         let q = oliviadb_server::sql::SqlConfig::from_json_at(q, base).unwrap_or_else(|e| die(format!("sql: {e}")));
@@ -229,8 +406,20 @@ fn main() {
         let mode = if q.writes { "writes on the DL/I databases as DL/I calls" } else { "read only" };
         oliviadb_server::elog!("oliviadb-server SQL projection of {what} on {at} (PostgreSQL protocol, {mode})");
     }
-    let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(format!("server runtime: {e}")));
+    // Workers: twice the CPUs, at least 16 (OLIVIADB_WORKER_THREADS overrides). A table read that
+    // misses the block cache blocks the worker that makes it; with more workers than CPUs the
+    // other connections keep running, and up to three quarters of the workers read in place
+    // (`wire::set_inline_reads`) instead of paying `block_in_place`'s thread hand-offs.
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = match std::env::var("OLIVIADB_WORKER_THREADS") {
+        Ok(v) => v.parse::<usize>().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| die("OLIVIADB_WORKER_THREADS: a number from 1 to 1024".into())),
+        Err(_) => (cpus * 2).max(16),
+    };
+    oliviadb_server::wire::configure_reads(workers);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().unwrap_or_else(|e| die(format!("server runtime: {e}")));
     rt.block_on(async {
+        #[cfg(unix)]
+        shutdown_on_signal(app.clone(), cfg.shutdown_grace);
         if let Some(addr) = &cfg.resp_listen {
             let l = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| die(format!("{addr}: {e}")));
             oliviadb_server::elog!(
@@ -281,4 +470,5 @@ fn main() {
         );
         oliviadb_server::serve(app, l, tls).await.unwrap_or_else(|e| die(format!("HTTP listener: {e}")));
     });
+    remove_ephemeral_dir();
 }

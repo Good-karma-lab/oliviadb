@@ -178,7 +178,7 @@ retraction, `known_at`, replication exposure), masks through `render`, hidden at
   the projection; their rows come from `Memory::scan_as`, which walks the tenant's document
   entries in batches of 256 (or the thread's index entries when the statement has
   `thread = '...'`) and charges each record read to the statement's scan limit (default 100 000
-  records, 10 s; the engine's SQLSTATEs 54000 and 57014). The parser takes no writes; the tool
+  records, 10 s, from the server's `memory_query` section, `Config::memory_query` and `App::memory_query`; the engine's SQLSTATEs 54000 and 57014). The parser takes no writes; the tool
   accepts SELECT and EXPLAIN only. Nothing is cached between statements.
 * **Measured** (`cargo run --release -p oliviadb-memory --example closed_loop_latency [episodes]
   [calls]`: episodes of 12 words from 24 plus one of 50 000 rare words, 100 threads, 16 writer

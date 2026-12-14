@@ -174,6 +174,11 @@ async fn aggregates_over_mcp_under_each_profile() {
     assert_eq!(l["nodes"].as_array().unwrap().len(), 1, "{l}");
     assert_eq!(l["nodes"][0]["fields"], json!({"currency": "EUR", "balance": "100.00", "status": "closed"}));
     assert_eq!(l, route(&app, &teller, "/v1/aggregates/Customer/C1/Account", &[]), "the route's own answer");
+    // aggregate: sum:balance over the listing, the route's own answer; a bad one is the route's 422.
+    let s = tool(&app, &teller, "aggregate_read", json!({"path": "Customer/C1/Account", "aggregate": "sum:balance"})).await.unwrap();
+    assert_eq!(s["aggregate"], json!({"op": "sum", "field": "balance", "value": "100.00", "values": 1}), "{s}");
+    assert_eq!(s, route(&app, &teller, "/v1/aggregates/Customer/C1/Account", &[("aggregate", "sum:balance")]));
+    assert_eq!(tool(&app, &teller, "aggregate_read", json!({"path": "Customer/C1/Account", "aggregate": "avg:balance"})).await.unwrap_err().0, 422);
     // range ... limit 100: a larger limit is refused.
     assert_eq!(tool(&app, &teller, "aggregate_read", json!({"path": "Customer/C1/Account/A1/Txn", "limit": 101})).await.unwrap_err().0, 403);
     assert!(tool(&app, &teller, "aggregate_read", json!({"path": "Customer/C1/Account/A1/Txn", "limit": 100})).await.is_ok());
@@ -267,6 +272,84 @@ async fn masks_and_quota_of_an_agent_profile() {
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("oliviadb-server-mcp-data-quota-{}", std::process::id())));
 }
 
+/// `aggregate_batch_get` (`spec/native-protocol.md` 4.4): the nodes of several paths in one
+/// snapshot, each under the caller's rights, rows and masks; a refused or missing path fails alone.
+/// Expected values follow from the profiles above (teller: `get Customer/{id}` shows name, branch
+/// and kind, rows by branch B1; no grant on Merchant; kyc_agent: pii masked, branches B1 and B2),
+/// not from the single read's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_get_applies_rights_and_masks_per_path() {
+    let app = app("batch");
+    let loader = caller("loader", &[], vec![Profile::Read, Profile::Memory]);
+    let teller = caller("teller-ui", &[("branch", "B1")], vec![Profile::Read]);
+    let kyc = caller("kyc", &[("branches", "B1,B2")], vec![Profile::Read]);
+    insert(&app, &loader, "Merchant/M1", json!({"name": "Coffee Roasters", "mcc": "5812"})).await;
+    insert(
+        &app,
+        &loader,
+        "Customer/C1",
+        json!({"name": "Ada Lovelace", "tax_id": "123456789012", "branch": "B1", "kind": "retail", "birth_date": "1815-12-10"}),
+    )
+    .await;
+    insert(&app, &loader, "Customer/C2", json!({"name": "Bo Corp", "tax_id": "DE987654321", "branch": "B2", "kind": "corporate", "reg_no": "HRB 1"})).await;
+
+    let paths = json!(["Customer/C2", "Customer/C1", "Merchant/M1", "Customer/NOPE", "Customer/C1/Account", "Customer/C1"]);
+    let v = tool(&app, &teller, "aggregate_batch_get", json!({"paths": paths})).await.unwrap();
+    let r = v["results"].as_array().unwrap();
+    assert_eq!(r.len(), 6, "{v}");
+    // In the order asked, a path twice answers twice.
+    let got: Vec<(&str, u64)> = r.iter().map(|x| (x["path"].as_str().unwrap(), x["status"].as_u64().unwrap())).collect();
+    assert_eq!(
+        got,
+        [("Customer/C2", 404), ("Customer/C1", 200), ("Merchant/M1", 403), ("Customer/NOPE", 404), ("Customer/C1/Account", 422), ("Customer/C1", 200)],
+        "rows hide another branch's customer (404, as a single read); Merchant is not granted (403); a listing is not a node (422): {v}"
+    );
+    assert_eq!(r[1]["node"]["fields"], json!({"name": "Ada Lovelace", "branch": "B1", "kind": "retail"}));
+    assert_eq!(r[1]["node"], r[5]["node"]);
+    assert!(r[1].get("error").is_none() && r[0].get("node").is_none());
+    assert_eq!(r[0]["error"]["status"], 404);
+    assert_eq!(r[2]["error"]["retryable"], false);
+    assert!(v["version"].is_number() || v["version"].is_string(), "{v}");
+
+    // Masks per path: kyc_agent sees C2 with pii masked and the tax id as a token.
+    let v = tool(&app, &kyc, "aggregate_batch_get", json!({"paths": ["Customer/C2", "Customer/C1"]})).await.unwrap();
+    let f = &v["results"][0]["node"]["fields"];
+    assert_eq!(v["results"][0]["status"], 200, "{v}");
+    assert!(!f["name"].as_str().unwrap().contains("Corp"), "pii masked: {f}");
+    assert!(!f["tax_id"].as_str().unwrap().contains("987654321"), "token: {f}");
+    assert_eq!(f["branch"], "B2");
+
+    // as_of (allowed for kyc_agent) reads every path at that version: C3 is inserted after it.
+    let at = v["version"].clone();
+    insert(&app, &loader, "Customer/C3", json!({"name": "Cy", "tax_id": "1", "branch": "B1", "kind": "retail", "birth_date": "1990-01-01"})).await;
+    let now = tool(&app, &kyc, "aggregate_batch_get", json!({"paths": ["Customer/C3"]})).await.unwrap();
+    assert_eq!(now["results"][0]["status"], 200, "{now}");
+    let then = tool(&app, &kyc, "aggregate_batch_get", json!({"paths": ["Customer/C3", "Customer/C2"], "as_of": at})).await.unwrap();
+    assert_eq!((&then["results"][0]["status"], &then["results"][1]["status"], &then["version"]), (&json!(404), &json!(200), &at), "{then}");
+
+    // Malformed requests fail as a whole, naming what is wrong.
+    for (args, word) in [
+        (json!({"paths": []}), "paths"),
+        (json!({"paths": "Customer/C1"}), "paths"),
+        (json!({"paths": [1]}), "paths"),
+        (json!({"paths": ["Customer/C1"], "each": 2}), "each"),
+    ] {
+        let (st, p) = tool(&app, &teller, "aggregate_batch_get", args.clone()).await.unwrap_err();
+        assert_eq!(st, 422, "{args}");
+        assert!(p["detail"].as_str().unwrap().contains(word), "{p}");
+    }
+    // An argument the tool does not have is refused by the tool layer, as for every tool.
+    let (st, p) = tool(&app, &teller, "aggregate_batch_get", json!({"paths": ["Customer/C1"], "bogus": 1})).await.unwrap_err();
+    assert!(st == 400 && p["detail"].as_str().unwrap().contains("bogus"), "{p}");
+    let many: Vec<String> = (0..101).map(|i| format!("Customer/C{i}")).collect();
+    assert_eq!(tool(&app, &teller, "aggregate_batch_get", json!({"paths": many})).await.unwrap_err().0, 422, "at most 100 paths");
+    // The read scope is needed.
+    let nobody = caller("x", &[], vec![]);
+    let e = rpc(&app, &nobody, "tools/call", json!({"name": "aggregate_batch_get", "arguments": {"paths": ["Customer/C1"]}})).await;
+    assert_eq!(e["error"]["code"], -32602, "{e}");
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("oliviadb-server-mcp-data-batch-{}", std::process::id())));
+}
+
 /// `mcp_data` false: MCP sessions get memory and agent state only; the routes still serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_switch_keeps_data_out_of_mcp() {
@@ -289,4 +372,95 @@ async fn the_switch_keeps_data_out_of_mcp() {
     let r = oliviadb_server::native::handle(&app, &loader, "GET", "/v1/aggregates/Customer/C1", &q, &[]).unwrap();
     assert_eq!(r.unwrap_err().status, 404, "the route still serves (no such customer)");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `mcp::small_read` accepts the tool calls that read one node, one full-key lookup of a unique
+/// index or a short listing (the reads HTTP runs on the receiving task, `native::small_read`),
+/// and nothing else: no write, no subtree, no filtered or counted listing.
+#[test]
+fn only_small_read_tool_calls_run_on_the_receiving_task() {
+    let app = app("smallread");
+    let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
+    let small = |name: &str, args: Value| oliviadb_server::mcp::small_read(&app, call(name, args).as_bytes());
+    assert!(small("aggregate_read", json!({"path": "Customer/C1"})));
+    assert!(small("aggregate_read", json!({"path": "Customer/C1/Account/A1"})));
+    assert!(small("aggregate_read", json!({"path": "Customer", "limit": 50})));
+    assert!(small("aggregate_read", json!({"path": "Customer", "limit": "50"})), "a limit as text, as the tool accepts it");
+    assert!(!small("aggregate_read", json!({"path": "Customer"})), "a listing without a limit");
+    assert!(!small("aggregate_read", json!({"path": "Customer", "limit": 65})), "over the small limit");
+    assert!(!small("aggregate_read", json!({"path": "Customer/C1", "tree": true})), "a subtree");
+    assert!(!small("aggregate_read", json!({"path": "Customer", "limit": 5, "where": {"branch": "B1"}})), "a filtered listing");
+    assert!(!small("aggregate_read", json!({"path": "Customer", "limit": 5, "count": true})), "a count");
+    assert!(!small("aggregate_txn", json!({"ops": []})), "a write");
+    assert!(!small("memory_recall", json!({"query": "x"})), "memory");
+    assert!(small("state_get", json!({"namespace": ["a"], "key": "k"})), "one key of agent state");
+    assert!(!small("state_put", json!({"namespace": ["a"], "key": "k", "value": 1})), "a state write");
+    assert!(!small("state_list", json!({"namespace": ["a"]})), "a state listing");
+    let q = std::collections::BTreeMap::new();
+    assert!(oliviadb_server::native::small_read(&app, "POST", "/v1/state/get", &q));
+    assert!(!oliviadb_server::native::small_read(&app, "POST", "/v1/state/put", &q));
+    assert!(!oliviadb_server::native::small_read(&app, "GET", "/v1/state/get", &q));
+    assert!(small("aggregate_lookup", json!({"index": "card_by_pan", "key": "4111111111111111"})));
+    assert!(!small("aggregate_lookup", json!({"index": "card_by_pan", "key": "4111", "limit": 5, "from": "x"})), "a range");
+    assert!(!small("aggregate_lookup", json!({"index": "nothing", "key": "x"})), "no such index");
+    assert!(!oliviadb_server::mcp::small_read(&app, b"[]"), "not an object");
+    assert!(!oliviadb_server::mcp::small_read(&app, b"not json"));
+    let notification =
+        json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "aggregate_read", "arguments": {"path": "Customer/C1"}}}).to_string();
+    assert!(!oliviadb_server::mcp::small_read(&app, notification.as_bytes()), "a notification has no id");
+}
+
+/// `POST /mcp` for `aggregate_read` (single node and listing page, current and legacy revisions)
+/// serializes the result envelope once from `Reply::Raw` and matches `Server::handle` byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_aggregate_page_serializes_once_and_matches_value_path() {
+    let app = app("raw-env");
+    let loader = caller("loader", &[], vec![Profile::Read, Profile::Memory]);
+    let teller = caller("teller-ui", &[("branch", "B1")], vec![Profile::Read, Profile::Memory]);
+    insert(
+        &app,
+        &loader,
+        "Customer/C0001",
+        json!({"name": "Cust 1 \"quoted\" \\ \t é \u{1} \u{1f} \u{2028} \u{1f980} \u{10ffff}", "tax_id": "999000120001", "branch": "B1", "kind": "retail", "birth_date": "1990-01-01"}),
+    )
+    .await;
+    for i in 0..3 {
+        insert(&app, &loader, &format!("Customer/C0001/Account/A{i:03}"), json!({"currency": "EUR", "balance": format!("{}.50", 100 + i), "status": "open"}))
+            .await;
+    }
+    let before = oliviadb_mcp::raw_host_envelopes();
+    for args in [json!({"path": "Customer/C0001"}), json!({"path": "Customer/C0001/Account", "limit": 5})] {
+        // Current revision (2026-07-28)
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "aggregate_read", "arguments": args, "_meta": {"io.modelcontextprotocol/protocolVersion": PROTOCOL}}
+        });
+        let mut h = hyper::HeaderMap::new();
+        h.insert("mcp-protocol-version", PROTOCOL.parse().unwrap());
+        h.insert("mcp-method", "tools/call".parse().unwrap());
+        h.insert("mcp-name", "aggregate_read".parse().unwrap());
+        let resp = oliviadb_server::mcp::post(&app, &teller, &h, msg.to_string().as_bytes());
+        assert_eq!(resp.status(), 200);
+        let got = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&got).unwrap();
+        assert_ne!(parsed["result"]["isError"], true, "expected ok response for {args}: {parsed}");
+
+        let srv = app.session(&teller).unwrap().with_host_tools(Arc::new(oliviadb_server::mcp::DataTools::new(&app, &teller).unwrap())).without_listen();
+        let want = serde_json::to_vec(&srv.handle(&msg)[0]).unwrap();
+        assert_eq!(got.as_ref(), want.as_slice(), "current revision mismatch for {args}");
+
+        // Legacy revision (2025-11-25)
+        let leg = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "aggregate_read", "arguments": args}
+        });
+        let mut lh = hyper::HeaderMap::new();
+        lh.insert("mcp-protocol-version", "2025-11-25".parse().unwrap());
+        let lresp = oliviadb_server::mcp::post(&app, &teller, &lh, leg.to_string().as_bytes());
+        assert_eq!(lresp.status(), 200);
+        let lgot = lresp.into_body().collect().await.unwrap().to_bytes();
+        let lwant = serde_json::to_vec(&srv.handle_legacy(&leg, "2025-11-25")[0]).unwrap();
+        assert_eq!(lgot.as_ref(), lwant.as_slice(), "legacy revision mismatch for {args}");
+    }
+    assert!(oliviadb_mcp::raw_host_envelopes() >= before + 4, "all four aggregate_read calls should take the raw envelope path");
 }

@@ -10,6 +10,7 @@ from typing import Any
 
 from bank_teller import Account, AccountStatus, Customer, CustomerKindRetail, Db, Index, Note, Page, Txn
 from oliviadb import OliviaDbClient, OliviaDbError
+from oliviadb.dsl import Ref
 
 T1 = "2026-11-30T08:00:00.000000Z"
 T2 = "2026-12-01T09:30:00.000000Z"
@@ -65,8 +66,18 @@ assert (everything.nodes[1].merchant.text, everything.nodes[1].note) == ("M1", "
 assert everything.nodes[1].ordinal and everything.nodes[1].ordinal != everything.nodes[2].ordinal
 # prefix: the first key part.
 assert amounts(db.list(txns, prefix=T1)) == ["-4.50", "-3.00"]
-# More than the grant's limit is refused.
-assert status(lambda: db.list(txns, limit=101)) == 403
+# count (native-protocol.md 4.6): the nodes the profile shows. A count past the first page reads at
+# that page's version (as_of), which this profile (consistency strong) does not allow: 403.
+assert db.count(txns) == 3
+assert status(lambda: db.count(txns, limit=2)) == 403
+# where: the nodes of a page that hold the value.
+assert amounts(db.list(txns, where=Txn.Where(merchant=Ref("M1")))) == ["-4.50", "-3.00"]
+assert db.count(txns, where=Txn.Where(merchant=Ref("M2"))) == 1
+# A page of `limit` examined: the first examines the newest only (M2), has no match and goes on.
+first = db.list(txns, where=Txn.Where(merchant=Ref("M1")), limit=1)
+assert first.nodes == [] and first.next is not None
+# More than the grant's limit is refused by the client (status 0: nothing was sent).
+assert status(lambda: db.list(txns, limit=101)) == 0
 
 # update Customer/{id}/Account/{n} fields(status): the patch has no other field.
 db.update(Customer.key("C1").account("A1"), Account.Patch(status=AccountStatus.CLOSED))
@@ -83,6 +94,6 @@ assert status(lambda: db.insert(Customer.key("C2").notes(), Note.New(text="x")))
 
 # lookup card_by_pan -> Customer: the record's root as the get grant shows it.
 owner = db.lookup(Index.card_by_pan("4111111111111111"))
-assert owner is not None and owner.name == "Ada Lovelace"
+assert owner is not None and owner.root is not None and owner.root.name == "Ada Lovelace"
 assert db.lookup(Index.card_by_pan("5500000000000004")) is None, "another branch's card"
 print("dsl teller.py: ok")

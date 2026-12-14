@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>codefirst</artifactId>
+  <version>0.0.0</version>
+  <properties>
+    <smoke.version>0.0.0</smoke.version>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>com.olivia-db</groupId>
+      <artifactId>oliviadb-client</artifactId>
+      <version>${smoke.version}</version>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>com.olivia-db</groupId>
+        <artifactId>oliviadb-maven-plugin</artifactId>
+        <version>${smoke.version}</version>
+        <configuration>
+          <schemaName>codefirst</schemaName>
+          <outputFile>${project.build.directory}/codefirst.olv</outputFile>
+          <schemaVersion>1</schemaVersion>
+          <classes>
+            <class>com.example.Customer</class>
+            <class>com.example.Account</class>
+          </classes>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -26,6 +26,17 @@ pub trait VFile: Send + Sync {
     fn syncer(&self) -> Option<Syncer> {
         None
     }
+    /// Keep `bytes` of zero-filled space ahead of the end of the file (0: none), so that
+    /// appends overwrite space the file already has and [`VFile::sync`] need not persist a
+    /// new length. A hint: [`VFile::len`] stays the appended length, and a file system
+    /// that cannot do it ignores it. The space is part of the file when it is reopened, as
+    /// zeros after the data (the log's recovery cuts them off).
+    fn preallocate(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+    /// The file will not be appended to again: give back the space [`VFile::preallocate`]
+    /// kept past the end (a best effort; the data is as it was).
+    fn seal(&mut self) {}
     /// Cut the file to `len` bytes.
     fn truncate(&mut self, len: u64) -> Result<()>;
 }
@@ -85,6 +96,20 @@ pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
+static NO_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make [`OsVfs`] skip every sync of a file or a directory for the rest of the process: a
+/// commit is then "durable" in the operating system's cache only, and a crash of the machine
+/// (not of the process) can lose or tear what was written. For a process whose data is thrown
+/// away on exit (the server's ephemeral mode, for tests), never for data that must be kept.
+pub fn disable_sync() {
+    NO_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn no_sync() -> bool {
+    NO_SYNC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The operating system's file system.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct OsVfs;
@@ -108,6 +133,10 @@ fn os_path(path: &str) -> std::borrow::Cow<'_, str> {
 struct OsFile {
     f: std::fs::File,
     len: u64,
+    /// The file's size on disk when it is preallocated (at least `len`), and the step it
+    /// grows by (0: not preallocated, `cap` is `len`).
+    cap: u64,
+    step: u64,
 }
 
 #[cfg(unix)]
@@ -149,22 +178,70 @@ impl VFile for OsFile {
             use std::io::{Seek, SeekFrom};
             self.f.seek(SeekFrom::Start(self.len))?;
         }
+        if self.step > 0 && self.len + data.len() as u64 > self.cap {
+            self.grow(data.len() as u64)?;
+        }
         self.f.write_all(data)?;
         self.len += data.len() as u64;
         Ok(())
     }
     fn sync(&mut self) -> Result<()> {
+        if no_sync() {
+            return Ok(());
+        }
         Ok(self.f.sync_data()?)
     }
     fn syncer(&self) -> Option<Syncer> {
         let f = self.f.try_clone().ok()?;
-        Some(Box::new(move || Ok(f.sync_data()?)))
+        Some(Box::new(move || if no_sync() { Ok(()) } else { Ok(f.sync_data()?) }))
     }
     fn truncate(&mut self, len: u64) -> Result<()> {
         use std::io::{Seek, SeekFrom};
         self.f.set_len(len)?;
         self.f.seek(SeekFrom::Start(len))?;
         self.len = len;
+        self.cap = len;
+        Ok(())
+    }
+    fn seal(&mut self) {
+        if self.cap > self.len {
+            // Only zeros are cut: a failure leaves them, which recovery cuts off too.
+            if self.f.set_len(self.len).is_ok() {
+                self.cap = self.len;
+            }
+        }
+        self.step = 0;
+    }
+    fn preallocate(&mut self, bytes: u64) {
+        // Unix only: Windows' positioned writes move the cursor the appends rely on.
+        self.step = if cfg!(unix) { bytes } else { 0 };
+    }
+}
+
+impl OsFile {
+    /// Zero-fill the file up to the next multiple of `step` past the end of `need` more
+    /// bytes, and persist the new length and the zeros, so that later syncs of appends
+    /// within it persist data alone. A failure leaves the file as it was or longer; the
+    /// appended length is unchanged.
+    #[cfg(unix)]
+    fn grow(&mut self, need: u64) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let want = (self.len + need).div_ceil(self.step) * self.step;
+        let zeros = vec![0u8; (1 << 20).min((want - self.cap) as usize)];
+        let mut at = self.cap.max(self.len);
+        while at < want {
+            let n = zeros.len().min((want - at) as usize);
+            self.f.write_all_at(&zeros[..n], at)?;
+            at += n as u64;
+        }
+        if !no_sync() {
+            self.f.sync_all()?;
+        }
+        self.cap = want;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fn grow(&mut self, _need: u64) -> Result<()> {
         Ok(())
     }
 }
@@ -213,13 +290,13 @@ fn try_lock_store(file: &std::fs::File) -> std::result::Result<(), std::fs::TryL
 impl Vfs for OsVfs {
     fn create(&self, path: &str) -> Result<Box<dyn VFile>> {
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(os_path(path).as_ref())?;
-        Ok(Box::new(OsFile { f, len: 0 }))
+        Ok(Box::new(OsFile { f, len: 0, cap: 0, step: 0 }))
     }
     fn open(&self, path: &str) -> Result<Box<dyn VFile>> {
         use std::io::{Seek, SeekFrom};
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(os_path(path).as_ref())?;
         let len = f.seek(SeekFrom::End(0))?;
-        Ok(Box::new(OsFile { f, len }))
+        Ok(Box::new(OsFile { f, len, cap: len, step: 0 }))
     }
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(os_path(path).as_ref()).exists()
@@ -245,7 +322,7 @@ impl Vfs for OsVfs {
     }
     fn sync_dir(&self, dir: &str) -> Result<()> {
         #[cfg(unix)]
-        {
+        if !no_sync() {
             std::fs::File::open(dir)?.sync_all()?;
         }
         #[cfg(not(unix))]

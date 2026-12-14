@@ -140,10 +140,11 @@ standalone `SELECT`, not as a table, in a transaction, or for an as-of read. The
 | `models.embedder` | Selects the default model. With no model configured the server uses lexical feature hashing. |
 | `rerank: true` | Text queries only, with a configured reranker. The model reorders up to `max(80, limit)` eligible candidates; `rerank_score` is higher for better matches. The response retains cosine `distance`. |
 | `exact: true` | Force an exact scan. Use it for ground truth, reproducible global tie order, or when missing a nearer neighbor is unacceptable. |
-| `ef_search` | Per-query HNSW candidate breadth, 1–4096, raised to at least the candidate limit. Cannot be combined with `exact: true`. Larger values cost more CPU and generally improve recall. |
+| `ef_search` | Fixed HNSW candidate breadth for one query, 1–4096, raised to at least the candidate limit. Cannot be combined with `exact: true`. Leave it out and the server chooses the breadth (below). Larger values cost more CPU and generally improve recall. |
 | `OLIVIADB_VECTOR_M` | HNSW links per new vertex and upper-layer degree, 4–64 (default 32); the base layer allows twice this degree. Higher values use more RAM and build time. |
 | `OLIVIADB_VECTOR_EF_CONSTRUCTION` | HNSW build breadth, M–1024 (default 128). Larger values increase build cost and generally improve graph quality. |
-| `OLIVIADB_VECTOR_EF_SEARCH` | Default HNSW query breadth, 1–4096 (default 4096). Nonempty equality filters use four times this default, capped at 4096, unless the request supplies `ef_search`. |
+| `OLIVIADB_VECTOR_EF_SEARCH` | The widest breadth a query without `ef_search` may reach, 1–16384 (default 8192). A filtered query widens on its own, up to 16384, whatever this says. |
+| `OLIVIADB_VECTOR_FALLBACK_ROWS` | Largest tenant (indexed records) for which the server scans exactly when a filtered query still has too few graph candidates, 0–1 000 000 (default 250 000). A larger tenant gets the matches the graph found and `"complete": false`. `0` never scans. |
 | `OLIVIADB_VECTOR_CACHE_MIB` | Estimated graph memory allowance, shared equally among vector declarations; 0–32768 MiB (default 3072). Zero disables graph construction. This is not a process RSS limit. |
 | `mcp_data` | When false the server does not offer the aggregate tools over MCP. |
 
@@ -161,11 +162,23 @@ sets of at most 1024 indexed records per tenant, subject-sealed aggregates, inde
 with explicit PII opt-ins, and callers with indexed field restrictions or applicable
 row rules. Merely checking ACLs after traversal would let inaccessible vectors affect
 which public neighbors the graph discovers. Candidates still pass the normal
-read-grant, current-data, filter and cosine checks. Unfiltered queries validate a bounded
-shortlist after graph traversal; filtered queries validate a wider list since many can
-fail the filter. Filtering happens after traversal;
-the server scans exactly if too few graph candidates qualify. An HNSW result need not
-contain every exact neighbor, even if it is full and the freshness mark is current.
+read-grant, current-data, filter and cosine checks. An HNSW result need not contain every
+exact neighbor, even if it is full and the freshness mark is current.
+
+**How wide the graph is searched.** Without `ef_search` the server starts at 128 candidates
+and doubles the breadth, continuing the same traversal, until the nearest `limit` results have
+not changed for three doublings or `OLIVIADB_VECTOR_EF_SEARCH` (default 8192) is reached. Data with structure,
+such as text embeddings, stops early; data without it (random vectors) goes to the limit. With
+`ef_search` the breadth is exactly that.
+
+**Filters.** A filter is checked after the traversal, so a selective one can leave few
+candidates. A filtered query starts at 1024 candidates, measures the share that pass, and
+searches again at the breadth that should leave eight matches per requested neighbor (up to
+16384), skipping the records it has already checked. Only when that still leaves fewer than
+`limit` matches does the server scan, and only for a tenant of at most
+`OLIVIADB_VECTOR_FALLBACK_ROWS` records. For a larger tenant it returns the matches it found,
+with `"complete": false`; send `exact: true` to scan for the rest. An exact scan of a
+million records takes seconds.
 
 The disk-backed vectors and applied checkpoint commit together in the native tree.
 Graph links are **not** persisted. After a restart the worker reconstructs them from
@@ -184,11 +197,42 @@ links. Vectors with a single absolute magnitude can use lossless sign-bit packin
 construction also uses transient search heaps and a visited set. The allowance charges
 an estimate that includes adjacency and spare capacity, not allocator or tree RSS.
 
+### Measured recall and latency
+
+One million records of 256 random ±1 components (the hardest case: no structure to follow),
+default settings (M 32, build breadth 128, search breadth up to 8192), a laptop (Apple M3 Max,
+local SSD), queries compared with `exact: true` over the same index (`cargo test --release -p
+oliviadb-server --test vector_scale -- --ignored --nocapture` with `OLIVIADB_VECTOR_ROWS=1000000`,
+40 queries each). "Strict" counts the exact top 10 by record; "tie-aware" also accepts records
+tied with the tenth at the same distance.
+
+| 1 000 000 records | Before (fixed breadth 4096, filtered pool 4096) | Now |
+|---|---|---|
+| Unfiltered recall@10, strict / tie-aware | 0.928 / 0.973 | 0.970 / 0.990 |
+| Unfiltered p50 / p95 | 48 / 77 ms (run alongside other load) | 35 / 38 ms idle machine, 49 / 138 ms on a busy one |
+| Filter on 1 value in 17, strict / tie-aware | 0.790 / 0.888 | 0.900 / 0.973 |
+| Filter p50 / p95 | 48 / 78 ms (run alongside other load) | 77 / 92 ms idle machine, 155 / 185 ms on a busy one |
+| Exact scan | 3.1 s (run alongside other load) | 1.6 s idle, 2.3 s busy |
+
+The latency columns come from separate runs (the idle-machine run built the graph without the
+overflow rule, which does not change a query's work; the busy run is the shipped code), so read
+them as a range. Index build took 535 s before and 585 to 1257 s now, depending on the load of the
+machine; at 200 000 vectors on an idle machine the overflow rule adds a quarter.
+
+Random vectors need a wide search, so they sit at the top of the range: 35 ms. Vectors with
+structure, such as text embeddings, stop at 128 to 512 candidates: 100 000 vectors drawn around
+24 centres reach recall 1.00 at breadth 128 with a p95 of 1.3 ms. Where the default is too slow
+for your data, pass `ef_search` or lower `OLIVIADB_VECTOR_EF_SEARCH`; where recall matters
+more, raise it (up to 16384) or send `exact: true`. A search while the graph is rebuilding or
+being replaced still falls back to the exact scan, which at one million records is the
+1.7 s above.
+
 ### Why HNSW
 
 The implementation follows [Malkov and Yashunin, IEEE TPAMI, algorithms 1–5](https://doi.org/10.1109/TPAMI.2018.2889473):
 randomized layers, bounded best-first traversal, diversity when selecting outgoing
-neighbors and nearest-first reciprocal pruning. HNSW doesn't require a training pass
+neighbors, and the same diversity rule when a neighbor's list overflows (it adds about a
+quarter to the build time). HNSW doesn't require a training pass
 before inserting, and the graph can update as the journal is applied. A trained
 [inverted file (IVF)](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes#cell-probe-method-with-a-flat-index-as-coarse-quantizer)
 would save graph links but adds centroid training and a probe/recall tradeoff as the

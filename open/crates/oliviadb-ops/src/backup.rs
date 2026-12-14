@@ -4,8 +4,10 @@
 //! A store is a directory holding one LSM tree: `CURRENT` naming the manifest, the
 //! manifest, immutable tables and write-ahead logs. The backup copies a store while the
 //! process that owns it keeps writing, without asking it: tables never change once
-//! written, so they are hard-linked (copied where links are not possible); the manifest
-//! and logs only grow, so a copy of their bytes is a valid prefix (a record cut by the copy
+//! written, so a copy of one is complete whenever it is made (a backup is a copy: it shares
+//! no file with the live store, so damage to a live file does not reach it; `--link` asks
+//! for hard links instead, which are fast but share the blocks with the live store); the
+//! manifest and logs only grow, so a copy of their bytes is a valid prefix (a record cut by the copy
 //! is a torn tail, dropped when the copy is opened). The copy is retried when the owner
 //! replaced what was being copied in the meantime: a table named by the manifest copy or
 //! the log a flush retired is gone, or `CURRENT` names another manifest. The copy is then
@@ -96,15 +98,27 @@ fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Put a table into the backup: a copy, or with `link` a hard link (copied where links are not
+/// possible).
+fn put_table(from: &Path, to: &Path, link: bool) -> io::Result<()> {
+    if link {
+        return link_or_copy(from, to);
+    }
+    fs::copy(from, to).map(|_| ())
+}
+
 /// One attempt at copying the tree in `src` to the empty directory `dst`.
-fn copy_once(src: &Path, dst: &Path) -> Result<u64, Attempt> {
+fn copy_once(src: &Path, dst: &Path, link: bool) -> Result<u64, Attempt> {
     let current = fs::read_to_string(src.join("CURRENT"))?;
-    let mname = current.trim().to_string();
-    let mbytes = fs::read(src.join(&mname))?;
-    fs::write(dst.join(&mname), &mbytes)?;
+    let mname = current.trim();
+    if !mname.strip_prefix("MANIFEST-").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(Attempt::Failed("CURRENT does not name a manifest".into()));
+    }
+    let mbytes = fs::read(src.join(mname))?;
+    fs::write(dst.join(mname), &mbytes)?;
     let vfs = OsVfs;
-    let mpath = dst.join(&mname);
-    let mf = vfs.open(mpath.to_str().unwrap()).map_err(|e| Attempt::Failed(e.to_string()))?;
+    let mpath = dst.join(mname);
+    let mf = vfs.open(mpath.to_str().ok_or_else(|| Attempt::Failed("path not UTF-8".into()))?).map_err(|e| Attempt::Failed(e.to_string()))?;
     let (batches, _) = oliviadb_core::manifest::read_all(mf.as_ref()).map_err(|e| Attempt::Failed(format!("{mname}: {e}")))?;
     let mut tables: BTreeSet<u64> = BTreeSet::new();
     let mut log_number = 0;
@@ -122,11 +136,11 @@ fn copy_once(src: &Path, dst: &Path) -> Result<u64, Attempt> {
             }
         }
     }
-    // Tables linked by an earlier attempt are kept (a table never changes).
+    // Tables copied by an earlier attempt are kept (a table never changes).
     for id in &tables {
         let n = format!("t-{id:08}.sst");
         if !dst.join(&n).exists() {
-            link_or_copy(&src.join(&n), &dst.join(&n))?;
+            put_table(&src.join(&n), &dst.join(&n), link)?;
         }
     }
     // What an earlier attempt copied that this manifest does not name goes.
@@ -162,8 +176,8 @@ fn copy_once(src: &Path, dst: &Path) -> Result<u64, Attempt> {
 }
 
 /// Copy the tree in `src` (owned by a running process or not) to `dst`, which must not
-/// exist. Returns (attempts, tables).
-pub fn copy_tree(src: &Path, dst: &Path) -> Result<(u32, u64), String> {
+/// exist. Tables are copied, or hard-linked with `link`. Returns (attempts, tables).
+pub fn copy_tree(src: &Path, dst: &Path, link: bool) -> Result<(u32, u64), String> {
     if dst.exists() {
         return Err(format!("{} exists", dst.display()));
     }
@@ -173,7 +187,7 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<(u32, u64), String> {
     let mut last = String::new();
     fs::create_dir_all(dst).map_err(|e| err(&dst.display().to_string(), e))?;
     for attempt in 1..=COPY_ATTEMPTS {
-        match copy_once(src, dst) {
+        match copy_once(src, dst, link) {
             Ok(t) => return Ok((attempt, t)),
             Err(Attempt::Moved(why)) => last = why,
             Err(Attempt::Failed(why)) => {
@@ -195,13 +209,19 @@ fn open_tree(dir: &Path) -> Result<Db, String> {
 /// Back up the stores (the system's directory first, then the directories of mapped
 /// databases) into `out`, which must not exist: `out/0`, `out/1`, ... and `out/BACKUP.json`.
 pub fn backup(stores: &[PathBuf], out: &Path) -> Result<BackupInfo, String> {
-    let info = copy_stores(stores, out)?;
+    backup_with(stores, out, false)
+}
+
+/// [`backup`] with its tables hard-linked when `link` (fast; the backup then shares its
+/// table files with the live stores, so it protects against nothing that damages them).
+pub fn backup_with(stores: &[PathBuf], out: &Path, link: bool) -> Result<BackupInfo, String> {
+    let info = copy_stores(stores, out, link)?;
     write_manifest(&info, None)?;
     Ok(info)
 }
 
 /// The stores copied into `out` and checked; `BACKUP.json` not written yet.
-fn copy_stores(stores: &[PathBuf], out: &Path) -> Result<BackupInfo, String> {
+fn copy_stores(stores: &[PathBuf], out: &Path, link: bool) -> Result<BackupInfo, String> {
     if stores.is_empty() {
         return Err("no store to back up".into());
     }
@@ -222,7 +242,7 @@ fn copy_stores(stores: &[PathBuf], out: &Path) -> Result<BackupInfo, String> {
     let mut info = BackupInfo { dir: out.to_path_buf(), version: 0, started_millis, stores: vec![], problems: vec![] };
     for (i, s) in stores.iter().enumerate() {
         let name = i.to_string();
-        let (attempts, tables) = copy_tree(s, &out.join(&name))?;
+        let (attempts, tables) = copy_tree(s, &out.join(&name), link)?;
         let db = open_tree(&out.join(&name))?;
         let c = db.check();
         info.problems.extend(c.problems.iter().map(|p| format!("store {name}: {p}")));
@@ -279,6 +299,9 @@ pub const SERVER_TREES: [&str; 3] = ["memory/durable", "memory/session", "memory
 pub const SERVER_KEYS: &str = "memory/keys";
 /// The master key, in the data directory and in a server backup.
 pub const MASTER_KEY: &str = "master.key";
+/// The format mark of the memory directory (`oliviadb_memory::format`), in the data directory
+/// (`memory/FORMAT`) and, at the top, in a server backup.
+pub const FORMAT_FILE: &str = oliviadb_memory::format::FILE;
 
 /// What a server backup holds besides its trees.
 #[derive(Debug, Clone)]
@@ -292,7 +315,7 @@ pub struct ServerBackup {
 
 /// A file created with mode 0600 on Unix (keys stay readable by their owner only, whatever
 /// the umask).
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -312,7 +335,7 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// The regular files of a key directory, by name; a temporary file of a key being created
 /// (`.tmp`) is not a key. Anything other than a regular file is refused.
-fn key_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+pub(crate) fn key_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let md = fs::symlink_metadata(dir).map_err(|e| err(&dir.display().to_string(), e))?;
     if !md.is_dir() {
         return Err(format!("{}: not a directory (a symbolic link or a file)", dir.display()));
@@ -335,7 +358,7 @@ fn key_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 }
 
 /// The master key file: 32 bytes, a regular file.
-fn read_master(path: &Path) -> Result<[u8; 32], String> {
+pub(crate) fn read_master(path: &Path) -> Result<[u8; 32], String> {
     let md = fs::symlink_metadata(path).map_err(|e| err(&path.display().to_string(), e))?;
     if !md.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
@@ -345,12 +368,36 @@ fn read_master(path: &Path) -> Result<[u8; 32], String> {
 }
 
 /// The key id a key file is named after (hex of the id's bytes, `oliviadb_memory::crypto`).
-fn key_id(file: &str) -> Option<String> {
+pub(crate) fn key_id(file: &str) -> Option<String> {
     if !file.len().is_multiple_of(2) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..file.len()).step_by(2).map(|i| u8::from_str_radix(file.get(i..i + 2)?, 16).ok()).collect();
     String::from_utf8(bytes?).ok()
+}
+
+/// The problems of a key directory: a key file that does not open with `master`, a file that
+/// is not named like a key (a key destroyed after it was copied opens as destroyed: not a
+/// problem).
+fn verify_keys(kdir: &Path, master: [u8; 32]) -> Result<Vec<String>, String> {
+    let mut problems = vec![];
+    let store = oliviadb_memory::crypto::KeyStore::at(kdir, master).map_err(|e| err("keys", e))?;
+    for (name, _) in key_files(kdir)? {
+        if name.ends_with(".destroyed") {
+            continue;
+        }
+        match key_id(&name) {
+            Some(id) => {
+                if let Err(e) = store.kek(&id, false)
+                    && !kdir.join(format!("{name}.destroyed")).exists()
+                {
+                    problems.push(format!("key {name}: does not open with the master key ({e})"));
+                }
+            }
+            None => problems.push(format!("key {name}: not the name of a key file")),
+        }
+    }
+    Ok(problems)
 }
 
 /// Back up a server's data directory `dir` into `out` (which must not exist): the three
@@ -362,6 +409,11 @@ fn key_id(file: &str) -> Option<String> {
 /// check records the problem (a master key that does not belong to the keys would make a
 /// restored server unable to read personal data).
 pub fn backup_server(dir: &Path, out: &Path) -> Result<ServerBackup, String> {
+    backup_server_with(dir, out, false)
+}
+
+/// [`backup_server`] with the trees' tables hard-linked when `link` (see [`backup_with`]).
+pub fn backup_server_with(dir: &Path, out: &Path, link: bool) -> Result<ServerBackup, String> {
     for t in SERVER_TREES {
         if !dir.join(t).join("CURRENT").is_file() {
             return Err(format!("{}: not a server's data directory ({t} holds no tree)", dir.display()));
@@ -370,7 +422,7 @@ pub fn backup_server(dir: &Path, out: &Path) -> Result<ServerBackup, String> {
     let master = read_master(&dir.join(MASTER_KEY))?;
     let keys = key_files(&dir.join(SERVER_KEYS))?;
     let trees: Vec<PathBuf> = SERVER_TREES.iter().map(|t| dir.join(t)).collect();
-    let mut info = copy_stores(&trees, out)?;
+    let mut info = copy_stores(&trees, out, link)?;
     let kdir = out.join("keys");
     create_private_dir(&kdir).map_err(|e| err(&kdir.display().to_string(), e))?;
     // The key directory again, after the trees (a key created meanwhile is copied too).
@@ -399,24 +451,15 @@ pub fn backup_server(dir: &Path, out: &Path) -> Result<ServerBackup, String> {
         }
     }
     write_private(&out.join(MASTER_KEY), &master).map_err(|e| err(MASTER_KEY, e))?;
-    // Every key in the backup opens with the backup's master key.
-    let store = oliviadb_memory::crypto::KeyStore::at(&kdir, master).map_err(|e| err("keys", e))?;
-    for (name, _) in key_files(&kdir)? {
-        if name.ends_with(".destroyed") {
-            continue;
-        }
-        match key_id(&name) {
-            Some(id) => {
-                if let Err(e) = store.kek(&id, false) {
-                    // A key destroyed after it was copied opens as destroyed: not a problem.
-                    if !kdir.join(format!("{name}.destroyed")).exists() {
-                        info.problems.push(format!("key {name}: does not open with the master key ({e})"));
-                    }
-                }
-            }
-            None => info.problems.push(format!("key {name}: not the name of a key file")),
-        }
+    // The format mark of the memory directory (what version wrote the data, which features it
+    // uses), so a restored directory is refused by a version that does not know them.
+    match fs::read(dir.join("memory").join(FORMAT_FILE)) {
+        Ok(b) => fs::write(out.join(FORMAT_FILE), b).map_err(|e| err(FORMAT_FILE, e))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(FORMAT_FILE, e)),
     }
+    // Every key in the backup opens with the backup's master key.
+    info.problems.extend(verify_keys(&kdir, master)?);
     let mut s = BTreeMap::new();
     s.insert("trees".to_string(), Json::Arr(SERVER_TREES.iter().map(|t| Json::Str(t.to_string())).collect()));
     s.insert("keys".to_string(), Json::Int(n as i64));
@@ -445,6 +488,11 @@ pub fn restore_server(backup: &Path, dir: &Path, at: Option<u64>) -> Result<(Res
     }
     let master = read_master(&backup.join(MASTER_KEY))?;
     let keys = key_files(&backup.join("keys"))?;
+    let format_mark = match fs::read(backup.join(FORMAT_FILE)) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(FORMAT_FILE, e)),
+    };
     let run = || -> Result<(RestoreInfo, u64), String> {
         create_private_dir(dir).map_err(|e| err(&dir.display().to_string(), e))?;
         let dest: Vec<PathBuf> = SERVER_TREES.iter().map(|t| dir.join(t)).collect();
@@ -456,11 +504,190 @@ pub fn restore_server(backup: &Path, dir: &Path, at: Option<u64>) -> Result<(Res
             write_private(&kdir.join(name), &b).map_err(|e| err(name, e))?;
         }
         write_private(&dir.join(MASTER_KEY), &master).map_err(|e| err(MASTER_KEY, e))?;
+        if let Some(b) = format_mark {
+            fs::write(dir.join("memory").join(FORMAT_FILE), b).map_err(|e| err(FORMAT_FILE, e))?;
+        }
         Ok((r, keys.len() as u64))
     };
     run().inspect_err(|_| {
         let _ = fs::remove_dir_all(dir);
     })
+}
+
+/// The integrity check of a server's data directory, without the server (`oliviadb check
+/// --server-dir`).
+#[derive(Debug, Clone)]
+pub struct ServerCheck {
+    /// (tree, tables, blocks, entries, last version).
+    pub trees: Vec<(String, u64, u64, u64, u64)>,
+    pub keys: u64,
+    pub destroyed: u64,
+    /// The format mark's text (what version wrote the directory), when there is one.
+    pub format: Option<String>,
+    /// Everything wrong, as `tree: message`.
+    pub problems: Vec<String>,
+    /// Checked on a copy taken beside the server (`online`).
+    pub online: bool,
+}
+
+impl ServerCheck {
+    pub fn exit_code(&self) -> i32 {
+        if self.problems.is_empty() { 0 } else { 2 }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut t = String::new();
+        for (name, tables, blocks, entries, last) in &self.trees {
+            t.push_str(&format!("tree {name}: {tables} tables, {blocks} blocks, {entries} entries, last version {last}\n"));
+        }
+        t.push_str(&format!("keys: {} files ({} destroyed)\n", self.keys, self.destroyed));
+        if let Some(f) = &self.format {
+            t.push_str(&format!("format: {f}\n"));
+        }
+        for p in &self.problems {
+            t.push_str(&format!("ERROR {p}\n"));
+        }
+        t.push_str(&format!(
+            "result: {}{}\n",
+            if self.problems.is_empty() { "clean" } else { "errors" },
+            if self.online { " (of a copy taken beside the running server)" } else { "" }
+        ));
+        t
+    }
+
+    /// The shape of `GET /v1/admin/check` (`version`, `result`, `exit_code`, `stores`,
+    /// `findings`), so one console reads both.
+    pub fn to_json(&self) -> Json {
+        let mut j = BTreeMap::new();
+        let version = self.trees.first().map_or(0, |t| t.4);
+        j.insert("version".to_string(), Json::Str(version.to_string()));
+        j.insert("result".to_string(), Json::Str(if self.problems.is_empty() { "clean" } else { "error" }.to_string()));
+        j.insert("exit_code".to_string(), Json::Int(self.exit_code() as i64));
+        let stores = self
+            .trees
+            .iter()
+            .map(|(name, tables, blocks, entries, last)| {
+                let mut m = BTreeMap::new();
+                m.insert("path".to_string(), Json::Str(name.clone()));
+                m.insert("tables".to_string(), Json::Int(*tables as i64));
+                m.insert("blocks".to_string(), Json::Int(*blocks as i64));
+                m.insert("entries".to_string(), Json::Int(*entries as i64));
+                m.insert("last_version".to_string(), Json::Str(last.to_string()));
+                Json::Obj(m)
+            })
+            .collect();
+        j.insert("stores".to_string(), Json::Arr(stores));
+        j.insert("databases".to_string(), Json::Arr(vec![]));
+        let findings = self
+            .problems
+            .iter()
+            .map(|p| {
+                let mut m = BTreeMap::new();
+                m.insert("severity".to_string(), Json::Str("error".to_string()));
+                m.insert("code".to_string(), Json::Str("storage".to_string()));
+                m.insert("message".to_string(), Json::Str(p.clone()));
+                Json::Obj(m)
+            })
+            .collect();
+        j.insert("findings".to_string(), Json::Arr(findings));
+        j.insert("suppressed".to_string(), Json::Int(0));
+        Json::Obj(j)
+    }
+}
+
+/// Check a server's data directory `dir` without the server: every tree of it (each table
+/// read in full: block checksums, entry order, the manifest's counts, as `oliviadb check`
+/// reads a store), every key against the master key, and the format mark. Opening a tree
+/// recovers it as the server would at its start (a crashed directory replays its log), and
+/// fails when a running server holds it; `online` checks a copy taken beside the running
+/// server instead (hard links, removed afterwards).
+pub fn check_server(dir: &Path, online: bool) -> Result<ServerCheck, String> {
+    for t in SERVER_TREES {
+        if !dir.join(t).join("CURRENT").is_file() {
+            return Err(format!("{}: not a server's data directory ({t} holds no tree)", dir.display()));
+        }
+    }
+    let temp = if online {
+        let tmp = std::env::temp_dir().join(format!(
+            "oliviadb-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        backup_server_with(dir, &tmp, true).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&tmp);
+        })?;
+        Some(tmp)
+    } else {
+        None
+    };
+    let r = check_server_in(dir, temp.as_deref());
+    if let Some(t) = &temp {
+        let _ = fs::remove_dir_all(t);
+    }
+    r.map(|mut c| {
+        c.online = online;
+        c
+    })
+}
+
+/// `copy`: the backup directory the trees, keys and mark are read from instead of `dir`.
+fn check_server_in(dir: &Path, copy: Option<&Path>) -> Result<ServerCheck, String> {
+    let (trees, kdir, master_path, format_path): (Vec<PathBuf>, PathBuf, PathBuf, PathBuf) = match copy {
+        Some(c) => ((0..3).map(|i| c.join(i.to_string())).collect(), c.join("keys"), c.join(MASTER_KEY), c.join(FORMAT_FILE)),
+        None => (SERVER_TREES.iter().map(|t| dir.join(t)).collect(), dir.join(SERVER_KEYS), dir.join(MASTER_KEY), dir.join("memory").join(FORMAT_FILE)),
+    };
+    let mut c = ServerCheck { trees: vec![], keys: 0, destroyed: 0, format: None, problems: vec![], online: false };
+    for (name, path) in SERVER_TREES.iter().zip(&trees) {
+        let db = open_tree(path).map_err(|e| {
+            if e.contains("in use") || e.contains("InUse") || e.contains("locked") {
+                format!("{e} (a running server holds it: stop the server, or check a copy with --online)")
+            } else {
+                e
+            }
+        })?;
+        let t = db.check();
+        c.problems.extend(t.problems.iter().map(|p| format!("{name}: {p}")));
+        c.trees.push((name.to_string(), t.tables, t.blocks, t.entries + t.memtable_entries, t.last_ts));
+    }
+    match read_master(&master_path) {
+        Ok(master) => match key_files(&kdir) {
+            Ok(files) => {
+                c.keys = files.len() as u64;
+                c.destroyed = files.iter().filter(|(n, _)| n.ends_with(".destroyed")).count() as u64;
+                match verify_keys(&kdir, master) {
+                    Ok(p) => c.problems.extend(p),
+                    Err(e) => c.problems.push(e),
+                }
+            }
+            Err(e) => c.problems.push(e),
+        },
+        Err(e) => c.problems.push(e),
+    }
+    match fs::read_to_string(&format_path) {
+        Ok(t) => {
+            let j = Json::parse(t.trim()).ok();
+            let by = j.as_ref().and_then(|j| j.get("written_by")).and_then(|v| v.as_str()).unwrap_or("an unknown version").to_string();
+            let level = j.as_ref().and_then(|j| j.get("oliviadb_format")).and_then(|v| v.as_int()).unwrap_or(0);
+            if j.is_none() || level as u64 > oliviadb_memory::format::FORMAT {
+                c.problems
+                    .push(format!("{FORMAT_FILE}: written by {by} (format {level}); this version reads format {} at most", oliviadb_memory::format::FORMAT));
+            }
+            // A feature this version does not know is refused at open as a newer format is.
+            let unknown: Vec<&str> = j
+                .as_ref()
+                .and_then(|j| j.get("features"))
+                .and_then(|v| v.as_arr())
+                .map(|a| a.iter().filter_map(|f| f.as_str()).filter(|f| !oliviadb_memory::format::KNOWN.contains(f)).collect())
+                .unwrap_or_default();
+            if !unknown.is_empty() {
+                c.problems.push(format!("{FORMAT_FILE}: written by {by} with features this version does not know: {}", unknown.join(", ")));
+            }
+            c.format = Some(format!("written by {by}, format {level}"));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => c.problems.push(err(FORMAT_FILE, e)),
+    }
+    Ok(c)
 }
 
 /// What a backup directory holds (its `BACKUP.json`).
@@ -475,7 +702,19 @@ pub struct BackupManifest {
 }
 
 pub fn read_manifest(backup: &Path) -> Result<BackupManifest, String> {
-    let t = fs::read_to_string(backup.join("BACKUP.json")).map_err(|e| err(&backup.display().to_string(), e))?;
+    if !backup.is_dir() {
+        return Err(format!("{}: not a backup directory (it does not exist or is not a directory)", backup.display()));
+    }
+    let t = match fs::read_to_string(backup.join("BACKUP.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{}: incomplete backup: BACKUP.json is missing (the backup did not finish, or this is not a backup directory)",
+                backup.display()
+            ));
+        }
+        Err(e) => return Err(err(&format!("{}/BACKUP.json", backup.display()), e)),
+    };
     let j = Json::parse(t.trim()).map_err(|e| err("BACKUP.json", e))?;
     if j.get("oliviadb_backup").and_then(|v| v.as_int()) != Some(1) {
         return Err("BACKUP.json: not an OliviaDB backup".into());
@@ -560,24 +799,39 @@ pub fn restore(backup: &Path, dest: &[PathBuf], at: Option<u64>) -> Result<Resto
         files.push(list);
     }
     let mut out = RestoreInfo { version: v, stores: vec![] };
-    for (((_, _, last, _), d), list) in m.stores.iter().zip(dest).zip(files) {
-        fs::create_dir_all(d).map_err(|e| err(&d.display().to_string(), e))?;
-        for e in list {
-            let n = e.file_name();
-            let ns = n.to_string_lossy();
-            if ns.starts_with("t-") {
-                link_or_copy(&e.path(), &d.join(&n)).map_err(|e| err(&ns, e))?;
-            } else {
+    let run = || -> Result<(), String> {
+        for (((_, _, last, _), d), list) in m.stores.iter().zip(dest).zip(files) {
+            fs::create_dir_all(d).map_err(|e| err(&d.display().to_string(), e))?;
+            for e in list {
+                let n = e.file_name();
+                let ns = n.to_string_lossy();
                 fs::copy(e.path(), d.join(&n)).map_err(|e| err(&ns, e))?;
             }
+            let mut dropped = 0;
+            if *last > v {
+                dropped = cut(d, v)?;
+            }
+            // The restored store is read in full (every block's checksum, entry order, the
+            // manifest's counts): a backup damaged since it was taken is refused, loudly.
+            let db = open_tree(d)?;
+            let c = db.check();
+            if !c.problems.is_empty() {
+                return Err(format!("{}: the backup is damaged: {}", d.display(), c.problems.join("; ")));
+            }
+            out.stores.push((d.clone(), dropped));
         }
-        let mut dropped = 0;
-        if *last > v {
-            dropped = cut(d, v)?;
+        Ok(())
+    };
+    // Nothing of a failed restore stays: no destination existed before it.
+    match run() {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            for d in dest {
+                let _ = fs::remove_dir_all(d);
+            }
+            Err(e)
         }
-        out.stores.push((d.clone(), dropped));
     }
-    Ok(out)
 }
 
 /// Rebuild the tree in `dir` keeping only versions at or below `at`; returns the number of

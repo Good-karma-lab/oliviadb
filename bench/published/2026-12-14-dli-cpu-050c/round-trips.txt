@@ -1,0 +1,17 @@
+Round trips of batch-update on the real bench path (harness container oliviadb-bench:dev, Java client with the JNI library,
+cells17.sh settings: BANK2 100 M with data set groups, 1 program, defer_repl off, read-ahead as the client defaults,
+BENCH_ADMIN_KEY set so the cell carries srv_delta). Server image oliviadb:dsg50b (before the cuts of dli-cpu-050).
+The volume's data was not in the cache (the host disk had filled and Docker was restarted just before), so the absolute rates
+are not the cells' (1.8 to 5 k updates/s, server read_bytes 5.8 to 7.7 KB per update); the counts per update are not affected.
+
+sweep 400000 = 100000 updates, calls_per_op (client) 2.01 in every run:
+  srv_delta.calls          103001   (1.03 per update: engine calls the server ran for the program's own requests)
+  srv_delta.inline         102001   (1.02 per update: frames the server answered; srv_delta.queued 1003 = the sync points)
+  srv_delta.ahead_results  192000   (1.92 per update: GHN results run ahead; 100000 are given to the program, the other 92000 are run and not given, presumably past each sync point where the keyed GU ends the read-ahead: not verified)
+  tcp_in_segs_per_call 0.525 (= 1.05 segments from the client per update), tcp_out_segs_per_call 0.664
+sweep 100000 = 25000 updates, four runs: the same per-update counts (calls 1.03, inline 1.02, ahead_results 1.92).
+
+So the client's two calls per update (GHN, REPL) are one request: the GHN is answered from the results the server ran ahead.
+
+Test that holds it: open/crates/oliviadb-dli-lib/tests/round_trips.rs (the C client library against a real server,
+walk of 600 updates: 612 requests; with OLIVIADB_DLI_READ_AHEAD=0: 1203, the test fails).

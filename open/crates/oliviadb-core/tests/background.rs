@@ -64,7 +64,7 @@ impl Gate {
 }
 
 /// Wait until `cond` holds (state another thread changes without a signal to wait on).
-fn wait_until(what: &str, cond: impl Fn() -> bool) {
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     let end = Instant::now() + BOUND;
     while !cond() {
         assert!(Instant::now() < end, "gave up waiting for {what}");
@@ -395,6 +395,57 @@ fn a_crash_during_a_background_compaction_loses_no_commit() {
     commit(&mut db, &mut model, b);
     db.compact_all().unwrap();
     check(&db, &model);
+}
+
+#[test]
+fn online_reorg_keeps_concurrent_memtable_and_flushed_writes() {
+    let r = rig(21);
+    let options = Options { l0_compaction_trigger: 100, l0_stop_trigger: 100, ..opts() };
+    let mut db = open(&r.vfs, options);
+    let mut model = Model::new();
+    commit(&mut db, &mut model, 0);
+    db.compact_all().unwrap();
+    // Two versions in different levels, plus a tombstone the watermark lets go.
+    let cut = db.commit(&[(b"k000000".to_vec(), None)]).unwrap();
+    model.remove(b"k000000".as_slice());
+    db.flush().unwrap();
+    db.set_gc_watermark(cut).unwrap();
+    let before = db.table_bytes();
+    let done = db.request_reorg().unwrap();
+    assert!(db.request_reorg().is_err());
+    r.gate.hold("oliviadb-compact");
+    db.maintain().unwrap();
+    r.gate.wait_for("reorg output at the gate", |s| s.waiting == 1);
+
+    // Advance a distinct writer until a flush started *after* the inputs were
+    // fixed is already in the manifest, while output is still gated.
+    let (release, written) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let next = until_waiting(&mut db, &mut model, 1);
+        wait_until("concurrent flush installed", || {
+            db.maintain().unwrap();
+            db.immutable_memtables() == 0
+        });
+        commit(&mut db, &mut model, next); // leave a new commit in the WAL too
+        check(&db, &model);
+        release.send(()).unwrap();
+        (db, model)
+    });
+    let outcome = written.recv_timeout(BOUND);
+    r.gate.release();
+    let (mut db, model) = writer.join().unwrap();
+    outcome.expect("reads, writes or background flush waited for the held reorg");
+    db.wait_background().unwrap();
+    let report = done.recv_timeout(BOUND).unwrap().unwrap();
+    assert_eq!(report.before_bytes, before);
+    assert_eq!(report.after_bytes, db.table_bytes());
+    assert_eq!(db.get(b"k000000", cut).unwrap(), None);
+    assert!(db.get(b"k000001", cut).unwrap().is_some());
+    assert!(db.level_counts()[0] > 0, "the later level-0 table was not selected");
+    check(&db, &model);
+    r.sim.crash();
+    drop(db);
+    reopen_after_crash(&r, &model);
 }
 
 #[test]

@@ -145,7 +145,7 @@ impl Server {
             runtime: oliviadb_dli::Runtime::ASCII_BE,
             views: vec![],
             randomizers: self.randomizers.clone(),
-            programs: Some(oliviadb_server::dli_programs::ProgramsConfig { unix: None, lock_timeout: None, grants }),
+            programs: Some(oliviadb_server::dli_programs::ProgramsConfig { unix: None, lock_timeout: None, grants, ..Default::default() }),
         };
         let dli = oliviadb_server::dli::Dli::open(&cfg).unwrap();
         let mem = Arc::new(oliviadb_memory::Memory::open(oliviadb_memory::Config::new(self.dir.join("mem"), oliviadb_testkit::key("master-4"))).unwrap());
@@ -201,25 +201,94 @@ fn unchanged(file: &str, tag: &str) {
 }
 
 fn unchanged_with(file: &str, tag: &str, randomizers: Vec<(String, PathBuf)>) {
+    unchanged_env(file, tag, randomizers, &[]);
+}
+
+fn unchanged_env(file: &str, tag: &str, randomizers: Vec<(String, PathBuf)>, env: &[(&str, &str)]) {
+    let _ = counted(file, tag, randomizers, env, &[]);
+}
+
+/// What a run of a C program cost the server: DL/I requests received (round trips), results
+/// it ran ahead, and of them the results its program was not given (`oliviadb_core::srvcount`).
+#[derive(Debug)]
+struct Counted {
+    text: String,
+    requests: u64,
+    ahead: u64,
+    unused: u64,
+    /// Call patterns the server was sent that were new, read-aheads run for a pattern, those
+    /// the program was given in full, those it left in part, and the results of them it left.
+    patterns: Patterns,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Patterns {
+    learned: u64,
+    aheads: u64,
+    hits: u64,
+    misses: u64,
+    unused: u64,
+}
+
+fn pattern_counts() -> Patterns {
+    use oliviadb_core::srvcount as sc;
+    Patterns {
+        learned: count(&sc::PATTERN_LEARNED),
+        aheads: count(&sc::PATTERN_AHEADS),
+        hits: count(&sc::PATTERN_HITS),
+        misses: count(&sc::PATTERN_MISSES),
+        unused: count(&sc::PATTERN_UNUSED),
+    }
+}
+
+/// The counters are the process's: the tests that run a server take turns.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn count(c: &std::sync::atomic::AtomicU64) -> u64 {
+    c.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`unchanged_env`] with arguments after the store's, and the server's counters.
+fn counted(file: &str, tag: &str, randomizers: Vec<(String, PathBuf)>, env: &[(&str, &str)], args: &[&str]) -> Counted {
+    use oliviadb_core::srvcount as sc;
+    let _turn = serial();
     let d = tmp(tag);
     let exe = d.join("prog");
     if !compile(file, &exe) {
-        return;
+        return Counted { text: "skipped ok".into(), requests: 0, ahead: 0, unused: 0, patterns: Patterns::default() };
     }
     let mut srv = Server { rt: None, dir: d.clone(), sources: c_sources(file), tls: None, tcp: None, app: None, randomizers };
     srv.restart();
+    let before = (count(&sc::REQUESTS), count(&sc::AHEAD_RESULTS), count(&sc::AHEAD_UNUSED), pattern_counts());
     let out = Command::new(&exe)
         .arg(d.join("unused"))
+        .args(args)
         .env("OLIVIADB_DLI_SERVER", format!("unix:{}", srv.sock().display()))
         .env("OLIVIADB_DLI_KEY", KEY)
+        // The suite may run with the global switch off; a test names the switch it wants in `env`.
+        .env_remove("OLIVIADB_DLI_PATTERN")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let after = (count(&sc::REQUESTS), count(&sc::AHEAD_RESULTS), count(&sc::AHEAD_UNUSED), pattern_counts());
     assert!(out.status.success() && text.contains("ok"), "{file}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
     // Nothing was stored where the program named its store.
     assert!(!d.join("unused").exists());
     drop(srv);
     let _ = std::fs::remove_dir_all(&d);
+    let (a, b) = (after.3, before.3);
+    let patterns = Patterns {
+        learned: a.learned - b.learned,
+        aheads: a.aheads - b.aheads,
+        hits: a.hits - b.hits,
+        misses: a.misses - b.misses,
+        unused: a.unused - b.unused,
+    };
+    Counted { text, requests: after.0 - before.0, ahead: after.1 - before.1, unused: after.2 - before.2, patterns }
 }
 
 #[test]
@@ -248,16 +317,170 @@ fn read_ahead_c_in_client_mode() {
     unchanged("read_ahead.c", "read_ahead");
 }
 
+/// GHN calls the server runs ahead and REPLs the read-ahead is carried on across (hold_walk.c
+/// says where each expectation comes from).
+#[test]
+fn hold_walk_c_in_client_mode() {
+    unchanged("hold_walk.c", "hold_walk");
+}
+
+/// What dossier.c prints: the digest of everything it read and how many segments.
+fn digest_of(text: &str) -> (String, u64) {
+    let l = text.lines().find(|l| l.starts_with("digest=")).unwrap_or_else(|| panic!("no digest in {text}"));
+    let mut it = l.split_whitespace();
+    let d = it.next().unwrap().trim_start_matches("digest=").to_string();
+    let n = it.next().unwrap().trim_start_matches("segments=").parse().unwrap();
+    (d, n)
+}
+
+/// Database records read as dossiers (a GU of a customer, then GNPs until GE; dossier.c says
+/// where each expectation comes from): the program reads the same segments with every
+/// read-ahead off, with the record prefetch off and with both on, and the server is asked far
+/// less with them (spec/dli-programs.md 3.6).
+#[test]
+fn dossiers_read_the_same_with_the_record_prefetch_on_and_off_in_fewer_round_trips() {
+    let load = counted("dossier.c", "dossier-load", vec![], &[], &["load"]);
+    let none = counted("dossier.c", "dossier-none", vec![], &[("OLIVIADB_DLI_READ_AHEAD", "0")], &[]);
+    // Pattern learning is off here: this test is about the record prefetch (patterns have their own).
+    let walks = counted("dossier.c", "dossier-walks", vec![], &[("OLIVIADB_DLI_RECORD_PREFETCH", "0"), ("OLIVIADB_DLI_PATTERN", "0")], &[]);
+    let on = counted("dossier.c", "dossier-on", vec![], &[("OLIVIADB_DLI_PATTERN", "0")], &[]);
+    let (d_none, n_none) = digest_of(&none.text);
+    assert_eq!(digest_of(&walks.text), (d_none.clone(), n_none), "record prefetch off");
+    assert_eq!(digest_of(&on.text), (d_none, n_none), "record prefetch on");
+    // 20 customers; each read is its GU, one GNP per dependent and the GNP that gives GE.
+    let readers = 20;
+    let calls = n_none + readers;
+    let (r_none, r_walks, r_on) = (none.requests - load.requests, walks.requests - load.requests, on.requests - load.requests);
+    // Without read-ahead every call is a request (and scheduling and ending the program).
+    assert!(r_none >= calls && r_none <= calls + 4, "{r_none} requests for {calls} calls");
+    assert_eq!(none.ahead, 0);
+    // With walks only, the GNPs are read ahead in windows that grow; with the record
+    // prefetch a dossier is one request once the library has seen the pattern and the
+    // window covers the record (the records are of 2 to 118 segments).
+    assert!(r_walks < r_none / 3, "walks only: {r_walks} of {r_none}");
+    assert!(r_on <= readers + 14, "record prefetch: {r_on} requests for {readers} dossiers");
+    assert!(r_on < r_walks, "{r_on} < {r_walks}");
+    // The program reads every record to GE: nothing run ahead was left over.
+    assert_eq!(on.unused, 0, "unused results of the record prefetch");
+    assert!(on.ahead > n_none * 3 / 4, "results run ahead: {}", on.ahead);
+    eprintln!("dossiers: {calls} calls; requests none {r_none}, walks {r_walks}, record prefetch {r_on}");
+}
+
+/// Call patterns (spec/dli-programs.md 3.6, "Patterns"): pattern.c reads a customer and its
+/// accounts (GNPs of the ACCT type into an area of their own, until GE) 60 times, by GU and by
+/// GN. It reads the same with learning on and off and with read-ahead off, and the server is
+/// asked far less once the library has seen an occurrence twice.
+#[test]
+fn a_repeated_dossier_is_read_in_one_request_after_its_pattern_is_learned() {
+    let load = counted("pattern.c", "pattern-load", vec![], &[], &["load"]).requests;
+    for mode in ["gu", "gn"] {
+        let none = counted("pattern.c", "pattern-none", vec![], &[("OLIVIADB_DLI_READ_AHEAD", "0")], &[mode, "60"]);
+        let off = counted("pattern.c", "pattern-off", vec![], &[("OLIVIADB_DLI_PATTERN", "0")], &[mode, "60"]);
+        let on = counted("pattern.c", "pattern-on", vec![], &[], &[mode, "60"]);
+        let want = digest_of(&none.text);
+        assert_eq!(digest_of(&off.text), want, "{mode}: learning off");
+        assert_eq!(digest_of(&on.text), want, "{mode}: learning on");
+        let (r_none, r_off, r_on) = (none.requests - load, off.requests - load, on.requests - load);
+        eprintln!("pattern {mode}: requests call by call {r_none}, learning off {r_off}, on {r_on}; {:?}", on.patterns);
+        assert_eq!(off.patterns.aheads, 0, "{mode}: the switch is off");
+        assert!(on.patterns.learned >= 1 && on.patterns.aheads >= 1, "{mode}: {:?}", on.patterns);
+        // A GU of a customer has a key the library cannot predict, so each of the 60 dossiers is
+        // one request (the GU, with the accounts after it) once the pattern is learned, where
+        // learning off takes two (the GU, then the window of GNPs); a GN walk repeats the same
+        // calls, so one request holds many dossiers (at most 32 or four occurrences of calls: the window is capped, so the walk past the end the program stops at is short). The program's own requests (scheduling,
+        // ending) are about 20.
+        let bound = if mode == "gu" { 60 + 24 } else { 30 };
+        assert!(r_on <= bound && r_on + 20 <= r_off, "{mode}: {r_on} requests with patterns, {r_off} without, {r_none} call by call");
+        assert!(on.patterns.hits >= 1, "{mode}: {:?}", on.patterns);
+        // A walk of 60 customers ends when the program stops: what a read-ahead ran past that is
+        // about one result a customer at most, however far the walk would have gone.
+        assert!(on.patterns.unused <= 60, "{mode}: {} results run ahead and not used: {:?}", on.patterns.unused, on.patterns);
+    }
+}
+
+/// A program that stops reading the accounts the pattern says (pattern.c "shift") reads what
+/// its own calls give: the pattern read-ahead is taken back at the first call that differs,
+/// the results left are counted, and the pattern is learned again.
+#[test]
+fn a_program_that_leaves_its_pattern_still_reads_what_its_calls_give() {
+    let load = counted("pattern.c", "pattern-load", vec![], &[], &["load"]).requests;
+    let none = counted("pattern.c", "shift-none", vec![], &[("OLIVIADB_DLI_READ_AHEAD", "0")], &["shift", "100"]);
+    let on = counted("pattern.c", "shift-on", vec![], &[], &["shift", "100"]);
+    assert_eq!(digest_of(&on.text), digest_of(&none.text));
+    assert!(on.patterns.misses >= 1, "{:?}", on.patterns);
+    assert!(on.patterns.unused >= 1 && on.unused >= on.patterns.unused, "{:?} {}", on.patterns, on.unused);
+    assert!(on.requests - load < none.requests - load, "requests {} against {}", on.requests - load, none.requests - load);
+}
+
+/// The C programs behave as they do with the defaults with pattern learning off.
+#[test]
+fn the_c_programs_check_the_same_with_pattern_learning_off() {
+    for file in ["basic.c", "fixed.c", "read_ahead.c", "hold_walk.c"] {
+        unchanged_env(file, "pattern-off", vec![], &[("OLIVIADB_DLI_PATTERN", "0")]);
+    }
+}
+
+/// The C programs of the sweep behave as they do with the defaults when the record prefetch is
+/// off, and when the library asks for 1, 2 or 5 calls at most ahead: every program checks its
+/// own results against the data it loaded and the manuals' rules.
+#[test]
+fn the_c_programs_check_the_same_with_the_record_prefetch_off_and_small_windows() {
+    for file in ["basic.c", "fixed.c", "read_ahead.c", "hold_walk.c"] {
+        unchanged_env(file, "prefetch-off", vec![], &[("OLIVIADB_DLI_RECORD_PREFETCH", "0")]);
+        for window in ["1", "2", "5"] {
+            unchanged_env(file, "window", vec![], &[("OLIVIADB_DLI_READ_AHEAD", window)]);
+        }
+    }
+}
+
+/// The read-ahead window follows the program (sweep.c says where each expectation comes
+/// from): a sweep of 3000 roots takes a few requests, walks of 10 calls ask for what they
+/// use, with the library's own window and with a fixed one at the limit for comparison.
+#[test]
+fn the_read_ahead_window_grows_for_a_sweep_and_stays_small_for_short_walks() {
+    let load = counted("sweep.c", "sweep-load", vec![], &[], &["load"]).requests;
+    let sweep = counted("sweep.c", "sweep-sweep", vec![], &[], &["sweep"]);
+    let r = sweep.requests - load;
+    // 4, 8, ... 512 take 8 requests for 1020 calls; the 1024 after it two more, and the GB.
+    assert!(r <= 8 + 3 + 3, "{r} requests for a sweep of 3000 roots");
+    assert_eq!(sweep.unused, 0, "a sweep to GB leaves nothing over");
+    let walks = 60;
+    let none = counted("sweep.c", "sweep-none", vec![], &[("OLIVIADB_DLI_READ_AHEAD", "0")], &["short", "60"]);
+    let short = counted("sweep.c", "sweep-short", vec![], &[("OLIVIADB_DLI_PATTERN", "0")], &["short", "60"]);
+    let pat = counted("sweep.c", "sweep-short-pattern", vec![], &[], &["short", "60"]);
+    // With a pattern each walk is one request (its first call carries the rest), and nothing is
+    // run past the length the walks were seen to have: about one result a walk at most.
+    assert!(pat.requests - load <= 63, "{} requests with patterns", pat.requests - load);
+    assert!(pat.unused <= walks, "{} results run ahead and not used with patterns", pat.unused);
+    eprintln!("short walks with pattern learning: {} requests, {} unused", pat.requests - load, pat.unused);
+    assert_eq!(none.requests - load, 10 * walks, "call by call: one request each");
+    let r = short.requests - load;
+    // Each walk is a GU and one request for its 9 GNs once the window has learnt the length.
+    assert!(r <= 2 * walks + 12, "{r} requests for {walks} walks of 10 calls");
+    // 60 x 8 results is what a window that ends up at 16 would leave over; a window of 1024
+    // leaves 1000 a walk.
+    assert!(short.unused <= 8 * walks / 3, "{} results run ahead and not used", short.unused);
+    eprintln!("sweep {} requests; short walks: call by call {}, adaptive {} with {} unused", sweep.requests - load, none.requests - load, r, short.unused);
+}
+
+/// `defer_repl`: a REPL after a hold call answers blank at once and goes with the next call
+/// (defer.c says what is expected of the REPL and its status).
+#[test]
+fn deferred_repl_c_in_client_mode() {
+    unchanged_env("defer.c", "defer", vec![], &[("OLIVIADB_DLI_DEFER_REPL", "1")]);
+}
+
 /// What client mode adds: oliviadb_connect, the library check, refused local functions,
 /// OLIVIADB_LOST when the server goes away, oliviadb_outcome after it is back.
 #[test]
 fn client_mode() {
+    let _turn = serial();
     let d = tmp("client");
     let exe = d.join("client");
     if !compile("client.c", &exe) {
         return;
     }
-    let mut srv = Server::start(&d, &c_sources("client.c")[..2]);
+    let mut srv = Server::start(&d, &c_sources("client.c").into_iter().filter(|s| !s.contains("BYTES=16")).collect::<Vec<_>>()); // all but OTHER, the DBD the client must be refused
     let mut child = Command::new(&exe)
         .arg(format!("unix:{}", srv.sock().display()))
         .arg(KEY)
@@ -300,6 +523,7 @@ fn client_mode() {
 /// sign the server's certificate fails the open.
 #[test]
 fn basic_c_over_tls() {
+    let _turn = serial();
     let d = tmp("tls");
     let exe = d.join("prog");
     if !compile("basic.c", &exe) {
@@ -343,6 +567,7 @@ fn basic_c_over_tls() {
 /// record gets it, with its committed data.
 #[test]
 fn a_killed_client_is_backed_out() {
+    let _turn = serial();
     let d = tmp("kill");
     let exe = d.join("hold");
     if !compile("hold.c", &exe) {
@@ -458,6 +683,7 @@ fn layout_c_store(sys: &mut oliviadb_dli::System) {
 /// outcome in the store (the server registers the layout and records it on the writes).
 #[test]
 fn call_layout_in_process_and_in_client_mode() {
+    let _turn = serial();
     let d = tmp("calllayout");
     let exe = d.join("layout");
     if !compile("layout.c", &exe) {

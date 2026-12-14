@@ -12,7 +12,7 @@
 //! queue, not every proposal ever made. The values of the operations on a record with a data
 //! subject are sealed under the subject's key, so that an erasure leaves nothing to read.
 
-use super::keys::{Src, Step, internal, inv, unpct};
+use super::keys::{Ord, Src, Step, internal, inv, unpct};
 use super::store::Transaction;
 use super::write::{Dry, WriteOp};
 use super::{Native, Opened, View, big, body_obj, need, now_ms, problem_of, rk, text_of};
@@ -257,6 +257,10 @@ impl Native {
             if !matches!(op, "insert" | "update" | "delete") {
                 return Err(inv(format!("op {op:?}: a proposal holds insert, update and delete")));
             }
+            // A twin named by position (`@n`) is the node there now, and another one later: the
+            // proposal keeps the node, by its ordinal (issue 122; spec/schema.md 6.3).
+            let pinned = self.pin_twins(v.tenant(), path)?;
+            let path = pinned.as_str();
             let (agg, steps, lst) = self.parse(path, false)?;
             let access = match op {
                 "insert" => Access::Insert,
@@ -283,7 +287,7 @@ impl Native {
         }
         // The change set is tried under the author's proposing grants as direct ones: every
         // check and limit of a write, then dropped. Its read version is the base.
-        let av = View { guard: Arc::new(v.guard.applying()), caller, tkey: v.tkey };
+        let av = View { guard: Arc::new(v.guard.applying()), caller, tkey: v.tkey, via: None };
         let mut slot: Option<Dry> = None;
         self.write_view(app, &av, &wops, None, Some(&mut slot))?;
         let (_, records, base) = slot.ok_or_else(|| internal("a dry run left nothing"))?;
@@ -300,6 +304,23 @@ impl Native {
         self.transact(|tx| Self::put_rec(tx, &tenant, &rec))?;
         self.audit_proposal(app, &v, "proposal.submit", &rec, json!({"operations": wops.len()}));
         Ok(self.brief(&v, &rec, now))
+    }
+
+    /// The path with every twin named by position (`@n`) named by its ordinal (`~hex`), as the
+    /// twins stand now; a path without `@n` is returned as it is. A position nobody holds is
+    /// 404, as for a write.
+    fn pin_twins(&self, tenant: &str, path: &str) -> Result<String, Problem> {
+        let (agg, steps, list) = self.parse(path, false)?;
+        if !steps.iter().any(|s| matches!(s.ord, Some(Ord::Pos(_)))) {
+            return Ok(path.to_string());
+        }
+        let resolved = self.read_at(None, |mut src, _| agg.resolve(&mut src, tenant, &steps, true).map(|(r, _)| r))?;
+        let mut text = agg.path_text(&resolved);
+        if let Some(t) = list {
+            text.push('/');
+            text.push_str(&agg.types[t].name);
+        }
+        Ok(text)
     }
 
     /// A proposal as listed. An approver sees the keys of the records the proposal touches
@@ -448,7 +469,7 @@ impl Native {
             }
         };
         if !d.allowed {
-            return Ok(hidden(&format!("your profile does not grant get {gp}, so the values are not shown")));
+            return Ok(hidden(&oliviadb_schema::guard::readable_paths(&format!("your profile does not grant get {gp}, so the values are not shown"))));
         }
         let tenant = v.tenant().to_string();
         let insert = w.op == "insert";
@@ -508,10 +529,19 @@ impl Native {
                         changes.insert(k.clone(), json!({"from": b.get(k).cloned().unwrap_or(Value::Null), "to": to}));
                     }
                 }
+                // Changed fields the viewer's grant does not show are not named (their names
+                // are the schema's, their values the record's), but counted: an operation that
+                // changes only hidden fields must not look like one that changes nothing.
+                let mut hidden_changes = given.iter().filter(|(k, _)| a.get(k).is_none()).count();
                 o["changes"] = Value::Object(changes);
                 if let Some(add) = &w.add {
-                    let a: Vec<(String, Json)> = add.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
-                    o["add"] = self.shown(v, agg, t, &a, &d);
+                    let ad: Vec<(String, Json)> = add.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+                    let shown = self.shown(v, agg, t, &ad, &d);
+                    hidden_changes += ad.iter().filter(|(k, _)| shown.get(k).is_none()).count();
+                    o["add"] = shown;
+                }
+                if hidden_changes > 0 {
+                    o["hidden_changes"] = json!(hidden_changes);
                 }
             }
         }
@@ -521,7 +551,7 @@ impl Native {
     /// Whether the change set applies now (a dry run under the author's view).
     fn try_apply(&self, app: &App, v: &View, rec: &Value, ops: &[Option<WriteOp>]) -> Result<(), Problem> {
         let (ac, g) = self.author_caller(app, v, rec)?;
-        let av = View { guard: g, caller: &ac, tkey: v.tkey };
+        let av = View { guard: g, caller: &ac, tkey: v.tkey, via: None };
         let wops: Vec<WriteOp> = ops.iter().flatten().cloned().collect();
         let mut slot = None;
         self.write_view(app, &av, &wops, None, Some(&mut slot)).map(|_| ())
@@ -632,7 +662,7 @@ impl Native {
         }
         let wops: Vec<WriteOp> = ops.into_iter().flatten().collect();
         let (ac, g) = self.author_caller(app, &v, &rec)?;
-        let av = View { guard: g, caller: &ac, tkey: v.tkey };
+        let av = View { guard: g, caller: &ac, tkey: v.tkey, via: Some((id.to_string(), caller.identity.principal.clone(), note.clone())) };
         let by = (caller.identity.principal.clone(), v.guard.profile.name.clone());
         let hook = |tx: &mut dyn Transaction, _b: &super::write::Batch| -> Result<(), Problem> {
             let Some(raw) = tx.get(&pk(&tenant, id))? else { return Err(not_found(id)) };
@@ -671,7 +701,17 @@ impl Native {
                     return Err(Problem::new(409, "proposal-decided", format!("proposal {id} is {}", status_of(&cur, now_ms()))));
                 }
                 self.audit_proposal(app, &v, "proposal.stale", &rec, json!({"error": why}));
-                Err(Problem::new(409, "proposal-stale", format!("proposal {id} is stale and was not applied: {}", p.detail)))
+                {
+                    let mut stale = Problem::new(409, "proposal-stale", format!("proposal {id} is stale and was not applied: {}", p.detail))
+                        .with("proposal", id.to_string());
+                    // What made it stale, as the refused write named it (`path`, `field`, `target`, `existing`, ...).
+                    for (k, v) in p.members {
+                        if !stale.members.iter().any(|(n, _)| *n == k) {
+                            stale.members.push((k, v));
+                        }
+                    }
+                    Err(stale)
+                }
             }
             Err(p) => Err(p),
         }
@@ -818,7 +858,7 @@ pub(crate) fn handle(
         ("GET", None, "") => Ok((200, n.proposals(app, caller, q)?)),
         ("GET", None, id) => Ok((200, n.proposal(app, caller, id)?)),
         ("POST", Some((id, "approve")), _) => Ok((200, n.approve(app, caller, id, &opt_body(body)?)?)),
-        ("POST", Some((id, "reject")), _) => Ok((200, n.reject(app, caller, id, &body_obj(body)?)?)),
+        ("POST", Some((id, "reject")), _) => Ok((200, n.reject(app, caller, id, &opt_body(body)?)?)),
         ("POST", Some((id, "withdraw")), _) => Ok((200, n.withdraw(app, caller, id, &opt_body(body)?)?)),
         (_, Some((_, "approve" | "reject" | "withdraw")), _) | (_, None, _) => Err(bad()),
         _ => Err(Problem::new(404, "not-found", format!("/v1/proposals/{rest}"))),

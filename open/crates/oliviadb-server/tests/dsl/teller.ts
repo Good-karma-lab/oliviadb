@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The `teller` profile of spec/schema/examples/bank.olv through its typed TypeScript code: the
 // same requests and hand-worked expectations as teller.rs.
-import { Customer, Db, Index, type AccountStatus, type Page, type Txn } from "./bank_teller.ts";
+import { Customer, Db, Index, Ref, type AccountStatus, type Page, type Txn } from "./bank_teller.ts";
 import { OliviaDbClient, OliviaDbError } from "@olivia-db/client";
 
 declare const process: { env: Record<string, string | undefined> };
@@ -58,8 +58,18 @@ eq([all.nodes[1].merchant.text, all.nodes[1].note], ["M1", "flat white"], "txn f
 if (!all.nodes[1].ordinal || all.nodes[1].ordinal === all.nodes[2].ordinal) throw new Error("twins' ordinals");
 // prefix: the first key part.
 eq(amounts(await db.list(txns(), { prefix: T1 })), ["-4.50", "-3.00"], "prefix");
-// More than the grant's limit is refused.
-eq(await status(db.list(txns(), { limit: 101 })), 403, "limit");
+// count (native-protocol.md 4.6): the nodes the profile shows. A count past the first page reads at
+// that page's version (as_of), which this profile (consistency strong) does not allow: 403.
+eq(await db.count(txns()), 3n, "count");
+eq(await status(db.count(txns(), { limit: 2 })), 403, "count pages");
+// where: the nodes of a page that hold the value.
+eq(amounts(await db.list(txns(), { where: { merchant: new Ref("M1") } })), ["-4.50", "-3.00"], "where");
+eq(await db.count(txns(), { where: { merchant: new Ref("M2") } }), 1n, "where count");
+// A page of `limit` examined: the first examines the newest only (M2), has no match and goes on.
+const first = await db.list(txns(), { where: { merchant: new Ref("M1") }, limit: 1 });
+eq([first.nodes.length, first.next !== undefined], [0, true], "where first page");
+// More than the grant's limit is refused by the client (status 0: nothing was sent).
+eq(await status(db.list(txns(), { limit: 101 })), 0, "limit");
 
 // update Customer/{id}/Account/{n} fields(status): the patch has no other field.
 const closed: AccountStatus = "closed";
@@ -76,6 +86,6 @@ if (!(o2 < o1)) throw new Error(`before: a smaller ordinal (${o2} < ${o1})`);
 eq(await status(db.insert(Customer.key("C2").notes(), { text: "x" })), 404, "C2 note");
 
 // lookup card_by_pan -> Customer: the record's root as the get grant shows it.
-eq((await db.lookup(Index.cardByPan("4111111111111111")))?.name, "Ada Lovelace", "lookup");
+eq((await db.lookup(Index.cardByPan("4111111111111111")))?.root?.name, "Ada Lovelace", "lookup");
 eq(await db.lookup(Index.cardByPan("5500000000000004")), undefined, "another branch's card");
 console.log("dsl teller.ts: ok");

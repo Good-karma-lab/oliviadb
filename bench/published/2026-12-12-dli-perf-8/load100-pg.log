@@ -1,0 +1,3 @@
+start 1797089326 load 11.98 41.11 108.40
+{"target":"pg","customers":1170000,"segments":100081873,"copy_s":308,"fk_s":108,"checkpoint_s":1,"bytes":17761689600,"bytes_per_segment":177}
+end 1797089835 load 11.91 19.15 65.96

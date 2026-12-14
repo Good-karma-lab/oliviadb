@@ -125,7 +125,7 @@ docker rm -f oliviadb    # the container of step 1; its data stay in the volume 
 docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 \
   -e OLIVIADB_NATIVE=1 -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
   -e OLIVIADB_SCHEMA=/etc/oliviadb/bank.olv -v "$PWD/bank.olv:/etc/oliviadb/bank.olv:ro" \
-  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
 ```
 
 The server's log names the aggregates it serves (`native aggregates: Customer`) and any it

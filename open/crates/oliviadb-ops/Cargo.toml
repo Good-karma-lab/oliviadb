@@ -1,32 +1,38 @@
 [package]
 name = "oliviadb-ops"
-description = "OliviaDB: operations utilities (integrity check, online backup and restore, text extract and load, the DL/I server with its statistics and write-freeze commands)"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB: operations utilities (integrity check, online backup and restore, text extract and load, the DL/I server with its statistics and write-freeze commands)"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [[bin]]
 name = "oliviadb"
 path = "src/bin/oliviadb.rs"
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
-oliviadb-dli = { path = "../oliviadb-dli" }
-oliviadb-dli-serve = { path = "../oliviadb-dli-serve" }
-oliviadb-schema = { path = "../oliviadb-schema" }
-oliviadb-shm = { path = "../oliviadb-shm" }
-oliviadb-memory = { path = "../oliviadb-memory" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-dli = { path = "../oliviadb-dli", version = "=0.5.0" }
+oliviadb-dli-serve = { path = "../oliviadb-dli-serve", version = "=0.5.0" }
+oliviadb-dli-view = { path = "../oliviadb-dli-view", version = "=0.5.0" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
+oliviadb-shm = { path = "../oliviadb-shm", version = "=0.5.0" }
+oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.0" }
+getrandom = "0.4.3"
+sha2 = "0.11.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.128"
+csv = "1.4.0"
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd"] }
+oliviadb-backfill = { path = "../oliviadb-backfill", version = "=0.5.0" }
 
 # The local call path (peer credentials, file modes): Unix only.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [dev-dependencies]
-oliviadb-dli-view = { path = "../oliviadb-dli-view" }
-serde_json = "1.0.128"
+tempfile = "3"
 tokio = { version = "1.54", features = ["rt", "net", "macros", "time"] }
 tokio-postgres = "0.7.18"
 

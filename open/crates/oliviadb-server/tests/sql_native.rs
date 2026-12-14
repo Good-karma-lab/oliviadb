@@ -12,13 +12,18 @@
 //! feature_not_supported, 54000 program_limit_exceeded. Type names are those
 //! `format_type` gives in PostgreSQL 16 (8.1, 8.3, 8.5 of its documentation).
 
+#[path = "support/collector.rs"]
+mod collector;
+
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::{Config, Memory};
+use oliviadb_observe::otlp::{Config as OtlpConfig, Otlp, Transport};
 use oliviadb_server::auth::{ApiKey, AuthConfig, sha256};
 use oliviadb_server::sql::{NativeProvider, SqlUser};
 use oliviadb_server::{AccessProfiles, App, MemoryOnly};
 use oliviadb_sql::data::Provider;
 use oliviadb_sql::exec::{Limits, Session};
+use oliviadb_sql::value::Val;
 use oliviadb_sql::wire::Verifier;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -83,6 +88,10 @@ fn key(k: &str, principal: &str) -> ApiKey {
 }
 
 async fn start(name: &str) -> (std::net::SocketAddr, Arc<App>) {
+    start_with_observability(name, None).await
+}
+
+async fn start_with_observability(name: &str, otlp: Option<&Otlp>) -> (std::net::SocketAddr, Arc<App>) {
     let d = std::env::temp_dir().join(format!("oliviadb-server-sqlnative-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-3"))).unwrap());
@@ -91,7 +100,7 @@ async fn start(name: &str) -> (std::net::SocketAddr, Arc<App>) {
         .with_profiles(AccessProfiles::new(oliviadb_schema::load(SCHEMA).unwrap(), false).unwrap())
         .with_native_data()
         .unwrap();
-    let app = Arc::new(app);
+    let app = Arc::new(if let Some(otlp) = otlp { app.with_observability(otlp) } else { app });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     tokio::spawn(oliviadb_server::serve(app.clone(), l, None));
@@ -135,6 +144,7 @@ fn user(principal: &str, attrs: &[(&str, &str)], scan_rows: Option<u64>) -> SqlU
         principal: principal.into(),
         attrs: attrs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
         limits: Limits { scan_rows, timeout_ms: Some(10_000) },
+        profile: true,
     }
 }
 
@@ -144,7 +154,9 @@ fn session(app: &Arc<App>, principal: &str, attrs: &[(&str, &str)], scan_rows: O
     users.insert("u".to_string(), user(principal, attrs, scan_rows));
     let p = NativeProvider { app: app.clone(), users };
     let (limits, (tables, data)) = (p.user("u").unwrap().1, p.open("u", [0; 32], None).unwrap());
-    Session::with_data(tables, data, limits)
+    let mut session = Session::with_data(tables, data, limits);
+    session.can_profile = p.can_profile("u");
+    session
 }
 
 fn rows(s: &mut Session, q: &str) -> Vec<Vec<Option<String>>> {
@@ -208,11 +220,15 @@ async fn tables_types_and_rows() {
         rows(&mut s, "SELECT id, name, tax_id, branch FROM customer.customer ORDER BY id"),
         [t(&["C1", "Ada Lovelace", "123456789012", "B1"]), t(&["C2", "Bo Corp", "999888777", "B2"]), t(&["C3", "Cy Young", "555", "B1"])]
     );
-    // numeric at its scale, a date, an enum by its member's name.
+    // numeric at its scale, a date, an enum by its stored code (issue 148: the value a
+    // migrated database and its reports hold, `open = "O"`, not the member's name).
     assert_eq!(
         rows(&mut s, "SELECT customer_id, number, balance, opened, status FROM account ORDER BY number"),
-        [t(&["C1", "A1", "100.50", "2026-01-05", "open"]), t(&["C2", "B9", "7.00", "2025-12-31", "closed"])]
+        [t(&["C1", "A1", "100.50", "2026-01-05", "O"]), t(&["C2", "B9", "7.00", "2025-12-31", "C"])]
     );
+    // The codes are what a condition compares with; the member's name matches nothing.
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status = 'C'"), [t(&["B9"])]);
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status = 'closed'"), Vec::<Vec<Option<String>>>::new());
     // Timestamps in UTC as PostgreSQL writes timestamptz; double precision in its shortest
     // form (1.2e-05, 1e+15); smallint.
     assert_eq!(
@@ -227,6 +243,15 @@ async fn tables_types_and_rows() {
     // A key lookup is planned as one.
     let plan = rows(&mut s, "EXPLAIN SELECT * FROM account WHERE customer_id = 'C1' AND number = 'A1'");
     assert!(plan[0][0].as_deref().unwrap().starts_with("Index Scan using account_pkey"), "{plan:?}");
+    let explain = "SELECT * FROM account WHERE customer_id = 'C1' AND number = 'A1'";
+    let analyzed = rows(&mut s, &format!("EXPLAIN (ANALYZE true) {explain}"));
+    let lines: Vec<&str> = analyzed.iter().map(|line| line[0].as_deref().unwrap()).collect();
+    assert!(lines.contains(&"  Estimated rows: at most 1 per probe"));
+    assert!(lines.contains(&"Actual output rows: 1"));
+    assert!(lines.iter().all(|l| !l.contains("C1") && !l.contains("A1") && !l.contains("EUR")));
+    assert!(!rows(&mut s, &format!("EXPLAIN (ANALYZE false) {explain}")).iter().any(|r| r[0].as_deref().unwrap().contains("Actual output")));
+    s.can_profile = false;
+    assert!(err(&mut s, &format!("EXPLAIN ANALYZE {explain}")).starts_with("42501:"));
 }
 
 /// Rights as on the native API: rows hidden by `rows`, masks, `except`, `pii masked`, types
@@ -336,26 +361,36 @@ async fn psql_describes_a_table() {
         eprintln!("SKIPPED psql_describes_a_table: no psql (OLIVIADB_PSQL or PATH)");
         return;
     };
-    let (a, app) = start("psql").await;
+    let (endpoint, rx) = collector::start(true).await;
+    let otlp =
+        Otlp::start(&OtlpConfig { transport: Some(Transport::Http), endpoint: Some(endpoint), metrics: false, ..OtlpConfig::default() }, "sql-test").unwrap();
+    let (a, app) = start_with_observability("psql", Some(&otlp)).await;
     load(a).await;
     let cfg = oliviadb_server::sql::SqlConfig::from_json(&json!({
         "listen": "127.0.0.1:0",
-        "users": [{"name": "teller", "password": "plain:change-me", "tenant": "acme", "principal": "teller-ui", "attrs": {"branch": "B1"}}]
+        "users": [{"name": "teller", "password": "plain:change-me", "tenant": "acme", "principal": "teller-ui", "profile": true, "attrs": {"branch": "B1"}}]
     }))
     .unwrap();
     let at = oliviadb_server::sql::start(app, &cfg, None).unwrap();
-    let run = |args: &[&str]| {
-        let o = std::process::Command::new(&psql)
+    let run_in = |input: &str, args: &[&str]| {
+        use std::io::Write;
+        let mut c = std::process::Command::new(&psql)
             .arg("-X")
             .arg(format!("host=127.0.0.1 port={} user=teller dbname=oliviadb sslmode=disable", at.port()))
             .args(args)
             .env("PGPASSWORD", "change-me")
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
         assert!(o.status.success(), "psql {args:?}: {err}");
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
+    let run = |args: &[&str]| run_in("", args);
     // The teller's branch only, the tax id masked to its last four characters.
     assert_eq!(run(&["-At", "-c", "SELECT id, tax_id FROM customer.customer ORDER BY id"]), "C1|********9012\nC3|555\n");
     assert_eq!(run(&["-At", "-c", "\\dt customer.*"]), "customer|account|table|oliviadb\ncustomer|customer|table|oliviadb\n");
@@ -370,4 +405,493 @@ async fn psql_describes_a_table() {
     ] {
         assert!(d.contains(want), "{want:?} in\n{d}");
     }
+    // `\l`, `\du`, `\df`, `\d+` and `\gdesc` (issue 143) answer instead of failing.
+    assert_eq!(run(&["-At", "-c", "\\l"]), "oliviadb|oliviadb|UTF8|libc|C|C|||\n");
+    assert_eq!(run(&["-At", "-c", "\\du"]), "oliviadb|\nteller|\n");
+    assert_eq!(run(&["-At", "-c", "\\df"]), "");
+    let dp = run(&["-c", "\\d+ customer.account"]);
+    for want in ["customer_id | character varying(8) |", "| extended |", "| main     |", "account_pkey\" PRIMARY KEY, btree (customer_id, number)"] {
+        assert!(dp.contains(want), "{want:?} in\n{dp}");
+    }
+    assert_eq!(run_in("SELECT 1::int AS a, 'x'::text AS b \\gdesc\n", &["-At"]), "a|integer\nb|text\n");
+    let plan = run(&["-At", "-c", "EXPLAIN ANALYZE SELECT * FROM customer.customer WHERE tax_id <> 'fixture-literal'"]);
+    assert!(plan.contains("Actual output rows: 2") && !plan.contains("fixture-literal"), "{plan}");
+    otlp.flush().unwrap();
+    let (traces, _) = collector::collected(&rx);
+    assert!(traces.iter().any(|span| span.name == "sql.query"
+        && span.parent_span_id.is_empty()
+        && traces.iter().any(|child| child.parent_span_id == span.span_id && child.name == "storage.read")));
+    let trace = format!("{traces:?}");
+    assert!(!trace.contains("fixture-literal") && !trace.contains("Ada Lovelace"));
+}
+
+/// The audit log names every SQL login that failed (issue 168): the user asked for, the peer
+/// and SQLSTATE 28P01, with `protocol: "sql"`, over the wire with a wrong SCRAM proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_sql_logins_are_audited() {
+    use oliviadb_server::sql::{SqlConfig, provider};
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let d = std::env::temp_dir().join(format!("oliviadb-server-sqlaudit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-3"))).unwrap());
+    let auth = AuthConfig { jwt: None, api_keys: vec![key("k-admin", "svc-admin")] };
+    let log = Log::default();
+    let app = Arc::new(
+        App::new(Core::new(mem), auth, Arc::new(MemoryOnly))
+            .with_profiles(AccessProfiles::new(oliviadb_schema::load(SCHEMA).unwrap(), false).unwrap())
+            .with_native_data()
+            .unwrap()
+            .with_audit(Box::new(log.clone())),
+    );
+    let cfg = SqlConfig::from_json_at(
+        &json!({"listen": "127.0.0.1:0", "users": [{"name": "analyst", "password": "plain:right", "tenant": "acme", "principal": "svc-admin"}]}),
+        &d,
+    )
+    .unwrap();
+    let _ = provider(&app, &cfg).unwrap();
+    let at = oliviadb_server::sql::start(app.clone(), &cfg, None).unwrap();
+    for user in ["analyst", "nobody"] {
+        let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+        let mut params = format!("user\0{user}\0database\0x\0\0").into_bytes();
+        let mut start = ((8 + params.len()) as i32).to_be_bytes().to_vec();
+        start.extend(196608i32.to_be_bytes());
+        start.append(&mut params);
+        s.write_all(&start).await.unwrap();
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.unwrap(); // AuthenticationSASL
+        assert_eq!(head[0], b'R');
+        let n = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4;
+        let mut rest = vec![0u8; n];
+        s.read_exact(&mut rest).await.unwrap();
+        let first = b"n,,n=x,r=clientnonce";
+        let mut m = b"SCRAM-SHA-256\0".to_vec();
+        m.extend((first.len() as i32).to_be_bytes());
+        m.extend(first);
+        let mut p = vec![b'p'];
+        p.extend(((m.len() + 4) as i32).to_be_bytes());
+        p.extend(m);
+        s.write_all(&p).await.unwrap();
+        s.read_exact(&mut head).await.unwrap(); // the server's first message
+        let n = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4;
+        let mut rest = vec![0u8; n];
+        s.read_exact(&mut rest).await.unwrap();
+        // A proof that is wrong for both.
+        let fin = b"c=biws,r=clientnonce,p=AAAA";
+        let mut p = vec![b'p'];
+        p.extend(((fin.len() + 4) as i32).to_be_bytes());
+        p.extend(fin);
+        s.write_all(&p).await.unwrap();
+        let mut out = vec![];
+        s.read_to_end(&mut out).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("28P01"), "{}", String::from_utf8_lossy(&out));
+    }
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    for user in ["analyst", "nobody"] {
+        let l = lines.iter().find(|l| l["protocol"] == "sql" && l["sql_user"] == user).unwrap_or_else(|| panic!("{user}: {text}"));
+        assert_eq!((l["method"].as_str(), l["sqlstate"].as_str(), l["status"].as_u64()), (Some("SQL LOGIN"), Some("28P01"), Some(401)), "{l}");
+        assert!(l["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{l}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A SQL user whose principal matches no profile of the schema is refused at start instead
+/// of being accepted and seeing an empty catalog (issue 147): the principal is most likely a typo.
+/// `require_tls: true` without a certificate is refused at start too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_without_a_profile_is_refused() {
+    let (_, app) = start("noprofile").await;
+    let cfg = |principal: &str, extra: &str| {
+        oliviadb_server::sql::SqlConfig::from_json(
+            &serde_json::from_str(&format!(
+                r#"{{"listen": "127.0.0.1:0", {extra} "users": [{{"name": "u", "password": "plain:x", "tenant": "acme", "principal": "{principal}"}}]}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let e = oliviadb_server::sql::start(app.clone(), &cfg("teler-ui", ""), None).unwrap_err();
+    assert!(e.contains("sql user u") && e.contains("teler-ui") && e.contains("no profile"), "{e}");
+    // A matching principal starts; so does a typo-free user alongside TLS settings.
+    oliviadb_server::sql::start(app.clone(), &cfg("teller-ui", ""), None).unwrap();
+    let e = oliviadb_server::sql::start(app, &cfg("teller-ui", r#""require_tls": true,"#), None).unwrap_err();
+    assert!(e.contains("require_tls"), "{e}");
+}
+
+/// Column names are checked when a statement is planned, not when a row is evaluated (issue
+/// 144): PostgreSQL answers 42703 undefined_column for a name its tables do not have even when
+/// the result is empty or the WHERE clause is false (PostgreSQL 16 documentation, Appendix A,
+/// and 4.2.1 "Column References"), and a column hidden from the profile does not exist for it
+/// whatever its rows are. LIMIT 0, which is how Describe asks for the columns, fails the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_columns_fail_at_plan_time() {
+    let (a, app) = start("planerr").await;
+    load(a).await;
+    let mut s = session(&app, "svc-admin", &[], None);
+    for q in [
+        "SELECT no_such_column FROM customer.customer WHERE id = 'ZZZ'",
+        "SELECT c.zzz FROM customer.customer c WHERE false",
+        "SELECT id FROM customer.customer WHERE zzz = 1 AND false",
+        "SELECT id FROM customer.customer WHERE id = 'ZZZ' ORDER BY zzz",
+        "SELECT count(*) FROM customer.customer WHERE id = 'ZZZ' GROUP BY zzz",
+        "SELECT id FROM customer.customer WHERE id = 'ZZZ' AND EXISTS (SELECT 1 FROM customer.account a WHERE a.nope = 1)",
+        "SELECT zzz FROM customer.customer LIMIT 0",
+    ] {
+        assert!(err(&mut s, q).starts_with("42703:"), "{q}");
+    }
+    // Names that exist still work on an empty result, also as an alias in ORDER BY and GROUP BY.
+    assert_eq!(rows(&mut s, "SELECT id AS k FROM customer.customer WHERE id = 'ZZZ' ORDER BY k"), Vec::<Vec<Option<String>>>::new());
+    assert_eq!(rows(&mut s, "SELECT id, count(*) AS n FROM customer.customer WHERE id = 'ZZZ' GROUP BY id ORDER BY n"), Vec::<Vec<Option<String>>>::new());
+    // `kyc` does not see Account.balance: the column does not exist for it, with or without rows.
+    let mut k = session(&app, "kyc", &[], None);
+    assert!(err(&mut k, "SELECT balance FROM customer.account WHERE customer_id = 'NONE' AND number = 'X'").starts_with("42703:"));
+    assert!(err(&mut k, "SELECT balance FROM customer.account WHERE customer_id = 'C1' AND number = 'A1'").starts_with("42703:"));
+}
+
+fn run_params(s: &mut Session, q: &str, params: &[Val]) -> Result<Vec<Vec<Option<String>>>, String> {
+    let st = s.parse(q)?;
+    match s.run(&st, params)? {
+        oliviadb_sql::exec::Outcome::Rows(rs) => Ok(oliviadb_sql::server::text_rows(&rs)),
+        oliviadb_sql::exec::Outcome::Command(_) => Ok(vec![]),
+    }
+}
+
+/// `date` and `timestamptz` columns compare with a string literal or an untyped parameter as
+/// the column's type, not as text (issue 140): PostgreSQL 16 documentation, 10.2 "Operators"
+/// (an unknown-type literal takes the type of the other operand), 8.5.1 "Date/Time Input"
+/// (ISO 8601 with `T` and `Z`, offsets, fractions, a zone ignored for a `date`), 22007 and
+/// 22008 for text that does not read (Appendix A); casts `::date`, `CAST`, `date '...'`,
+/// `timestamptz '...'`; `date_trunc` and `extract` (9.9). The rows are the two transactions
+/// written by `load` (posted 2026-01-02 03:04:05 and 2026-01-03 00:00:00.25 UTC) and the
+/// accounts (opened 2026-01-05 and 2025-12-31).
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_and_timestamps_compare_as_their_type() {
+    let (a, app) = start("dates").await;
+    load(a).await;
+    let mut s = session(&app, "svc-admin", &[], None);
+    let amounts = |s: &mut Session, w: &str| rows(s, &format!("SELECT amount FROM customer.txn WHERE {w} ORDER BY posted"));
+    let (both, first, second) = (t(&["-20.00"]), t(&["-20.00"]), t(&["5.00"]));
+    // ISO 8601 with T and Z: the same instant as the first transaction, so `>=` has both, `>` the second.
+    assert_eq!(amounts(&mut s, "posted >= '2026-01-02T03:04:05Z'"), [both.clone(), second.clone()]);
+    assert_eq!(amounts(&mut s, "posted > '2026-01-02T03:04:05Z'"), vec![second.clone()]);
+    // An offset: 04:04:05+01 is 03:04:05 UTC.
+    assert_eq!(amounts(&mut s, "posted <= '2026-01-02 04:04:05+01'"), vec![first.clone()]);
+    assert_eq!(amounts(&mut s, "posted < '2026-01-02 04:04:05+01'"), Vec::<Vec<Option<String>>>::new());
+    // Fractions are written however many digits.
+    assert_eq!(amounts(&mut s, "posted = '2026-01-03 00:00:00.250+00'"), vec![second.clone()]);
+    assert_eq!(amounts(&mut s, "posted = '2026-01-03 00:00:00.25+00'"), vec![second.clone()]);
+    assert_eq!(amounts(&mut s, "posted BETWEEN '2026-01-01' AND '2026-01-02T12:00:00Z'"), vec![first.clone()]);
+    assert_eq!(amounts(&mut s, "posted IN ('2026-01-03T00:00:00.25Z', '1999-01-01')"), vec![second.clone()]);
+    // A date: a zone in the text is ignored, a time dropped; a year before 1000 is a date, none match.
+    let n = |s: &mut Session, w: &str| rows(s, &format!("SELECT number FROM customer.account WHERE {w} ORDER BY number"));
+    assert_eq!(n(&mut s, "opened = '2025-12-31 +01'"), [t(&["B9"])]);
+    assert_eq!(n(&mut s, "opened = '2025-12-31 23:59:59'"), [t(&["B9"])]);
+    assert_eq!(n(&mut s, "opened < '999-01-01'"), Vec::<Vec<Option<String>>>::new());
+    assert_eq!(n(&mut s, "opened >= '2026-01-01'"), [t(&["A1"])]);
+    // Text that is not a date or a time is an error, not a textual comparison.
+    assert!(err(&mut s, "SELECT number FROM customer.account WHERE opened = 'tomorrow'").starts_with("22007:"));
+    assert!(err(&mut s, "SELECT number FROM customer.account WHERE opened = '2026-02-30'").starts_with("22008:"));
+    assert!(err(&mut s, "SELECT amount FROM customer.txn WHERE posted > '2026-01-02 25:00:00'").starts_with("22008:"));
+    // Casts and typed literals.
+    assert_eq!(rows(&mut s, "SELECT date '2000-02-29', '2000-02-29'::date, CAST('2000-02-29 +01' AS date)"), [t(&["2000-02-29", "2000-02-29", "2000-02-29"])]);
+    assert_eq!(
+        rows(&mut s, "SELECT timestamptz '2026-03-01T10:00:00Z', '2026-03-01 06:00:00-05'::timestamptz, CAST('2026-03-01 11:00:00.50+01' AS timestamptz)"),
+        [t(&["2026-03-01 10:00:00+00", "2026-03-01 11:00:00+00", "2026-03-01 10:00:00.5+00"])]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT timestamp '2026-03-01 10:00:00+05', timestamp with time zone '2026-03-01 10:00:00+05'"),
+        [t(&["2026-03-01 10:00:00", "2026-03-01 05:00:00+00"])]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT date_trunc('month', timestamptz '2026-03-04 15:16:17'), date_trunc('day', posted) FROM customer.txn ORDER BY posted LIMIT 1"),
+        [t(&["2026-03-01 00:00:00+00", "2026-01-02 00:00:00+00"])]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT extract(year FROM timestamptz '2026-03-04 15:16:17.25'), extract(dow FROM opened), extract(epoch FROM timestamptz '2000-01-01 00:00:01') FROM customer.account WHERE number = 'A1'"
+        ),
+        [t(&["2026", "1", "946684801.000000"])]
+    );
+    assert!(err(&mut s, "SELECT date_trunc('fortnight', now())").starts_with("22023:"));
+    // pgJDBC's setDate sends `2000-02-29 +01` as text of unspecified type; a typed or untyped
+    // parameter takes the column's type, a binary one is converted before.
+    let p = |v: &str| vec![Val::Text(v.into())];
+    assert_eq!(run_params(&mut s, "SELECT number FROM customer.account WHERE opened = $1", &p("2025-12-31 +01")).unwrap(), [t(&["B9"])]);
+    assert_eq!(run_params(&mut s, "SELECT amount FROM customer.txn WHERE posted > $1 ORDER BY posted", &p("2026-01-02T03:04:05Z")).unwrap(), [second]);
+    assert!(run_params(&mut s, "SELECT number FROM customer.account WHERE opened = $1", &p("x")).unwrap_err().starts_with("22007:"));
+}
+
+/// Types of expressions over literals follow PostgreSQL (issue 146): PostgreSQL 16
+/// documentation, 4.1.2.6 "Constants of Other Types"/10.1 "Operators" (`10/3` is integer
+/// division of two integer constants, `10.0/3` numeric), 8.1.1 (integer ranges, 22003 past
+/// them), 9.21 (`count` is bigint), and the types `SELECT 1.5::float8` and `SELECT 1, 1.5` have
+/// as announced in the RowDescription.
+#[tokio::test(flavor = "multi_thread")]
+async fn expressions_over_literals_have_their_own_types() {
+    let (a, app) = start("exprtypes").await;
+    load(a).await;
+    let mut s = session(&app, "svc-admin", &[], None);
+    let types = |s: &mut Session, q: &str| -> (Vec<&'static str>, Vec<Vec<Option<String>>>) {
+        let rs = s.query(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        (rs.cols.iter().map(|c| c.1.typname()).collect(), oliviadb_sql::server::text_rows(&rs))
+    };
+    assert_eq!(types(&mut s, "SELECT 10/3, 10.0/3"), (vec!["int4", "numeric"], vec![t(&["3", "3.3333333333333333"])]));
+    assert_eq!(types(&mut s, "SELECT 1 AS a, 1.5 AS a, 'x' AS a, true AS a"), (vec!["int4", "numeric", "text", "bool"], vec![t(&["1", "1.5", "x", "t"])]));
+    assert_eq!(
+        types(&mut s, "SELECT 1.5::float8, 2::float8 + 1, 3000000000, 7 % 4"),
+        (vec!["float8", "float8", "int8", "int4"], vec![t(&["1.5", "3", "3000000000", "3"])])
+    );
+    assert_eq!(types(&mut s, "SELECT (SELECT count(*) FROM customer.customer), count(*) FROM customer.customer"), (vec!["int8", "int8"], vec![t(&["3", "3"])]));
+    // The same types with no row to look at: Describe asks with LIMIT 0.
+    assert_eq!(types(&mut s, "SELECT 10/3, 10.0/3, 1.5::float8 LIMIT 0").0, ["int4", "numeric", "float8"]);
+    // Integer overflow is 22003 in the type's width, not a wider value.
+    assert!(err(&mut s, "SELECT 9223372036854775807::bigint + 1").starts_with("22003:"));
+    assert!(err(&mut s, "SELECT 2147483647 + 1").starts_with("22003:"));
+    assert!(err(&mut s, "SELECT 100000::int2").starts_with("22003:"));
+    assert_eq!(types(&mut s, "SELECT 2147483647::bigint + 1, 2147483647 + 1.0"), (vec!["int8", "numeric"], vec![t(&["2147483648", "2147483648.0"])]));
+    // COPY is refused by name, not as a write.
+    assert!(err(&mut s, "COPY (SELECT 1) TO STDOUT").starts_with("0A000:"));
+}
+
+/// Parameters the client left untyped get the type of the column they are compared with, so a
+/// driver sends a `datetime`, a `date` or a `Decimal` in that type, in binary for numeric, date
+/// and timestamptz (issue 142; PostgreSQL's Parse: "a parameter data type ... left unspecified
+/// is inferred", Frontend/Backend Protocol, 53.2.3 "Extended Query"). Types are by OID
+/// (PostgreSQL `pg_type`: numeric 1700, date 1082, timestamptz 1184, int4 23, text 25, int8 20).
+#[tokio::test(flavor = "multi_thread")]
+async fn untyped_parameters_take_the_columns_type() {
+    let (a, app) = start("paramtypes").await;
+    load(a).await;
+    let s = session(&app, "svc-admin", &[], None);
+    let infer = |s: &Session, q: &str, n: usize| {
+        let mut t = vec![0u32; n];
+        s.infer_param_types(&s.parse(q).unwrap(), &mut t);
+        t
+    };
+    assert_eq!(infer(&s, "SELECT * FROM customer.account WHERE balance > $1 AND opened = $2 AND number = $3", 3), [1700, 1082, 25]);
+    assert_eq!(infer(&s, "SELECT * FROM customer.txn WHERE posted BETWEEN $1 AND $2 AND count IN ($3) LIMIT $4", 4), [1184, 1184, 21, 20]);
+    // A type the client gave stays.
+    let mut t = vec![25u32];
+    s.infer_param_types(&s.parse("SELECT * FROM customer.account WHERE opened = $1").unwrap(), &mut t);
+    assert_eq!(t, [25]);
+}
+
+/// The text of a recorded client query (tests/fixtures/sql_clients): psql 16's describe
+/// queries as the server log of a PostgreSQL 16 server showed them (`log_statement = all`)
+/// for `\l`, `\du`, `\df`, `\d+ t` and `\gdesc`, and pgJDBC 42.7's `getSchemas()` and
+/// `getIndexInfo()`. `16384` stands for the table's object id in the psql files.
+fn fixture(name: &str, oid: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sql_clients").join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).replace("16384", oid)
+}
+
+/// Catalog queries of psql `\l \du \df \d+ \gdesc` and of pgJDBC `getSchemas` and
+/// `getIndexInfo` (issue 143) answer from the projection's catalogs: what PostgreSQL 16
+/// documents for them ("System Catalogs": pg_database 53.15, pg_roles 53.... , pg_proc 53.39,
+/// pg_index 53.26; "Functions and Operators" 9.19 arrays, 9.27 system information) and what a
+/// PostgreSQL 16 server answered to the same queries for a table without defaults,
+/// statistics, policies, inheritance or triggers.
+#[tokio::test(flavor = "multi_thread")]
+async fn psql_and_jdbc_catalog_queries_answer() {
+    let (a, app) = start("catalogs").await;
+    load(a).await;
+    let mut s = session(&app, "svc-admin", &[], None);
+    let oid = rows(&mut s, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'account'")[0][0].clone().unwrap();
+    // \l: the served database, UTF8, no ICU, no access list.
+    let l = rows(&mut s, &fixture("psql16_l.sql", &oid));
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert_eq!(l[0][1..].to_vec(), t(&["oliviadb", "UTF8", "libc", "C", "C", "NULL", "NULL", "NULL"]));
+    // \du: the catalogs' owner, which can log in (rolcanlogin t, rolconnlimit -1 as no
+    // limit), no superuser, create-role, create-db, replication or bypass-RLS attribute
+    // (53.21 "pg_roles").
+    let du = rows(&mut s, &fixture("psql16_du.sql", &oid));
+    assert_eq!(du, [t(&["oliviadb", "f", "t", "f", "f", "t", "-1", "NULL", "f", "f"])]);
+    // \df: no user functions.
+    assert_eq!(rows(&mut s, &fixture("psql16_df.sql", &oid)), Vec::<Vec<Option<String>>>::new());
+    // \d+: the head row (relkind r, an index, no checks), the column list, the index.
+    let head = rows(&mut s, &fixture("psql16_d_head.sql", &oid));
+    assert_eq!(head.len(), 1, "{head:?}");
+    assert_eq!(head[0][1].as_deref(), Some("r"));
+    let cols = rows(&mut s, &fixture("psql16_d_cols.sql", &oid));
+    assert_eq!(cols[0][..2].to_vec(), t(&["customer_id", "character varying(8)"]));
+    assert_eq!(cols[1][..2].to_vec(), t(&["number", "character varying(8)"]));
+    let idx = rows(&mut s, &fixture("psql16_d_index.sql", &oid));
+    assert_eq!(idx[0][0].as_deref(), Some("account_pkey"));
+    for f in ["psql16_d_policy.sql", "psql16_d_stats.sql", "psql16_d_inh_parent.sql", "psql16_d_inh_children.sql"] {
+        assert_eq!(rows(&mut s, &fixture(f, &oid)), Vec::<Vec<Option<String>>>::new(), "{f}");
+    }
+    // The publications query is answered as a whole (no publications here): three columns.
+    let pubs = oliviadb_sql::pgcat::psql(&s, &fixture("psql16_d_pub.sql", &oid)).expect("recognised").unwrap();
+    assert_eq!((pubs.cols.len(), pubs.rows.len()), (3, 0));
+    // \gdesc: the column names and types of the described query.
+    assert_eq!(rows(&mut s, &fixture("psql16_gdesc.sql", &oid)), [t(&["a", "integer"]), t(&["b", "text"])]);
+    // pgJDBC getSchemas(): the schemas of the database, then the two system schemas, sorted,
+    // each with the catalog (JDBC DatabaseMetaData.getSchemas: TABLE_SCHEM, TABLE_CATALOG).
+    let sch = rows(&mut s, &fixture("pgjdbc_getSchemas.sql", &oid));
+    assert_eq!(sch.iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>(), ["customer", "information_schema", "pg_catalog"]);
+    assert!(sch.iter().all(|r| r[1].as_deref() == Some("oliviadb")), "{sch:?}");
+    // pgJDBC getIndexInfo(null, "customer", "account", false, false): the primary key, one row
+    // per column (TYPE 3 = tableIndexOther, ASC_OR_DESC 'A', NON_UNIQUE false).
+    let q = fixture("pgjdbc_getIndexInfo.sql", &oid);
+    let ix = run_params(&mut s, &q, &[Val::Text("customer".into()), Val::Text("account".into())]).unwrap();
+    assert_eq!(ix.len(), 2, "{ix:?}");
+    assert_eq!(ix[0][..9].to_vec(), t(&["oliviadb", "customer", "account", "f", "NULL", "account_pkey", "3", "1", "customer_id"]));
+    assert_eq!(ix[1][6..10].to_vec(), t(&["3", "2", "number", "A"]));
+}
+
+/// pgJDBC's `DatabaseMetaData` over the wire, as a BI tool calls it on connect (issue 143):
+/// `getSchemas`, `getIndexInfo`, `getPrimaryKeys`, `getImportedKeys` return rows instead of
+/// 42601. Needs a `java` and the PostgreSQL JDBC driver jar (`OLIVIADB_PGJDBC_JAR`, else the
+/// newest in `~/.m2`); skips and says so without them. Expected rows: JDBC's
+/// `DatabaseMetaData` documentation for the result columns (java.sql.DatabaseMetaData:
+/// getIndexInfo, TYPE 3 = tableIndexOther, ASC_OR_DESC `A`) and what a PostgreSQL 16 server
+/// returned for the same driver calls on a table with a primary key.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgjdbc_metadata_calls_answer() {
+    let jar = std::env::var_os("OLIVIADB_PGJDBC_JAR").map(std::path::PathBuf::from).or_else(|| {
+        let base = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".m2/repository/org/postgresql/postgresql");
+        let mut v: Vec<_> = std::fs::read_dir(&base).ok()?.flatten().map(|e| e.path()).collect();
+        // The newest by version number (42.7.15 after 42.7.4).
+        v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().split(['.', '-']).map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>()));
+        let d = v.pop()?;
+        let jar = d.join(format!("postgresql-{}.jar", d.file_name()?.to_string_lossy()));
+        jar.is_file().then_some(jar)
+    });
+    let java = std::process::Command::new("java").arg("-version").output().is_ok();
+    let Some(jar) = jar.filter(|_| java) else {
+        eprintln!("SKIPPED pgjdbc_metadata_calls_answer: no java or no PostgreSQL JDBC jar (OLIVIADB_PGJDBC_JAR)");
+        return;
+    };
+    let (a, app) = start("pgjdbc").await;
+    load(a).await;
+    let cfg = oliviadb_server::sql::SqlConfig::from_json(&json!({
+        "listen": "127.0.0.1:0",
+        "users": [{"name": "admin", "password": "plain:change-me", "tenant": "acme", "principal": "svc-admin", "profile": true}]
+    }))
+    .unwrap();
+    let at = oliviadb_server::sql::start(app, &cfg, None).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sql_clients/PgjdbcMeta.java");
+    let o = std::process::Command::new("java")
+        .arg("-cp")
+        .arg(&jar)
+        .arg(&src)
+        .arg(format!("jdbc:postgresql://127.0.0.1:{}/oliviadb?sslmode=disable", at.port()))
+        .arg("admin")
+        .arg("change-me")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    let sec = |name: &str| -> Vec<&str> { out.split("== ").find(|p| p.starts_with(&format!("{name}\n"))).unwrap().lines().skip(1).collect() };
+    assert_eq!(sec("schemas"), ["customer|oliviadb", "information_schema|oliviadb", "pg_catalog|oliviadb"]);
+    let pk = "oliviadb|customer|account|f|null|account_pkey|3";
+    assert_eq!(sec("indexes"), [format!("{pk}|1|customer_id|A|0|1|null|null"), format!("{pk}|2|number|A|0|1|null|null")]);
+    assert_eq!(sec("unique indexes"), sec("indexes"));
+    assert_eq!(sec("primary keys").len(), 2);
+    assert_eq!(sec("imported keys").len(), 1);
+}
+
+/// Key plans (issue 145): `IN` on a key is one lookup per value (allowed for a `get`-only
+/// grant), a range with an upper bound (`<`, `<=`, `BETWEEN`) stops at it, and EXPLAIN says
+/// which. The count is the scan limit: a session allowed to read 12 entries without a key
+/// answers over 30 customers only if the plan reads about as many entries as it returns
+/// (PostgreSQL 16 documentation: 9.25.1 `IN`, 9.2 `BETWEEN` as `>= AND <=`, 14.1 EXPLAIN).
+/// `ORDER BY key DESC LIMIT n` reads the key range backwards from its last key (OliviaDB/oliviadb#145):
+/// under a scan limit far below the table's size it still answers, and a child level's rows,
+/// which lie after their parent's in key order, are skipped as the forward walk skips them.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_plans_read_less() {
+    let (a, app) = start("plans").await;
+    for n in 1..=30 {
+        post(a, &format!("/v1/aggregates/Customer/K{n:02}"), json!({"name": format!("N{n}"), "tax_id": "1", "branch": "B1"})).await;
+    }
+    for (c, n) in [("K30", "A1"), ("K30", "A2"), ("K29", "A1"), ("K05", "B1")] {
+        post(a, &format!("/v1/aggregates/Customer/{c}/Account/{n}"), json!({"balance": 1, "opened": "2026-01-05", "status": "open"})).await;
+    }
+    post(a, &format!("/v1/aggregates/Customer/K30/Account/A1/Txn/{T1},1"), json!({"amount": "-1.00", "rate": 0.5, "count": 1})).await;
+    let ids = |s: &mut Session, q: &str| -> Vec<String> { rows(s, q).into_iter().map(|r| r[0].clone().unwrap()).collect() };
+    let mut small = session(&app, "svc-admin", &[], Some(12));
+    // 30 entries would be read by a scan: over the limit (54000).
+    assert!(err(&mut small, "SELECT id FROM customer WHERE name = 'N5'").starts_with("54000:"));
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id IN ('K03', 'K20', 'K28', 'K20', NULL) ORDER BY id"), ["K03", "K20", "K28"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id IN ('K03', 'K99')"), ["K03"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id BETWEEN 'K10' AND 'K12' ORDER BY id"), ["K10", "K11", "K12"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id <= 'K04' ORDER BY id"), ["K01", "K02", "K03", "K04"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id < 'K03'"), ["K01", "K02"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id >= 'K08' AND id < 'K10'"), ["K08", "K09"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE 'K02' >= id"), ["K01", "K02"]);
+    // NOT BETWEEN and a bound the other way round are not ranges: a scan, refused by the limit.
+    assert!(err(&mut small, "SELECT id FROM customer WHERE id NOT BETWEEN 'K10' AND 'K12'").starts_with("54000:"));
+    // A get-only grant reads by key: IN is lookups, a range is a listing.
+    let mut get_only = session(&app, "lookup", &[], None);
+    assert_eq!(ids(&mut get_only, "SELECT id FROM customer WHERE id IN ('K05', 'K06') ORDER BY id"), ["K05", "K06"]);
+    assert!(err(&mut get_only, "SELECT id FROM customer WHERE id <= 'K04'").starts_with("42501:"));
+    // EXPLAIN names the plan.
+    let plan = |s: &mut Session, q: &str| ids(s, &format!("EXPLAIN {q}")).join("\n");
+    let p = plan(&mut small, "SELECT id FROM customer WHERE id IN ('K03', 'K20')");
+    assert!(p.contains("Index Scan") && p.contains("id = ANY (?, ?)") && p.contains("one per value"), "{p}");
+    let p = plan(&mut small, "SELECT id FROM customer WHERE id BETWEEN 'K10' AND 'K12'");
+    assert!(p.contains("Key lower bound pushed on id") && p.contains("Key upper bound pushed on id"), "{p}");
+    let p = plan(&mut small, "SELECT id FROM customer WHERE id <= 'K04'");
+    assert!(p.contains("Key upper bound pushed on id") && !p.contains("lower bound"), "{p}");
+    // DESC with a LIMIT: read backwards from the last key, so a scan limit below the table's
+    // size does not stop it (the 30 customers and 4 accounts lie under a limit of 12).
+    assert_eq!(ids(&mut small, "SELECT id FROM customer ORDER BY id DESC LIMIT 3"), ["K30", "K29", "K28"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer ORDER BY id DESC LIMIT 2 OFFSET 1"), ["K29", "K28"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id <= 'K20' ORDER BY id DESC LIMIT 2"), ["K20", "K19"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id BETWEEN 'K10' AND 'K12' ORDER BY id DESC LIMIT 5"), ["K12", "K11", "K10"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id >= 'K28' ORDER BY id DESC LIMIT 5"), ["K30", "K29", "K28"]);
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE id < 'K03' ORDER BY id DESC LIMIT 5"), ["K02", "K01"]);
+    // Rows that the filter rejects are passed over, in the same order.
+    assert_eq!(ids(&mut small, "SELECT id FROM customer WHERE name <> 'N30' AND id >= 'K25' ORDER BY id DESC LIMIT 2"), ["K29", "K28"]);
+    // The child level: the rows of its parents' subtrees come after the parent in key order.
+    let mut big = session(&app, "svc-admin", &[], None);
+    assert_eq!(
+        rows(&mut big, "SELECT customer_id, number FROM account ORDER BY customer_id DESC, number DESC LIMIT 3"),
+        [t(&["K30", "A2"]), t(&["K30", "A1"]), t(&["K29", "A1"])]
+    );
+    assert_eq!(ids(&mut big, "SELECT number FROM account WHERE customer_id = 'K30' ORDER BY number DESC LIMIT 1"), ["A2"]);
+    assert_eq!(ids(&mut big, "SELECT number FROM account WHERE customer_id = 'K05' ORDER BY number DESC LIMIT 2"), ["B1"]);
+    assert_eq!(ids(&mut big, "SELECT id FROM customer ORDER BY id DESC LIMIT 2"), ["K30", "K29"]);
+    // Without a LIMIT the rows are all read and sorted: the same order.
+    assert_eq!(ids(&mut big, "SELECT id FROM customer WHERE id >= 'K28' ORDER BY id DESC"), ["K30", "K29", "K28"]);
+    let p = plan(&mut big, "SELECT id FROM customer ORDER BY id DESC LIMIT 2");
+    assert!(p.contains("Key order: backwards"), "{p}");
+    let p = plan(&mut big, "SELECT id FROM customer ORDER BY id LIMIT 2");
+    assert!(!p.contains("backwards"), "{p}");
+}
+
+/// The shutdown's drain (OliviaDB/oliviadb#173, docs/operations.md): a statement of the projection
+/// is in work while it runs, and once the server drains a new one is refused with SQLSTATE 57P03
+/// (cannot_connect_now, PostgreSQL 16 documentation, Appendix A) and not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_server_refuses_a_sql_statement_and_the_drain_counts_the_ones_in_work() {
+    let (a, app) = start("drain").await;
+    load(a).await;
+    let mut users = HashMap::new();
+    users.insert("u".to_string(), user("svc-admin", &[], None));
+    let p = NativeProvider { app: app.clone(), users };
+    let mut s = {
+        let (limits, (tables, data)) = (p.user("u").unwrap().1, p.open("u", [0; 32], None).unwrap());
+        Session::with_data(tables, data, limits)
+    };
+    let mut srv = oliviadb_sql::server::Server::with_provider(Arc::new(p), oliviadb_sql::server::single(), [0; 32]);
+    srv.guard = Some(oliviadb_server::sql::drain_guard(&app));
+    let run = |srv: &oliviadb_sql::server::Server, s: &mut Session, q: &str| srv.run_audited(s, &s.parse(q).unwrap(), &[]);
+    assert!(run(&srv, &mut s, "SELECT id FROM customer").is_ok(), "served before the drain");
+    assert_eq!(app.drain.counts(), (0, 0), "a statement that ended is not in work");
+    app.drain.begin();
+    let e = run(&srv, &mut s, "SELECT id FROM customer").expect_err("refused");
+    assert!(e.starts_with("57P03:"), "{e}");
 }

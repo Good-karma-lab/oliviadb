@@ -315,13 +315,30 @@ fn trace() -> bool {
     std::env::var("RAFTLOG_TRACE").is_ok()
 }
 
+fn parse_seed(raw: Option<&str>) -> Result<u64, String> {
+    match raw {
+        None => Ok(0),
+        Some(s) => s.parse().map_err(|e| format!("invalid RAFTLOG_SEED {s:?}: {e}")),
+    }
+}
+
+/// Runs a single seed (for reproducing or tracing one failure with `RAFTLOG_TRACE=1`).
+/// Reads `RAFTLOG_SEED` and defaults to `0` when unset so `cargo test -- --ignored` runs cleanly.
 #[test]
-#[ignore]
+#[ignore = "single-seed reproducer; set RAFTLOG_SEED (default 0) and optionally RAFTLOG_TRACE=1"]
 fn one_seed() {
-    let seed = std::env::var("RAFTLOG_SEED").unwrap().parse().unwrap();
+    let seed = parse_seed(std::env::var("RAFTLOG_SEED").ok().as_deref()).unwrap_or_else(|e| panic!("{e}"));
     if let Err(e) = run(seed, Mutation::None, 400) {
         panic!("seed {seed}: {e}");
     }
+}
+
+#[test]
+fn one_seed_defaults_when_env_unset() {
+    assert_eq!(parse_seed(None), Ok(0));
+    assert_eq!(parse_seed(Some("42")), Ok(42));
+    assert!(parse_seed(Some("not-a-number")).is_err());
+    assert!(parse_seed(Some("")).is_err());
 }
 
 fn seeds() -> u64 {

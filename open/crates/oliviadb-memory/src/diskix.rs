@@ -396,6 +396,7 @@ impl Memory {
         let mut pending: Option<(String, Option<String>)> = None;
         let mut tfs: [Vec<u32>; 2] = [vec![], vec![]];
         if let Some(text) = text {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Bm25Index);
             if let Some(o) = &old {
                 self.delete_text_entries(w, id, o);
             }
@@ -498,25 +499,43 @@ impl Memory {
             return Ok(());
         }
         let pending = std::mem::take(&mut w.pending);
-        let mut texts: Vec<&str> = vec![];
-        for p in &pending {
-            texts.push(&p.plain);
-            if let Some(m) = &p.masked {
-                texts.push(m);
-            }
-        }
+        // Each distinct text goes to the embedder once: a text and its masked form are one
+        // text when nothing was masked, and for an embedder that masks by itself.
         let e = &self.cfg.embedder;
-        let vs = e.try_embed_batch(&texts).map_err(|x| MemError::Unavailable(format!("the embedder {}: {x}", e.model_id())))?;
+        let mut texts: Vec<&str> = vec![];
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut slots: Vec<(usize, Option<usize>)> = vec![];
+        for p in &pending {
+            let plain = *at.entry(p.plain.as_str()).or_insert_with(|| {
+                texts.push(&p.plain);
+                texts.len() - 1
+            });
+            let masked = p.masked.as_ref().map(|m| {
+                if e.sends_masked() {
+                    plain
+                } else {
+                    *at.entry(m.as_str()).or_insert_with(|| {
+                        texts.push(m);
+                        texts.len() - 1
+                    })
+                }
+            });
+            slots.push((plain, masked));
+        }
+        let vs = {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
+            e.try_embed_batch(&texts).map_err(|x| MemError::Unavailable(format!("the embedder {}: {x}", e.model_id())))?
+        };
         if vs.len() != texts.len() {
             return Err(MemError::Unavailable(format!("the embedder {} returned {} vectors for {} texts", e.model_id(), vs.len(), texts.len())));
         }
         if let Some(v) = vs.iter().find(|v| v.len() != e.dims()) {
             return Err(MemError::Unavailable(format!("the embedder {} returned a vector of {} dimensions, not {}", e.model_id(), v.len(), e.dims())));
         }
-        let mut vs = vs.into_iter();
-        for p in pending {
-            let plain = Coded::of(vs.next().unwrap());
-            let masked = p.masked.as_ref().map(|_| Coded::of(vs.next().unwrap()));
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::VectorIndex);
+        for (p, (plain, masked)) in pending.into_iter().zip(slots) {
+            let plain = Coded::of(vs[plain].clone());
+            let masked = masked.map(|i| Coded::of(vs[i].clone()));
             let ve = VecEntry { model: e.model_id().to_string(), plain, masked };
             if e.stored() {
                 let sealed = self.keys.seal(&p.keks, &ve.encode(), &p.id.to_be_bytes())?;
@@ -658,6 +677,7 @@ impl Memory {
                 for (masked, coded, toks) in [(false, Some(&ve.plain), &n.tokens), (true, ve.masked.as_ref(), &n.mtokens)] {
                     let vk = (n.tenant.clone(), masked);
                     if let Some(coded) = coded {
+                        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::VectorIndex);
                         let mut vl = c.vecs.write().unwrap();
                         let grown = vl.peek_mut(&vk).map(|e| {
                             let mut v = e.write().unwrap();
@@ -668,6 +688,7 @@ impl Memory {
                             vl.resize(&vk, size);
                         }
                     }
+                    let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Bm25Index);
                     // Posting lists of the document's terms: the new posting added in id order.
                     for (i, tok) in toks.iter().enumerate() {
                         let tf = tfs[masked as usize].get(i).copied().unwrap_or(1);
@@ -1033,7 +1054,12 @@ impl Memory {
                     let full = chunk.len() == 1024;
                     for (id, n) in chunk {
                         let text = self.doc_text(t, idx, id, &n);
-                        let x = if masked { self.cfg.embedder.embed(&self.masked_text(&text).unwrap_or_default()) } else { self.cfg.embedder.embed(&text) };
+                        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
+                        let x = if masked && !self.cfg.embedder.sends_masked() {
+                            self.cfg.embedder.embed(&self.masked_text(&text).unwrap_or_default())
+                        } else {
+                            self.cfg.embedder.embed(&text)
+                        };
                         if !f(id, x) {
                             return;
                         }
@@ -1098,7 +1124,9 @@ impl Memory {
         }
         if !self.cfg.embedder.stored() {
             let n = self.node(t, idx, id)?;
-            return Some(self.cfg.embedder.embed(&self.doc_text(t, idx, id, &n)));
+            let text = self.doc_text(t, idx, id, &n);
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
+            return Some(self.cfg.embedder.embed(&text));
         }
         let k = rindex::vec_key(t.tenant, id);
         for src in [t.d, t.s] {
@@ -1184,6 +1212,9 @@ impl Memory {
     /// Open memory over `cfg`'s trees without the index check (the build and drop tools).
     fn open_for_tools(cfg: Config) -> Result<Memory> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| MemError::Invalid(e.to_string()))?;
+        // Before the trees are opened (opening replays their logs): a directory of a newer
+        // format is refused untouched (crate::format).
+        crate::format::open(&cfg.dir, cfg.allow_format_upgrade).map_err(MemError::Invalid)?;
         let vfs = oliviadb_core::vfs::OsVfs::arc();
         let d = cfg.dir.to_string_lossy().to_string();
         let opts = Options { sync: true, ..Options::default() };
@@ -1313,6 +1344,18 @@ impl Memory {
         LIST_COPIES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How the models behind a service have been answering: `(role, health)`.
+    pub fn model_health(&self) -> Vec<(&'static str, crate::text::ModelHealth)> {
+        let mut v = vec![];
+        if let Some(h) = self.cfg.embedder.health() {
+            v.push(("embedder", h));
+        }
+        if let Some(h) = self.cfg.reranker.as_ref().and_then(|r| r.health()) {
+            v.push(("reranker", h));
+        }
+        v
+    }
+
     /// The recall index's budget (`Config::index_budget_bytes`).
     pub fn index_budget_bytes(&self) -> usize {
         self.cfg.index_budget_bytes
@@ -1338,7 +1381,8 @@ pub(super) struct Trees<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Tree<'a> {
     Held(&'a Db),
-    Shared(&'a RwLock<Db>),
+    /// A tree behind its lock, locked on `guard` at the lock's own rank (crate::lockorder).
+    Shared(&'a RwLock<Db>, u8),
 }
 
 pub(super) enum TreeGuard<'a> {
@@ -1357,10 +1401,18 @@ impl std::ops::Deref for TreeGuard<'_> {
 }
 
 impl<'a> Tree<'a> {
+    pub fn durable(l: &'a RwLock<Db>) -> Self {
+        Tree::Shared(l, crate::lockorder::DURABLE)
+    }
+
+    pub fn session(l: &'a RwLock<Db>) -> Self {
+        Tree::Shared(l, crate::lockorder::SESSION)
+    }
+
     pub fn guard(self) -> TreeGuard<'a> {
         match self {
             Tree::Held(d) => TreeGuard::Ref(d),
-            Tree::Shared(l) => TreeGuard::Read(crate::lockorder::read(l, crate::lockorder::SESSION)),
+            Tree::Shared(l, rank) => TreeGuard::Read(crate::lockorder::read(l, rank)),
         }
     }
 }
@@ -1410,7 +1462,7 @@ mod tests {
         let _d3 = remember(&m, "3", "cherry date", true);
         let check = |m: &Memory| {
             let idx = m.reader();
-            let tr = Trees { d: Tree::Shared(&m.durable), s: Tree::Shared(&m.session), tenant: "t" };
+            let tr = Trees { d: Tree::durable(&m.durable), s: Tree::session(&m.session), tenant: "t" };
             let got = m.bm25_search(&tr, &idx, false, "Apple?", 10, |_| true);
             assert_eq!(got.len(), 2, "{got:?}");
             assert_eq!(got[0].0, d2);
@@ -1474,7 +1526,7 @@ mod tests {
         let r = m.consolidate("t", 0).unwrap();
         assert_eq!(r.cooled_episodes, 0);
         let idx = m.reader();
-        let tr = Trees { d: Tree::Shared(&m.durable), s: Tree::Shared(&m.session), tenant: "t" };
+        let tr = Trees { d: Tree::durable(&m.durable), s: Tree::session(&m.session), tenant: "t" };
         assert_eq!(m.bm25_search(&tr, &idx, false, "kiwi", 10, |_| true)[0].0, id);
         assert_eq!(m.bm25_search(&tr, &idx, false, "pier", 10, |_| true)[0].0, id);
         // met, pier, yesterday, kiwi, harvest, started (stop words and "we", "the" are not terms).

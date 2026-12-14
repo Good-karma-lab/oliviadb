@@ -24,7 +24,7 @@ protocol the server speaks, and the same calls on both where both serve them:
 
 | You are building | Use | Why |
 |---|---|---|
-| A service that reads and writes records at a high rate, or needs low tail latency | the native client | one connection shared by every thread, small binary answers: reading a customer with all its accounts and entries, 3 times the throughput of HTTP and a p99 of 3.7 ms against 44 ms; small reads are close on both ([lab notes](benchmarks.md#oliviadb-over-its-native-protocol-postgresql-over-its-own-2026-12-02)) |
+| A service that reads and writes records at a high rate, or needs low tail latency | the native client | one connection shared by every thread, small binary answers: reading a customer with all its accounts and entries, 3.2 times the throughput of HTTP (11,685 against 3,624 operations a second, 16 clients, 10,000 customers, mean of two rounds, 2026-12-08; [evidence](performance.md)) |
 | A service with a schema, that wants `Customer` and `Account` types instead of paths and JSON | [typed code](typed-clients.md) (`oliviadb codegen`), on either client | operations the profile does not grant do not compile |
 | An agent, or anything that uses agent memory or agent state | [MCP](mcp.md) for the agent itself; the HTTP client for code that calls memory and state | memory and state are served over MCP and HTTP |
 | A program that makes DL/I calls (GU, GN, ISRT, ...) | the DL/I binding of the language (`oliviadb-dli` packages) | calls on a store in the process, or through a DL/I server ([Start: a COBOL DL/I program](dli-quickstart.md#the-same-calls-from-c-rust-java-and-python)) |
@@ -53,7 +53,7 @@ pip install oliviadb
 <dependency>
   <groupId>com.olivia-db</groupId>
   <artifactId>oliviadb-client</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
@@ -92,10 +92,10 @@ put clients in a pool.
 | Thread-safe? | The HTTP client, the native client and the typed `Db` are. A transaction object, a change stream and a DL/I program belong to one thread (below). |
 | One per process or one per request? | One per process (per server), created at start and closed at shutdown. |
 | Several native connections? | One carries up to the server's `max_streams` requests in flight (1024 by default; one more is answered 429). The server serves one connection's small reads (one node, a unique-key lookup) one after another, so a process whose many threads issue small reads in a tight loop can open a few connections and spread its threads over them. |
-| Pooling? | No. Neither a connection pool nor an object pool: the HTTP client pools its connections, and one native connection is already shared. |
+| Pooling? | No. Neither a connection pool nor an object pool of your own: every HTTP client keeps its connections alive and reuses them (Java, Rust: the library's pool; TypeScript: `fetch`, or an `https.Agent` with `keepAlive` when you give a CA; Python: up to 8 idle connections per node, `pool_size`, none for a node reached through a proxy from `https_proxy`), and one native connection is already shared. |
 | Idle connections? | A quiet native connection sends a PING every 60 s, so the server's `idle_timeout` (300 s by default, `native_limits.idle_timeout_ms`) does not close it. Set a shorter interval for a server configured below 60 s. |
-| Server restart, failover? | The HTTP clients connect again on the next request and, given every node of an HA pair, move to the primary. A native connection that ended is not reconnected: its requests fail with a connection error and `closed` / `is_closed()` says so. Connect again (to the new primary after a failover). Send a read again. For a write whose answer you did not get, read before you write again: it may or may not have been applied. |
-| Close? | Close the native client when the application stops: an open connection holds a socket and a reader thread (in Node.js it keeps the process running). The HTTP clients have nothing to close. |
+| Server restart, failover? | The HTTP clients connect again on the next request and, given every node of an HA pair, move to the primary. A single native connection that ended is not reconnected: its requests fail with a connection error and `closed` / `is_closed()` says so. For a service that must ride out a restart, use the pool: Java's `NativePool` (`NativePool.tcp(List.of("db1:7000", "db2:7000"), ...)`; it is a `NativeTransport`, as `NativeClient` is) connects again after a restart, tries its nodes in order, sends a read again and never sends a write again that was already sent. For a write whose answer you did not get, read before you write again: it may or may not have been applied. The native protocol of an HA pair is covered in [High availability](ha.md#the-native-protocol-and-a-pair): a node of a pair serves the HTTP API only, so give the clients of a pair HTTP URLs. |
+| Close? | Close every client you create when the application stops. A native client (`NativeClient`, `NativePool`) holds a socket and a reader thread (in Node.js it keeps the process running; `unref()` lets the process end, `await using` closes cleanly: streams end, requests in flight are answered). The Java HTTP client (`OliviaDbClient`) also has `close()`, which releases its executor and idle connections; use try-with-resources. The Rust and TypeScript HTTP clients hold idle keep-alive connections only, and Python's has `close()` for them. |
 
 The tests that back this table run, in each library, many threads (or requests in flight) on one
 client doing transactions and reads at once, each on records of its own, and check that every
@@ -121,7 +121,8 @@ request on a connection the server closed (`tests/concurrency.rs`, `ConcurrencyT
 
     | Class | Thread-safe | How many | Lifecycle |
     |---|---|---|---|
-    | `OliviaDbClient` (HTTP) | yes (immutable after `build()`) | one per process, e.g. a singleton bean | nothing to close |
+    | `OliviaDbClient` (HTTP) | yes (immutable after `build()`) | one per process, e.g. a singleton bean | `close()` (try-with-resources) at shutdown |
+    | `NativePool` | yes | one per process, e.g. a singleton bean | `close()` at shutdown; reconnects and moves between its nodes by itself |
     | `NativeClient` | yes | one per process, e.g. a singleton bean | `close()` (try-with-resources) at shutdown; closed when garbage-collected otherwise; `keepalive(Duration)`, `isClosed()` |
     | `dsl.Db` (typed) | yes | one per process | its client's |
     | `dsl.Txn` | no: inside the function of `Db.txn` only | one per transaction | sent when the function returns |
@@ -150,7 +151,7 @@ request on a connection the server closed (`tests/concurrency.rs`, `ConcurrencyT
 
     | Class | Thread-safe | How many | Lifecycle |
     |---|---|---|---|
-    | `OliviaDbClient` (HTTP) | yes | one per process | nothing to close (one HTTPS connection per request) |
+    | `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` closes its idle connections (it keeps up to `pool_size`, 8, per node: HTTP keep-alive); no other cleanup |
     | `native.NativeClient` | yes | one per process | `close()` or `with`; closed when garbage-collected otherwise; `keepalive(seconds)`, `closed` |
     | `dsl.Db` (typed) | yes | one per process | its client's |
     | the `Txn` of `Db.txn` / `run_txn` | no: inside the `with` block or function only | one per transaction | sent at its end |

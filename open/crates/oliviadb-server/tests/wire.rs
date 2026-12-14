@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+#[path = "wire/metrics.rs"]
+mod metrics;
+
 const SCHEMA: &str = r#"schema w version 1
 aggregate Doc {
   key id: string(4)
@@ -36,6 +39,7 @@ profile w for service "svc" {
   list Doc/{id}/Line
   insert Doc
   insert Doc/{id}/Line
+  update Doc/{id}/Line/{n} fields(qty)
   watch Doc/**
   get Person/{id}
   insert Person
@@ -184,6 +188,53 @@ impl Client {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reorg_over_native_rewrites_state_without_changing_aggregate_or_listing() {
+    let app = app("reorg");
+    let a = start(app.clone(), Limits::default()).await;
+    let writer = b"{\"fields\":{\"title\":\"before reorg\"}}";
+    assert!(matches!(http(&app, "POST", "/v1/aggregates/Doc/D1", &[], writer).0, 200 | 201));
+    app.core.memory().state.with_tree(|db| db.flush().unwrap());
+    let mut regular = Client::ready(a).await;
+    regular.json_request(route::ADMIN_REORG, "", &[], 403).await;
+    let mut operator = Client::ready_as(a, "k-admin").await;
+    operator.json_request(route::ADMIN_REORG, "", &[], 404).await;
+
+    operator.request(1, route::ADMIN_REORG, "", &[("method", "POST")], b"{}").await;
+    let f = operator.recv().await.unwrap();
+    let (st, body) = answer(&f);
+    assert_eq!((f.op, st), (op::JSON, 202));
+    let job: Value = serde_json::from_slice(&body).unwrap();
+    let id = job["id"].as_str().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            operator.request(1, route::ADMIN_REORG, "", &[("id", id)], &[]).await;
+            let f = operator.recv().await.unwrap();
+            let (st, b) = answer(&f);
+            assert_eq!((f.op, st), (op::JSON, 200));
+            let report: Value = serde_json::from_slice(&b).unwrap();
+            if report["state"] != "running" {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reorg finished");
+    assert_eq!(got["state"], "complete", "{got}");
+    assert_eq!(got["trees"][2]["tree"], "memory/state");
+    assert!(got["trees"][2]["before_bytes"].as_u64().unwrap() > 0);
+    operator.json_request(route::ADMIN_REORG, "not-empty", &[], 400).await;
+
+    let (st, read) = http(&app, "GET", "/v1/aggregates/Doc/D1", &[], &[]);
+    assert_eq!(st, 200);
+    let read: Value = serde_json::from_slice(&read).unwrap();
+    assert_eq!(read["fields"]["title"], "before reorg");
+    let listed = http(&app, "GET", "/v1/aggregates/Doc", &[], &[]);
+    assert_eq!(listed.0, 200);
+    assert!(String::from_utf8_lossy(&listed.1).contains("before reorg"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vector_search_carries_distances_and_watermark() {
     let app = app("vectors");
     let a = start(app.clone(), Limits::default()).await;
@@ -289,6 +340,30 @@ async fn layout_and_admin_routes_apply_the_http_rights_and_audit() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_swarm_route_is_the_http_swarm_routes() {
+    let app = app("swarm");
+    let a = start(app, Limits::default()).await;
+    let mut agent = Client::ready(a).await;
+    let mut few = Client::ready_as(a, "k-few").await;
+    // The caller is in no team: a claim for the tenant, renewed by the holder's next claim.
+    let claimed = agent.json_request(route::SWARM, "claim", br#"{"task":"t1","visibility":"tenant"}"#, 200).await;
+    assert_eq!((&claimed["claimed"], &claimed["epoch"], &claimed["owner"]), (&json!(true), &json!(1), &json!("svc")), "{claimed}");
+    let again = agent.json_request(route::SWARM, "claim", br#"{"task":"t1","visibility":"tenant"}"#, 200).await;
+    assert_eq!((&again["renewed"], &again["epoch"]), (&json!(true), &json!(1)), "{again}");
+    // Without a team and without visibility tenant the call is refused, over both fronts alike.
+    let no_team = agent.json_request(route::SWARM, "claim", br#"{"task":"t2"}"#, 422).await;
+    assert!(no_team["detail"].as_str().unwrap().contains("no team"), "{no_team}");
+    agent.json_request(route::SWARM, "heartbeat", br#"{"task":"t1","epoch":1,"visibility":"tenant"}"#, 200).await;
+    let rel = agent.json_request(route::SWARM, "release", br#"{"task":"t1","epoch":1,"visibility":"tenant"}"#, 200).await;
+    assert_eq!(rel["released"], true);
+    // A key without the memory profile has no swarm tools; a path that is no action is P04.
+    few.json_request(route::SWARM, "claim", br#"{"task":"t1","visibility":"tenant"}"#, 403).await;
+    agent.request(1, route::SWARM, "steal", &[], b"{}").await;
+    let f = agent.recv().await.unwrap();
+    assert_eq!(f.op, op::ERROR);
+}
+
 /// The HTTP route's answer to the same request, as the HTTP front end writes it.
 fn http(app: &App, m: &str, p: &str, q: &[(&str, &str)], body: &[u8]) -> (u16, Vec<u8>) {
     let q: BTreeMap<String, String> = q.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -297,6 +372,47 @@ fn http(app: &App, m: &str, p: &str, q: &[(&str, &str)], body: &[u8]) -> (u16, V
         Ok((st, oliviadb_server::native::Reply::Json(v))) => (st, v.to_string().into_bytes()),
         Err(p) => (p.status, serde_json::to_vec(&json!({"status": p.status, "detail": p.detail})).unwrap()),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_txn_reply_still_confirms_the_commit() {
+    let app = app("txn-large-reply");
+    let max_frame = 4096;
+    let a = start(app.clone(), Limits { max_frame, ..Limits::default() }).await;
+    let mut c = Client::ready(a).await;
+    let setup = json!({"ops": [
+        {"op": "insert", "path": "Doc/D1", "fields": {"title": "t"}},
+        {"op": "insert", "path": "Doc/D1/Line/1", "fields": {"qty": 10000}}
+    ]});
+    let setup = c.json_request(route::TXN, "", setup.to_string().as_bytes(), 200).await;
+    assert_eq!(setup["results"].as_array().unwrap().len(), 2);
+    assert!(setup.get("results_omitted").is_none());
+
+    // Sixty-four small add operations fit in one request. Their results are larger
+    // because each gives the new five-digit quantity (spec native-protocol.md, 4).
+    let ops = vec![json!({"op": "update", "path": "Doc/D1/Line/1~02", "add": {"qty": 1}}); 64];
+    let txn = json!({"ops": ops}).to_string();
+    assert!(txn.len() + 32 < max_frame as usize);
+    c.request(2, route::TXN, "", &[], txn.as_bytes()).await;
+    let reply = c.recv().await.unwrap();
+    let (status, body) = answer(&reply);
+
+    // Read back without retrying: all 64 adds took effect exactly once.
+    let (st, row) = http(&app, "GET", "/v1/aggregates/Doc/D1/Line", &[], b"");
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&row));
+    let row: Value = serde_json::from_slice(&row).unwrap();
+    let line = &row["nodes"][0];
+    assert_eq!(line["fields"]["qty"], 10064, "{row}");
+    assert_eq!((reply.op, reply.stream, status), (op::JSON, 2, 200), "{}", String::from_utf8_lossy(&body));
+    assert!(reply.body.len() + wire::HEADER <= max_frame as usize);
+    let result: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["version"], row["version"]);
+    assert_ne!(result["version"], setup["version"]);
+    assert_eq!(result["results"], json!([]));
+    assert_eq!(result["results_omitted"], true);
+
+    c.send(op::PING, 3, b"").await;
+    assert_eq!(c.recv().await.unwrap().op, op::PONG);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,6 +432,16 @@ async fn requests_answer_as_the_http_routes() {
     c.request(2, route::WRITE, "Doc/D1/Line/1", &[("method", "POST")], json!({"fields": {"qty": 3}}).to_string().as_bytes()).await;
     let (st, _) = answer(&c.recv().await.unwrap());
     assert_eq!(st, 201);
+    // The WRITE route's PUT (OliviaDB/oliviadb#115): an insert when the node is new (201), an
+    // update when it exists, each under its own grant, as `PUT /v1/aggregates/{path}` (this test's
+    // profile grants no update of a Doc: the second PUT is the 403 of the update half; the 200 is in
+    // tests/native_put.rs).
+    for (stream, title, want_st, want_op) in [(30, "put once", 201, Some("insert")), (31, "put twice", 403, None)] {
+        c.request(stream, route::WRITE, "Doc/D7", &[("method", "PUT")], json!({"fields": {"title": title}}).to_string().as_bytes()).await;
+        let (st, b) = answer(&c.recv().await.unwrap());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((st, v["op"].as_str()), (want_st, want_op), "{v}");
+    }
     // Reads answer in row form (spec section 6): decoded by the reference decoder they are
     // the HTTP route's answer (versions equal: nothing was written since).
     let mut held = HashMap::new();
@@ -501,6 +627,19 @@ async fn limits_of_slow_and_hostile_clients() {
     drop((c1, c2));
 }
 
+#[tokio::test]
+async fn issue_173_a_partial_frame_does_not_hold_the_connection_until_idle() {
+    let limits = Limits { handshake_timeout: Duration::from_secs(1), idle_timeout: Duration::from_secs(300), ..Limits::default() };
+    let a = start(app("partial-frame"), limits).await;
+    let mut c = Client::ready(a).await;
+    c.s.write_all(&[0]).await.unwrap();
+    let f = tokio::time::timeout(Duration::from_secs(5), c.recv()).await.expect("partial frame deadline").unwrap();
+    let (status, data) = answer(&f);
+    assert_eq!((f.op, status), (op::ERROR, 408));
+    assert!(String::from_utf8_lossy(&data).contains("frame"));
+    assert!(tokio::time::timeout(Duration::from_secs(5), c.recv()).await.unwrap().is_none());
+}
+
 /// A small listing runs on the connection's task under a budget of nodes read; one whose
 /// profile hides more nodes than the budget runs again on the blocking pool. Its answer is
 /// the HTTP route's, and the descriptors the first attempt issued reach the client (the
@@ -553,6 +692,70 @@ async fn a_listing_over_its_inline_budget_answers_from_the_pool() {
 /// where each goes on (docs/network-api.md, Reads; spec native-protocol.md section 6,
 /// `cuts`): the value is the `next` a plain listing gives after the same last child, no
 /// member when no listing was cut, and a listing that ends exactly at `each` is not cut.
+/// BATCH_GET (spec native-protocol.md 4.4) answers what `POST /v1/aggregates:batchGet` answers:
+/// each path as its own single read does (the HTTP GET), in one version, a missing path alone as 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_get_is_the_http_route_in_one_snapshot() {
+    let app = app("batch");
+    let a = start(app.clone(), Limits::default()).await;
+    let mut c = Client::ready(a).await;
+    let txn = json!({"ops": [{"op": "insert", "path": "Doc/D1", "fields": {"title": "t"}},
+                             {"op": "insert", "path": "Doc/D1/Line/2", "fields": {"qty": 5}}]})
+    .to_string();
+    c.request(1, route::TXN, "", &[], txn.as_bytes()).await;
+    assert_eq!(answer(&c.recv().await.unwrap()).0, 200);
+    let body = json!({"paths": ["Doc/D1", "Doc/NOPE", "Doc/D1"]}).to_string();
+    let wire = c.json_request(route::BATCH_GET, "", body.as_bytes(), 200).await;
+    let (st, b) = http(&app, "POST", "/v1/aggregates:batchGet", &[], body.as_bytes());
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let over_http: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(wire, over_http, "one handler serves both front ends");
+    let r = wire["results"].as_array().unwrap();
+    assert_eq!(r.iter().map(|x| x["status"].as_u64().unwrap()).collect::<Vec<_>>(), [200, 404, 200], "{wire}");
+    for (i, p) in [(0, "Doc/D1"), (2, "Doc/D1")] {
+        let (st, one) = http(&app, "GET", &format!("/v1/aggregates/{p}"), &[], b"");
+        assert_eq!(st, 200);
+        assert_eq!(r[i]["node"], serde_json::from_slice::<Value>(&one).unwrap(), "{p}: as the single read");
+    }
+    // `as_of` is checked per path against the profile (this one does not allow it): each item
+    // is refused alone, the call is not.
+    let v1 = wire["version"].clone();
+    let then = c.json_request(route::BATCH_GET, "", json!({"paths": ["Doc/D1", "Doc/D1"], "as_of": v1}).to_string().as_bytes(), 200).await;
+    assert_eq!(then["results"][1]["status"], 403, "{then}");
+    // A path is not sent in the request's path: the route has none.
+    c.request(4, route::BATCH_GET, "Doc/D1", &[], body.as_bytes()).await;
+    let f = c.recv().await.unwrap();
+    assert_eq!(f.op, op::ERROR);
+}
+
+/// A draining server (graceful shutdown, OliviaDB/oliviadb#173) refuses new native requests with
+/// ERROR 503 `shutting-down`, retryable, and a refused write is not applied; a request that
+/// started before the drain is not cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_server_refuses_native_requests_as_retryable_and_applies_nothing() {
+    let app = app("drain");
+    let a = start(app.clone(), Limits::default()).await;
+    let mut c = Client::ready(a).await;
+    let txn = json!({"ops": [{"op": "insert", "path": "Doc/D1", "fields": {"title": "t"}}]}).to_string();
+    app.drain.begin();
+    for (s, route, path, body) in
+        [(1u32, route::TXN, "", txn.as_bytes()), (2, route::GET, "Doc/D1", &b""[..]), (3, route::BATCH_GET, "", &br#"{"paths":["Doc/D1"]}"#[..])]
+    {
+        c.request(s, route, path, &[], body).await;
+        let f = c.recv().await.unwrap();
+        assert_eq!(f.op, op::ERROR, "route {route:#04x}");
+        let (st, b) = answer(&f);
+        assert_eq!(st, 503);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["retryable"], true, "{v}");
+        assert!(v["type"].as_str().unwrap().ends_with("/shutting-down"), "{v}");
+    }
+    // Nothing of the refused write was applied.
+    let (st, _) = http(&app, "GET", "/v1/aggregates/Doc/D1", &[], b"");
+    assert_eq!(st, 404, "the refused insert was not applied");
+    assert!(app.drain.counts() == (0, 0), "a refused request is not in work");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tree_read_cut_by_each_carries_the_next_of_its_listings_in_rows() {
     let app = app("cuts");
@@ -579,6 +782,33 @@ async fn a_tree_read_cut_by_each_carries_the_next_of_its_listings_in_rows() {
     let plain: Value = serde_json::from_slice(&plain).unwrap();
     let next = plain["next"].as_str().expect("a full page has a next").to_string();
     assert_eq!(got["next"], json!({"Doc/D1/Line": next}));
+    // The head of the last frame as the spec's table gives it (flags bit 5, then the cuts after
+    // every other field the flags announce): a client that reads it by that table (not by
+    // this server's decoder) finds the first node where the server put it (issue 84: the
+    // clients ignored bit 5 and read the cuts as a node).
+    let mut buf = &frames[..];
+    let mut last = None;
+    while let Some((f, used)) = oliviadb_server::wire::parse(buf, 1 << 26).unwrap() {
+        buf = &buf[used..];
+        if f.op == op::ROWS {
+            last = Some(f);
+        }
+    }
+    let body = last.expect("a ROWS frame").body;
+    assert_eq!(body[0] & 0b11_1000, 0b10_0000, "bit 5 only (no async state, no tokens): {:#x}", body[0]);
+    let mut at = 1;
+    if body[0] & 1 != 0 {
+        at += 8;
+    }
+    if body[0] & 2 != 0 {
+        at += 1 + body[at] as usize;
+    }
+    if body[0] & 4 != 0 {
+        at += 1 + body[at] as usize;
+    }
+    assert_eq!(body[at], 1, "one cut");
+    let listing = std::str::from_utf8(&body[at + 2..at + 2 + body[at + 1] as usize]).unwrap();
+    assert_eq!(listing, "Doc/D1/Line");
     // Exactly at the end, and beyond it: nothing was cut, no member.
     for each in ["3", "5"] {
         c.request(4, route::GET, "Doc/D1", &[("tree", "true"), ("each", each)], b"").await;
@@ -587,6 +817,32 @@ async fn a_tree_read_cut_by_each_carries_the_next_of_its_listings_in_rows() {
         assert_eq!(got["children"]["Line"].as_array().unwrap().len(), 3);
         assert!(got.get("next").is_none(), "each={each}: {got}");
     }
+}
+
+/// A tree of more than 1000 nodes is cut over the native protocol too, and `cuts` names the
+/// listing the limit stopped (spec native-protocol.md section 6): 1000 lines shown, the listing's
+/// `next` the one a plain listing gives after the 1000th.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_over_the_node_limit_is_cut_in_rows_with_its_next() {
+    let app = app("cuts-limit");
+    let a = start(app.clone(), Limits::default()).await;
+    let mut c = Client::ready(a).await;
+    let mut ops = vec![json!({"op": "insert", "path": "Doc/D1", "fields": {"title": "t"}})];
+    for n in 0..1100 {
+        ops.push(json!({"op": "insert", "path": format!("Doc/D1/Line/{n:04}"), "fields": {"qty": n}}));
+    }
+    c.request(1, route::TXN, "", &[], json!({"ops": ops}).to_string().as_bytes()).await;
+    let (st, b) = answer(&c.recv().await.unwrap());
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let mut held = HashMap::new();
+    c.request(3, route::GET, "Doc/D1", &[("tree", "true")], b"").await;
+    let frames = c.result(3).await;
+    let got = oliviadb_server::native::rows::decode::answer(&frames, &mut held, false);
+    assert_eq!(got["children"]["Line"].as_array().unwrap().len(), 1000);
+    let (st, plain) = http(&app, "GET", "/v1/aggregates/Doc/D1/Line", &[("limit", "1000")], b"");
+    assert_eq!(st, 200);
+    let plain: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(got["next"], json!({"Doc/D1/Line": plain["next"]}));
 }
 
 /// A descriptor is sent before any frame that uses it, on whichever stream the frame is (spec

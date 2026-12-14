@@ -278,3 +278,68 @@ fn forget_retract_erase_export_and_hold() {
     assert_eq!(m.scratch_get("acme", "k").as_deref(), Some(&b"v"[..]));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Export and erasure of a subject reach the agent state about them (issue 169): Mem0-facade
+/// memories of their `user_id` with their history and add events, and documents with a
+/// `subject` field, of every principal; others' documents stay; the answer says what it
+/// cannot reach. A subject memory has never seen is still found through its state.
+#[test]
+fn subject_erasure_reaches_agent_state() {
+    use oliviadb_memory::state::Put;
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("oliviadb-subject-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let m = open_at(&d, Arc::new(ManualClock::new(1_000_000)));
+    let ns = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let st = &m.state;
+    let p = Put::default();
+    // Two principals write memories of Zed Quill's user_id, one writes Ann's.
+    st.put("acme", "planner", &ns(&["mem0", "memories"]), "m1", json!({"memory": "Zed likes tea", "user_id": "Zed Quill"}), &p).unwrap();
+    st.put("acme", "other", &ns(&["mem0", "memories"]), "m2", json!({"memory": "Zed lives in Leeds", "user_id": "zed  quill"}), &p).unwrap();
+    st.put("acme", "planner", &ns(&["mem0", "memories"]), "m3", json!({"memory": "Ann likes coffee", "user_id": "Ann"}), &p).unwrap();
+    st.put(
+        "acme",
+        "planner",
+        &ns(&["mem0", "memories", "~history", "m1"]),
+        "h1",
+        json!({"memory_id": "m1", "new_memory": "Zed likes tea", "user_id": "Zed Quill"}),
+        &p,
+    )
+    .unwrap();
+    st.put("acme", "planner", &ns(&["mem0", "memories", "~events"]), "ev1", json!({"results": [{"id": "m1", "data": {"memory": "Zed likes tea"}}]}), &p)
+        .unwrap();
+    st.put("acme", "planner", &ns(&["mem0", "memories", "~events"]), "ev3", json!({"results": [{"id": "m3", "data": {"memory": "Ann likes coffee"}}]}), &p)
+        .unwrap();
+    // Agent state marked with the subject, and one that only mentions the name.
+    st.put("acme", "planner", &ns(&["notes"]), "n1", json!({"subject": "Zed Quill", "text": "asked for a refund"}), &p).unwrap();
+    st.put("acme", "planner", &ns(&["notes"]), "n2", json!({"subject": ["Ann", "Zed Quill"], "text": "joint call"}), &p).unwrap();
+    st.put("acme", "planner", &ns(&["notes"]), "n3", json!({"who": "Zed Quill", "text": "unmarked"}), &p).unwrap();
+    st.put("globex", "planner", &ns(&["notes"]), "n1", json!({"subject": "Zed Quill"}), &p).unwrap();
+
+    assert!(m.has_subject("acme", "Zed Quill").unwrap());
+    assert!(!m.has_subject("acme", "Nobody").unwrap());
+    let ex = m.export_subject("acme", "Zed Quill").unwrap();
+    let keys: Vec<String> = ex["agent_state"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap().to_string()).collect();
+    for k in ["m1", "m2", "h1", "ev1", "n1", "n2"] {
+        assert!(keys.contains(&k.to_string()), "{k} missing from {keys:?}");
+    }
+    assert_eq!(keys.len(), 6, "{keys:?}");
+    assert!(ex["not_reached"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("only in their text")), "{ex:#}");
+
+    let rep = m.erase_subject("acme", "Zed Quill").unwrap();
+    assert_eq!(rep.state_items_deleted, 6, "{rep:?}");
+    assert!(!rep.not_reached.is_empty());
+    let get = |who: &str, ns_: &[&str], k: &str| m.state.get("acme", who, &ns(ns_), k).unwrap();
+    assert!(get("planner", &["mem0", "memories"], "m1").is_none() && get("other", &["mem0", "memories"], "m2").is_none());
+    assert!(get("planner", &["notes"], "n1").is_none() && get("planner", &["notes"], "n2").is_none());
+    assert!(get("planner", &["mem0", "memories", "~events"], "ev1").is_none());
+    // Others stay: Ann's memory and event, the unmarked note, another tenant's document.
+    assert!(get("planner", &["mem0", "memories"], "m3").is_some() && get("planner", &["mem0", "memories", "~events"], "ev3").is_some());
+    assert!(get("planner", &["notes"], "n3").is_some());
+    assert!(m.state.get("globex", "planner", &ns(&["notes"]), "n1").unwrap().is_some());
+    // Nothing left to find: the subject is gone.
+    assert!(!m.has_subject("acme", "Zed Quill").unwrap());
+    assert!(m.export_subject("acme", "Zed Quill").is_err());
+    drop(m);
+    let _ = std::fs::remove_dir_all(&d);
+}

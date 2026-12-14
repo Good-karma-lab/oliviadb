@@ -308,7 +308,13 @@ fn value(b: &[u8], p: &mut usize, dec: bool, depth: usize) -> Result<Json> {
                 return Ok(Json::Num(std::str::from_utf8(&b[start..*p]).unwrap_or("").to_string()));
             }
             let t = std::str::from_utf8(&b[start..*p]).unwrap_or("");
-            t.parse::<i64>().map(Json::Int).or_else(|_| bad(format!("bad integer {t}")))
+            // An integer beyond i64 (a uint64 above i64::MAX) is a valid JSON number: kept as its
+            // text, as the decimals are, for the field's own range check (RFC 8259, section 6).
+            match t.parse::<i64>() {
+                Ok(i) => Ok(Json::Int(i)),
+                Err(_) if t.trim_start_matches('-').bytes().all(|c| c.is_ascii_digit()) && t != "-" => Ok(Json::Num(t.to_string())),
+                Err(_) => bad(format!("bad integer {t}")),
+            }
         }
         _ => bad(format!("unexpected byte {c:#04x} at {p}")),
     }

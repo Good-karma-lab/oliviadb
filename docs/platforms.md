@@ -46,6 +46,11 @@ COBOL compilers were used.
 | macOS | x86_64 | – | `x86_64-apple-darwin` | yes |
 | Windows | x86_64 | – | none: no Windows release archive is built; build from source | compiled and linted (cross, every change); test runs being brought up |
 
+* **macOS signing**: from 0.5.0 the macOS binaries and libraries in the release archives carry a
+  Developer ID signature with the hardened runtime and are notarised by Apple, so Gatekeeper
+  lets them run after a download from a browser (it checks the notarisation online at the
+  first start: a bare command-line binary cannot carry a stapled ticket). Earlier releases
+  were signed ad hoc only; see [OliviaDB/oliviadb#139](https://github.com/OliviaDB/oliviadb/issues/139).
 * **Container image** `ghcr.io/oliviadb/oliviadb` (also `docker.io/oliviadb/oliviadb`):
   `linux/amd64` and `linux/arm64`, Debian trixie slim, non-root ([the container image](docker.md)).
 * **Windows**: the workspace compiles (CI cross-compiles every crate and test for

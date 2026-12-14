@@ -4,7 +4,7 @@
 A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs `.github/workflows/release.yml`:
 
 1. **Binaries** (`binaries`): `oliviadb`, `oliviadb-server`, `oliviadb-sql-server`,
-   `oliviadb-lsp` and `liboliviadb_dli` with `oliviadb_dli.h`, one archive per platform:
+   `oliviadb-lsp`, `oliviadb-mcp` (the stdio MCP server, built without the built-in models) and `liboliviadb_dli` with `oliviadb_dli.h`, one archive per platform:
    Linux x86_64 and aarch64 (glibc), Linux x86_64 and aarch64 static (musl; without
    `liboliviadb_dli`, which glibc hosts cannot load from a musl build), macOS aarch64 and
    x86_64.
@@ -22,6 +22,14 @@ A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs `.github/workflows/r
      `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with read and write
      scope on the `oliviadb` namespace). Without the variable the Docker Hub steps are skipped.
 
+4. **Crates** (`crates`): the crates `oliviadb-embedded` is built from (`oliviadb-observe`, `-core`, `-memory`,
+   `-schema`, `-shm`, `-backfill`, `-models`, `-mcp`, `-dli`, `-dli-serve`, `-dli-view`, `-ops`, `-sql`,
+   `-server`) and then `oliviadb-embedded`, to crates.io in that order, by trusted publishing, only when the
+   repository variable `OLIVIADB_CRATES_PUBLISH` is `true`. The owner configures trusted publishing on
+   crates.io for each crate first (a crate has to exist before that: the first version of each is published
+   by hand with `cargo publish -p NAME`, in the order above). CI's `crates-package` job runs `cargo publish
+   --dry-run` on the same set on every change, so a dependency that would not resolve is found before the tag.
+
 The arm64 runner (`ubuntu-24.04-arm`) is available to public repositories; the release
 workflow is meant to run once the repository is public.
 
@@ -30,8 +38,9 @@ workflow is meant to run once the repository is public.
 1. `./check.sh` green on `main`, and the acceptance gates (the reference replay) passed.
 2. Move the `[Unreleased]` section of `CHANGELOG.md` to `[X.Y.Z] - YYYY-MM-DD`; the release
    notes are taken from it.
-3. Set the version in the workspace `Cargo.toml` (`[workspace.package] version`), commit
-   (`git commit -s`).
+3. Set the version in the workspace `Cargo.toml` (`[workspace.package] version`) **and** the `version = "X.Y.Z"` of
+   the path dependencies of the published crates (`grep -rn 'version = "OLD"' open/crates/*/Cargo.toml`;
+   `tools/check-open-deps.sh` and `cargo` refuse a mismatch), refresh `Cargo.lock`, commit (`git commit -s`).
 4. `git tag -s vX.Y.Z -m "OliviaDB X.Y.Z"` and `git push origin vX.Y.Z`.
 5. Watch the workflow. Then check: the Release has every archive, `SHA256SUMS` and the SBOM;
    `docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:X.Y.Z` lists both platforms (and

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The format mark of a server's memory directory (`FORMAT`, docs/operations.md "Upgrade a
+//! version").
+//!
+//! A new version can write data an older one reads wrongly without noticing (a value
+//! declared `many` read by a version that knows one value per attribute closes the others
+//! when it writes). The directory therefore records the format level it was written with
+//! and the optional features its data uses; a version that does not know the level or one of
+//! the features refuses to open the directory and says which version wrote it. The mark is
+//! created when a directory is first opened (no features), rewritten when a version opens a
+//! directory written at a lower level or by another version (the level and `written_by` then
+//! name the version that runs on it), rewritten before a feature's first use, and copied by
+//! backup and restore. A version that predates the mark does not
+//! read it: a rollback is a restore of the backup taken before the upgrade, never the older
+//! binary on the upgraded directory.
+
+use std::path::Path;
+
+/// The format level this version writes and reads. Level 2 (0.5.0): data may carry optional
+/// fields' layouts (presence bits an earlier 0.5.x build does not read). The level is raised
+/// whenever a version of this level opens a directory, not only when it first writes such a
+/// layout: the rule is then "a directory a 0.5 build has run on needs 0.5 or later", whatever
+/// was written.
+pub const FORMAT: u64 = 2;
+/// The version that wrote the mark (and so the data).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The file in the memory directory.
+pub const FILE: &str = "FORMAT";
+/// A tenant declared an attribute `many` ([`crate::Memory::declare_cardinality`]).
+pub const MULTI_VALUED: &str = "multi-valued attributes";
+/// The features this version knows.
+pub const KNOWN: [&str; 1] = [MULTI_VALUED];
+
+fn parse(text: &str) -> Result<(u64, String, Vec<String>), String> {
+    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not a format mark ({e})"))?;
+    let level = j.get("oliviadb_format").and_then(|v| v.as_u64()).ok_or("not a format mark (no oliviadb_format)")?;
+    let by = j.get("written_by").and_then(|v| v.as_str()).unwrap_or("an unknown version").to_string();
+    let feats = j.get("features").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect()).unwrap_or_default();
+    Ok((level, by, feats))
+}
+
+fn write(dir: &Path, by: &str, feats: &[String]) -> std::io::Result<()> {
+    let j = serde_json::json!({"oliviadb_format": FORMAT, "written_by": by, "features": feats});
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, format!("{j}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(FILE))?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// A directory that holds data written before this version's format level: raising its mark
+/// is what an older build can no longer undo, so it needs a backup first (docs/upgrade-0.5.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The level of its mark; `None`: no mark (0.4.0 and earlier do not write one).
+    pub level: Option<u64>,
+    /// The version its mark names, when there is one.
+    pub written_by: Option<String>,
+}
+
+/// Does the memory directory hold a tree (a directory that was opened before)?
+fn has_data(dir: &Path) -> bool {
+    ["durable", "session", "state"].iter().any(|t| dir.join(t).join("CURRENT").exists())
+}
+
+/// `Some` when opening `dir` would raise the mark of existing data (no mark, or a lower
+/// level), `None` for a new directory, a directory already at this level, or one this version
+/// refuses (that is [`open`]'s message).
+pub fn pending(dir: &Path) -> Result<Option<Pending>, String> {
+    let path = dir.join(FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            let (level, by, feats) = parse(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let known = feats.iter().all(|f| KNOWN.contains(&f.as_str()));
+            Ok((level < FORMAT && known && has_data(dir)).then_some(Pending { level: Some(level), written_by: Some(by) }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(has_data(dir).then_some(Pending { level: None, written_by: None })),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn refuse_raise(dir: &Path, p: &Pending) -> String {
+    let was = match (&p.level, &p.written_by) {
+        (Some(l), Some(by)) => format!("format {l}, written by {by}"),
+        _ => "no format mark: 0.4.0 or earlier".to_string(),
+    };
+    format!(
+        "{} holds data of an earlier version ({was}); this is {VERSION} (format {FORMAT}), and raising the mark cannot be undone by the earlier version. A backup is taken first by oliviadb-server at its start (set upgrade_backup in the configuration, docs/upgrade-0.5.md) or by `oliviadb upgrade --server-dir DIR --backup BACKUPDIR`",
+        dir.display()
+    )
+}
+
+/// Refuse a directory written by a newer format or with features this version does not
+/// know; create the mark when the directory has none. A directory with data of a lower level
+/// (or no mark) is refused unless `allow_upgrade`: the caller has taken the backup that is the
+/// way back. `Err` is the message to show.
+pub fn open(dir: &Path, allow_upgrade: bool) -> Result<(), String> {
+    let path = dir.join(FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            let (level, by, feats) = parse(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let unknown: Vec<&String> = feats.iter().filter(|f| !KNOWN.contains(&f.as_str())).collect();
+            if level > FORMAT || !unknown.is_empty() {
+                return Err(format!(
+                    "{} was written by {by} (format {level}{}); this is {VERSION} (format {FORMAT}) and does not know {}: start {by} or a newer version, or restore the backup taken before the upgrade",
+                    dir.display(),
+                    if feats.is_empty() { String::new() } else { format!(", features: {}", feats.join(", ")) },
+                    if level > FORMAT {
+                        "that format".to_string()
+                    } else {
+                        format!("the feature(s) {}", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+                    }
+                ));
+            }
+            // This version is now the one that runs on the directory: the mark says so (a
+            // later, older version must refuse what this one may write, and name it).
+            if level < FORMAT && !allow_upgrade && has_data(dir) {
+                return Err(refuse_raise(dir, &Pending { level: Some(level), written_by: Some(by) }));
+            }
+            if level < FORMAT || by != VERSION {
+                write(dir, VERSION, &feats).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !allow_upgrade && has_data(dir) {
+                return Err(refuse_raise(dir, &Pending { level: None, written_by: None }));
+            }
+            write(dir, VERSION, &[]).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Record, before its first use, that the data of `dir` uses `feature` (and that this
+/// version wrote it).
+pub fn require(dir: &Path, feature: &str) -> Result<(), String> {
+    let path = dir.join(FILE);
+    let mut feats = match std::fs::read_to_string(&path) {
+        Ok(t) => parse(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?.2,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if feats.iter().any(|f| f == feature) {
+        return Ok(());
+    }
+    feats.push(feature.to_string());
+    write(dir, VERSION, &feats).map_err(|e| format!("{}: {e}", path.display()))
+}

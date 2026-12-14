@@ -162,10 +162,15 @@ const IMPORTABLE: &[(&str, &str)] = &[
     ("NativeDb", "com.oliviadb.client.dsl.NativeDb"),
     ("Coded", "com.oliviadb.client.dsl.Coded"),
     ("FieldType", "com.oliviadb.client.dsl.FieldType"),
+    ("AddedField", "com.oliviadb.client.dsl.AddedField"),
+    ("CanCheck", "com.oliviadb.client.dsl.CanCheck"),
+    ("CanFilter", "com.oliviadb.client.dsl.CanFilter"),
     ("CanDelete", "com.oliviadb.client.dsl.CanDelete"),
     ("CanGet", "com.oliviadb.client.dsl.CanGet"),
     ("CanInsert", "com.oliviadb.client.dsl.CanInsert"),
+    ("CanInsertBound", "com.oliviadb.client.dsl.CanInsertBound"),
     ("CanList", "com.oliviadb.client.dsl.CanList"),
+    ("CanPut", "com.oliviadb.client.dsl.CanPut"),
     ("CanTree", "com.oliviadb.client.dsl.CanTree"),
     ("CanUpdate", "com.oliviadb.client.dsl.CanUpdate"),
     ("CanWatch", "com.oliviadb.client.dsl.CanWatch"),
@@ -174,6 +179,9 @@ const IMPORTABLE: &[(&str, &str)] = &[
     ("CollPath", "com.oliviadb.client.dsl.CollPath"),
     ("F", "com.oliviadb.client.dsl.F"),
     ("Many", "com.oliviadb.client.dsl.Many"),
+    ("OrderedField", "com.oliviadb.client.dsl.OrderedField"),
+    ("IntegerField", "com.oliviadb.client.dsl.IntegerField"),
+    ("DecimalField", "com.oliviadb.client.dsl.DecimalField"),
     ("ModelType", "com.oliviadb.client.dsl.ModelType"),
     ("NodePath", "com.oliviadb.client.dsl.NodePath"),
     ("Path", "com.oliviadb.client.dsl.Path"),
@@ -188,7 +196,10 @@ const IMPORTABLE: &[(&str, &str)] = &[
     ("Instant", "java.time.Instant"),
     ("LocalDate", "java.time.LocalDate"),
     ("List", "java.util.List"),
+    ("OptionalInt", "java.util.OptionalInt"),
     ("Map", "java.util.Map"),
+    ("Objects", "java.util.Objects"),
+    ("Nullable", "org.jspecify.annotations.Nullable"),
 ];
 
 /// Whether `word` occurs in `body` as a name (not inside a longer identifier).
@@ -248,6 +259,16 @@ impl W<'_> {
 
     fn ty(&self, n: &DNode, f: &DField, boxed: bool) -> String {
         if f.masked { "String".into() } else { self.decl_ty(n, &f.name, &f.ty, boxed || !f.required) }
+    }
+
+    fn nullness(ty: String, nullable: bool) -> String {
+        if !nullable {
+            ty
+        } else if let Some(element) = ty.strip_suffix("[]") {
+            format!("{element} @Nullable []")
+        } else {
+            format!("@Nullable {ty}")
+        }
     }
 
     /// The model a reference names, when the generated code has it.
@@ -330,7 +351,7 @@ impl W<'_> {
     }
 
     fn key_fields(n: &DNode) -> Vec<DField> {
-        n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true }).collect()
+        n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true, optional: false }).collect()
     }
 
     fn enums(&mut self, n: &DNode) {
@@ -355,7 +376,7 @@ impl W<'_> {
             self.file(
                 &name,
                 format!(
-                    "/** {{@code {}.{}}}. */\npublic enum {name} implements Coded {{\n{};\n\n    private final String wire;\n    private final String code;\n\n    {name}(String wire, String code) {{\n        this.wire = wire;\n        this.code = code;\n    }}\n\n    @Override\n    public String wire() {{\n        return wire;\n    }}\n\n    @Override\n    public String code() {{\n        return code;\n    }}\n}}\n",
+                    "/** {{@code {}.{}}}. */\npublic enum {name} implements Coded {{\n{};\n\n    private final String wire;\n    private final String code;\n\n    {name}(String wire, String code) {{\n        this.wire = wire;\n        this.code = code;\n    }}\n\n    /** The member's name in the schema: what JSON carries (Jackson). */\n    @com.fasterxml.jackson.annotation.JsonValue\n    @Override\n    public String wire() {{\n        return wire;\n    }}\n\n    @Override\n    public String code() {{\n        return code;\n    }}\n}}\n",
                     n.tpath,
                     f.name,
                     ms.join(",\n")
@@ -371,19 +392,36 @@ impl W<'_> {
         let mut permits = vec![];
         for c in &v.cases {
             let cn = pascal(&c.member);
-            let comps: Vec<String> = c.fields.iter().map(|f| format!("{} {}", self.ty(n, f, false), id(&f.name))).collect();
+            let comps: Vec<String> = c.fields.iter().map(|f| format!("{} {}", Self::nullness(self.ty(n, f, false), !f.required), id(&f.name))).collect();
+            let optional = c
+                .fields
+                .iter()
+                .filter(|f| !f.required)
+                .map(|f| format!("     * @param {} null when the read omits this case field\n", id(&f.name)))
+                .collect::<String>();
             cases.push(format!(
-                "    /** {{@code {}}} and the fields of its case. */\n    record {cn}({}) implements {name} {{\n        @Override\n        public String member() {{\n            return {};\n        }}\n    }}\n",
+                "    /** {{@code {}}} and the fields of its case.\n{optional}     */\n    record {cn}({}) implements {name} {{\n        @Override\n        public String member() {{\n            return {};\n        }}\n    }}\n",
                 c.member,
                 comps.join(", "),
                 q(&c.member)
             ));
             permits.push(format!("{name}.{cn}"));
         }
+        // Jackson: the case is told by the discriminator's property, its member name.
+        let subtypes: Vec<String> = v
+            .cases
+            .iter()
+            .map(|c| format!("    @com.fasterxml.jackson.annotation.JsonSubTypes.Type(value = {name}.{}.class, name = {})", pascal(&c.member), q(&c.member)))
+            .collect();
+        let json = format!(
+            "@com.fasterxml.jackson.annotation.JsonTypeInfo(use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME, include = com.fasterxml.jackson.annotation.JsonTypeInfo.As.PROPERTY, property = {})\n@com.fasterxml.jackson.annotation.JsonSubTypes({{\n{}\n}})\n",
+            q(&v.field),
+            subtypes.join(",\n")
+        );
         self.file(
             &name,
             format!(
-                "/** {}{{@code {}.{}}} and the fields of its case. */\npublic sealed interface {name} extends Case permits {} {{\n{}}}\n",
+                "/** {}{{@code {}.{}}} and the fields of its case. */\n{json}public sealed interface {name} extends Case permits {} {{\n{}}}\n",
                 if suffix.is_empty() {
                     String::new()
                 } else {
@@ -398,6 +436,31 @@ impl W<'_> {
     }
 
     /// A field's type as the runtime's typed descriptor.
+    /// Bean Validation annotations of a new-node component (`--validation`), each followed by a space.
+    fn annotations(&self, f: &DField, decl: &str) -> String {
+        if !self.m.validation || f.masked {
+            return String::new();
+        }
+        const C: &str = "jakarta.validation.constraints";
+        let mut out = vec![];
+        if f.required && decl.starts_with(|c: char| c.is_ascii_uppercase()) {
+            out.push(format!("@{C}.NotNull"));
+        }
+        match &f.ty {
+            Type::String { len, .. } => out.push(format!("@{C}.Size(max = {len})")),
+            Type::Decimal { precision, scale } => out.push(format!("@{C}.Digits(integer = {}, fraction = {scale})", precision - scale)),
+            Type::Int { bits, signed } if *bits <= 32 => {
+                let (lo, hi): (i64, i64) = if *signed { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
+                if !(*signed && *bits == 32) {
+                    out.push(format!("@{C}.Min({lo}L)"));
+                    out.push(format!("@{C}.Max({hi}L)"));
+                }
+            }
+            _ => {}
+        }
+        out.iter().map(|a| format!("{a} ")).collect()
+    }
+
     fn ftype(&self, n: &DNode, field: &str, t: &Type) -> String {
         match t {
             Type::String { len, collation: None } => format!("FieldType.string({len})"),
@@ -464,32 +527,41 @@ impl W<'_> {
         let mut args = vec![];
         for (k, t) in &n.key {
             comps.push(format!("{} {}", self.decl_ty(&n, k, t, false), id(k)));
-            let kf = DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true };
+            let kf = DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true, optional: false };
             args.push(self.field_acc(&n, &kf, &[], ""));
         }
+        let mut optional = String::new();
         if n.twin {
-            comps.push("String ordinal".into());
+            comps.push("@Nullable String ordinal".into());
+            optional.push_str(" * @param ordinal null when the answer does not give a twin ordinal\n");
             args.push("r.opt(\"ordinal\", String.class)".into());
         }
         for f in &n.fields {
             let t = if disc.contains(&f.name) { self.enum_name(&n, &f.name) } else { self.ty(&n, f, false) };
-            comps.push(format!("{t} {}", id(&f.name)));
+            let prop = id(&f.name);
+            comps.push(format!("{} {prop}", Self::nullness(t, !f.required)));
+            if !f.required {
+                optional.push_str(&format!(" * @param {prop} null when the read omits this field\n"));
+            }
             args.push(self.field_acc(&n, f, &disc, ""));
         }
         let mut first_children = None;
         for c in &n.tree_children {
             let cn = &self.m.nodes[*c];
             let prop = id(&self.m.plural_of(cn));
-            comps.push(format!("List<{}> {prop}", cn.name));
+            comps.push(format!("Children<{}> {prop}", cn.name));
             args.push(format!("r.list({})", q(&prop)));
             first_children.get_or_insert(prop);
         }
-        comps.push("Path path".into());
+        let data: Vec<_> = comps.iter().map(|c| c.rsplit_once(' ').unwrap().1.to_owned()).collect();
+        let data_params = comps.join(", ");
+        comps.push("@Nullable Path path".into());
+        optional.push_str(" * @param path null when constructed without a server path\n");
         args.push("r.path()".into());
         let hit = self.m.searches.iter().find(|s| s.hits.contains(&i)).map(|s| format!("{}Hit", self.m.nodes[s.root].name));
         let mut b = String::new();
         b.push_str(&format!(
-            "/** A {{@code {}}} node{}. */\npublic record {name}(\n        {})",
+            "/** A {{@code {}}} node{}.\n{optional} */\npublic record {name}(\n        {})",
             n.tpath,
             if self.m.profile.is_some() { " as the profile shows it" } else { "" },
             comps.join(",\n        ")
@@ -593,12 +665,21 @@ impl W<'_> {
         ));
         b.push_str("    /** The description the runtime decodes and writes this type by. */\n");
         b.push_str(&t);
+        let detached_args = data.iter().map(String::as_str).chain(std::iter::once("null")).collect::<Vec<_>>().join(", ");
         b.push_str(&format!(
-            "\n    /** The typed path of this node, as the answer named it: {{@code db.delete(entry.node())}} addresses a child read in a tree. */\n    public {name}Path node() {{\n        return new {name}Path(path);\n    }}\n"
+            "\n    /** A model built locally, without a server path. */\n    public {name}({data_params}) {{\n        this({detached_args});\n    }}\n"
+        ));
+        let same = data.iter().map(|f| format!("\n                && Objects.equals(this.{f}, that.{f})")).collect::<String>();
+        let hash = data.iter().map(|f| format!("this.{f}")).collect::<Vec<_>>().join(", ");
+        b.push_str(&format!(
+            "\n    /** Value equality ignores the server path. */\n    @Override\n    public boolean equals(Object other) {{\n        return other instanceof {name} that{same};\n    }}\n\n    @Override\n    public int hashCode() {{\n        return Objects.hash({hash});\n    }}\n"
+        ));
+        b.push_str(&format!(
+            "\n    /** The typed path of this node, as the answer named it.\n     * @throws IllegalStateException if the model has no server path\n     */\n    public {name}Path node() {{\n        if (path == null) {{\n            throw new IllegalStateException(\"{name} was not read from the server: no path\");\n        }}\n        return new {name}Path(path);\n    }}\n"
         ));
         if let Some(first) = &first_children {
             b.push_str(&format!(
-                "\n    /** Whether this node was read with its subtree ({{@code tree()}}): the children are the empty {{@link Children#notRead}} list otherwise. */\n    public boolean isTree() {{\n        return Children.isRead({first});\n    }}\n"
+                "\n    /** Whether this node was read with its subtree ({{@code tree()}}): the children are the empty {{@link Children#notRead}} list otherwise. */\n    @com.fasterxml.jackson.annotation.JsonIgnore\n    public boolean isTree() {{\n        return {first}.isRead();\n    }}\n"
             ));
         }
         if n.parent.is_none() {
@@ -608,7 +689,7 @@ impl W<'_> {
                 q(&n.tpath)
             ));
             b.push_str(&format!(
-                "\n    /** The {{@code {name}}} node a reference points to: {{@code db.get({name}.of(account.customer()))}}. */\n    public static {name}Path of(Ref<{name}> ref) {{\n        return new {name}Path(Path.root({}).level(ref.text()));\n    }}\n",
+                "\n    /** The {{@code {name}}} node a reference points to: {{@code db.get({name}.of(ref))}} with a {{@code Ref<{name}>}} field of another node. */\n    public static {name}Path of(Ref<{name}> ref) {{\n        return new {name}Path(Path.root({}).level(ref.text()));\n    }}\n",
                 q(&n.tpath)
             ));
             b.push_str(&format!(
@@ -637,9 +718,12 @@ impl W<'_> {
             }
         }
         // The patch.
+        self.where_methods(&n, &mut b);
+        self.fields_methods(&n, &mut b);
         let ndisc: Vec<String> = n.new_variants.iter().map(|v| v.field.clone()).collect();
-        let wty =
-            |w: &W, f: &DField| if ndisc.contains(&f.name) { format!("{}{suffix}", w.enum_name(&n, &f.name)) } else { w.decl_ty(&n, &f.name, &f.ty, false) };
+        let wty = |w: &W, f: &DField| {
+            if ndisc.contains(&f.name) { format!("{}{suffix}", w.enum_name(&n, &f.name)) } else { w.decl_ty(&n, &f.name, &f.ty, f.optional) }
+        };
         if let Some(fields) = &n.update {
             b.push_str(&format!(
                 "\n    /** What an update of a {{@code {}}} changes: fields set, numbers added. */\n    public static final class Patch extends com.oliviadb.client.dsl.Patch {{\n",
@@ -652,6 +736,12 @@ impl W<'_> {
                     "        public Patch set{p}({t} v) {{\n            putSet({}, v);\n            return this;\n        }}\n",
                     q(&id(&f.name))
                 ));
+                if f.optional {
+                    b.push_str(&format!(
+                        "\n        /** Clears the field: it has no value afterwards. */\n        public Patch clear{p}() {{\n            putClear({});\n            return this;\n        }}\n",
+                        q(&id(&f.name))
+                    ));
+                }
                 if matches!(f.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64) {
                     b.push_str(&format!(
                         "\n        /** Adds {{@code v}} to the stored value, in the update's transaction. */\n        public Patch add{p}({t} v) {{\n            putAdd({}, v);\n            return this;\n        }}\n",
@@ -660,6 +750,27 @@ impl W<'_> {
                 }
             }
             b.push_str("    }\n");
+            let bindable = fields
+                .iter()
+                .filter(|f| {
+                    n.get
+                        && n.fields.iter().any(|read| !read.masked && f.name == read.name)
+                        && matches!(f.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64)
+                })
+                .collect::<Vec<_>>();
+            if !bindable.is_empty() {
+                b.push_str(
+                    "\n    /** Numeric add results that a transaction may bind. */\n    public static final class Added {\n        private Added() {}\n",
+                );
+                for f in bindable {
+                    let field = f.name.to_ascii_uppercase();
+                    let ty = self.decl_ty(&n, &f.name, &f.ty, true);
+                    let descriptor = self.ftype(&n, &f.name, &f.ty);
+                    let wire = q(&f.name);
+                    b.push_str(&format!("        public static final AddedField<{name}, {ty}> {field} = new AddedField<>({wire}, {descriptor});\n"));
+                }
+                b.push_str("    }\n");
+            }
         }
         // The new node.
         let mut nc = vec![];
@@ -667,14 +778,163 @@ impl W<'_> {
             nc.push(format!("{} {}", self.decl_ty(&n, k, t, false), id(k)));
         }
         for f in &n.new_fields {
-            nc.push(format!("{} {}", wty(self, f), id(&f.name)));
+            nc.push(format!("{}{} {}", self.annotations(f, &wty(self, f)), wty(self, f), id(&f.name)));
+        }
+        if self.bound_key(&n).is_some() {
+            let fields = n.new_fields.iter().map(|f| format!("{}{} {}", self.annotations(f, &wty(self, f)), wty(self, f), id(&f.name))).collect::<Vec<_>>();
+            b.push_str(&format!(
+                "\n    /** The fields of a new node whose key is bound by the transaction. */\n    public record NewFields({}) {{}}\n",
+                fields.join(", ")
+            ));
         }
         if n.insert {
+            self.new_builder(&n, suffix, &mut b);
             b.push_str(&format!("\n    /** A new {{@code {}}} node: its key and its fields. */\n    public record New({}) {{}}\n", n.tpath, nc.join(", ")));
         }
         b.push_str("}\n");
         self.file(&name, b);
         self.paths(i);
+    }
+
+    /// Named writes over the same New value representation. Keys and a chosen variant
+    /// case have no implicit value; ordinary fields use schema.md 4.5 type defaults.
+    fn new_builder(&self, n: &DNode, suffix: &str, b: &mut String) {
+        let keys = n.key.iter().map(|(name, ty)| (id(name), self.decl_ty(n, name, ty, false))).collect::<Vec<_>>();
+        let key_names = keys.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        let signature = keys.iter().map(|(name, ty)| format!("{ty} {name}")).collect::<Vec<_>>().join(", ");
+        let args = key_names.join(", ");
+        b.push_str(&format!(
+            "\n    /** Start a new node with its key parts in schema order. */\n    public static NewBuilder newNode({signature}) {{\n        return new NewBuilder({args});\n    }}\n\n    /** Set fields by name before building a node for insert. */\n    public static final class NewBuilder {{\n"
+        ));
+        for (name, ty) in &keys {
+            b.push_str(&format!("        private final {ty} {name};\n"));
+        }
+        let mut fields = Vec::new();
+        for field in &n.new_fields {
+            let name = id(&field.name);
+            let variant = n.new_variants.iter().any(|v| v.field == field.name);
+            let ty = if variant { format!("{}{suffix}", self.enum_name(n, &field.name)) } else { self.decl_ty(n, &field.name, &field.ty, field.optional) };
+            // An optional field not set is absent (null), not its type's default.
+            let initial = if variant || field.optional { String::new() } else { format!(" = {}", self.scalar_default(n, field)) };
+            b.push_str(&format!("        private {ty} {name}{initial};\n"));
+            fields.push((name, ty, variant, field.name.as_str()));
+        }
+        b.push_str(&format!("\n        private NewBuilder({signature}) {{\n"));
+        for (name, ty) in &keys {
+            let value = if matches!(ty.as_str(), "int" | "long" | "boolean" | "double") {
+                name.clone()
+            } else {
+                format!("Objects.requireNonNull({name}, {})", q(name))
+            };
+            b.push_str(&format!("            this.{name} = {value};\n"));
+        }
+        b.push_str("        }\n");
+        for (name, ty, _, wire) in &fields {
+            let optional = n.new_fields.iter().any(|f| f.name == *wire && f.optional);
+            let value = if optional || matches!(ty.as_str(), "int" | "long" | "boolean" | "double") {
+                "value".into()
+            } else {
+                format!("Objects.requireNonNull(value, {})", q(wire))
+            };
+            b.push_str(&format!(
+                "\n        public NewBuilder {name}({ty} value) {{\n            this.{name} = {value};\n            return this;\n        }}\n"
+            ));
+        }
+        b.push_str("\n        /** Build the immutable insert value. Choose each variant explicitly. */\n        public New build() {\n");
+        for (name, _, variant, wire) in &fields {
+            if *variant {
+                let message = q(&format!("missing field {wire}: choose a variant case"));
+                b.push_str(&format!("            if (this.{name} == null) {{\n                throw new IllegalStateException({message});\n            }}\n"));
+            }
+        }
+        let values =
+            key_names.into_iter().chain(fields.iter().map(|(name, _, _, _)| name.as_str())).map(|name| format!("this.{name}")).collect::<Vec<_>>().join(", ");
+        b.push_str(&format!("            return new New({values});\n        }}\n    }}\n"));
+    }
+
+    fn scalar_default(&self, n: &DNode, f: &DField) -> String {
+        match &f.ty {
+            Type::String { .. } | Type::Text => q(""),
+            Type::Bytes(n) => format!("new byte[{n}]"),
+            Type::Int { bits, signed } => match int_kind(*bits, *signed) {
+                32 => "0".into(),
+                64 => "0L".into(),
+                _ => "BigInteger.ZERO".into(),
+            },
+            Type::Decimal { scale, .. } => format!("BigDecimal.ZERO.setScale({scale})"),
+            Type::Date => "LocalDate.ofEpochDay(0)".into(),
+            Type::Timestamp => "Instant.EPOCH".into(),
+            Type::Bool => "false".into(),
+            Type::Float64 => "0.0".into(),
+            Type::Enum(members) => format!("{}.{}", self.enum_name(n, &f.name), member(&members[0].name)),
+            Type::Ref { .. } => "new Ref<>(\"\")".into(),
+        }
+    }
+
+    fn can_check(n: &DNode) -> bool {
+        n.get && n.fields.iter().any(|f| !f.masked)
+    }
+
+    /// Conditions of a transaction's `check` or of a listing's `where`.
+    fn can_where(n: &DNode) -> bool {
+        (n.get || n.list) && n.fields.iter().any(|f| !f.masked)
+    }
+
+    fn bound_key(&self, n: &DNode) -> Option<String> {
+        let [(field, ty)] = n.key.as_slice() else { return None };
+        (n.insert && matches!(ty, Type::Int { .. } | Type::Decimal { .. })).then(|| self.decl_ty(n, field, ty, true))
+    }
+
+    /// `Note.Fields.amount()`: the handles of the fields a listing's `sum`, `min` and `max` take
+    /// (`spec/sdk-dsl.md` 3). Only a field the profile shows as stored that has an order has
+    /// one; `sum` takes an `IntegerField` or a `DecimalField`, so a float has `min` and `max` only.
+    fn fields_methods(&self, n: &DNode, b: &mut String) {
+        if !n.list {
+            return;
+        }
+        let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
+        let fs: Vec<&DField> = n.fields.iter().filter(|f| f.orderable() && !disc.contains(&f.name)).collect();
+        if fs.is_empty() {
+            return;
+        }
+        let name = &n.name;
+        b.push_str("\n    /** The fields of a {@code ");
+        b.push_str(&n.tpath);
+        b.push_str(
+            "} node that a listing's {@code sum}, {@code min} and {@code max} take. */\n    public static final class Fields {\n        private Fields() {}\n",
+        );
+        for f in fs {
+            let boxed = self.decl_ty(n, &f.name, &f.ty, true);
+            let ft = self.ftype(n, &f.name, &f.ty);
+            let (cls, ctor) = match f.ty {
+                Type::Int { .. } => (format!("IntegerField<{name}, {boxed}>"), "IntegerField<>"),
+                Type::Decimal { .. } => (format!("DecimalField<{name}>"), "DecimalField<>"),
+                _ => (format!("OrderedField<{name}, {boxed}>"), "OrderedField<>"),
+            };
+            b.push_str(&format!("\n        public static {cls} {}() {{\n            return new {ctor}({}, {ft});\n        }}\n", id(&f.name), q(&f.name)));
+        }
+        b.push_str("    }\n");
+    }
+
+    fn where_methods(&self, n: &DNode, b: &mut String) {
+        if !Self::can_where(n) {
+            return;
+        }
+        b.push_str("\n    /** Comparisons that a transaction may check, or a listing filter on, for this node. */\n    public static final class Where extends com.oliviadb.client.dsl.Where {\n");
+        for f in n.fields.iter().filter(|f| !f.masked) {
+            let field = id(&f.name);
+            let wire = q(&f.name);
+            let ty = self.ty(n, f, false);
+            b.push_str(&format!(
+                "        public Where {field}({ty} v) {{\n            return {field}(Equality.EQ, v);\n        }}\n\n        public Where {field}(Equality comparison, {ty} v) {{\n            compare({wire}, comparison, v);\n            return this;\n        }}\n"
+            ));
+            if matches!(f.ty, Type::String { .. } | Type::Text | Type::Date | Type::Timestamp | Type::Int { .. } | Type::Decimal { .. } | Type::Float64) {
+                b.push_str(&format!(
+                    "\n        public Where {field}(Order comparison, {ty} v) {{\n            compare({wire}, comparison, v);\n            return this;\n        }}\n"
+                ));
+            }
+        }
+        b.push_str("    }\n");
     }
 
     fn paths(&mut self, i: usize) {
@@ -706,8 +966,11 @@ impl W<'_> {
         let mut ifs = vec![format!("NodePath<{name}>")];
         if n.tree {
             ifs.push("CanTree".into());
-        } else if n.get {
+        } else if n.get && !Self::can_check(&n) {
             ifs.push("CanGet".into());
+        }
+        if Self::can_check(&n) {
+            ifs.push(format!("CanCheck<{name}.Where>"));
         }
         if n.update.is_some() {
             ifs.push(format!("CanUpdate<{name}.Patch>"));
@@ -719,13 +982,17 @@ impl W<'_> {
             ifs.push(format!("CanWatch<{name}Change>"));
         }
         let mut b = format!(
-            "/** The path of one {{@code {}}} node. {} */\npublic record {name}Path(Path path) implements {} {{\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n",
+            "/** The path of one {{@code {}}} node. {} */\npublic record {name}Path(Path path) implements {} {{\n    public {name}Path {{\n        path.requireType({}, true);\n    }}\n\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n",
             n.tpath,
             self.grants(&n, true),
-            ifs.join(", ")
+            ifs.join(", "),
+            q(&n.tpath)
         );
         if n.update.is_some() {
             b.push_str(&format!("\n    @Override\n    public {name}.Patch patch() {{\n        return new {name}.Patch();\n    }}\n"));
+        }
+        if Self::can_check(&n) {
+            b.push_str(&format!("\n    @Override\n    public {name}.Where where() {{\n        return new {name}.Where();\n    }}\n"));
         }
         if let Some((_, m)) = &watch {
             b.push_str(m);
@@ -752,11 +1019,18 @@ impl W<'_> {
         b.push_str("}\n");
         self.file(&format!("{name}Path"), b);
         let mut cifs = vec![if n.insert { format!("CollPath<{name}, {name}.New>") } else { format!("CollPath<{name}, Void>") }];
-        if n.list {
+        if Self::can_where(&n) && n.list {
+            cifs.push(format!("CanFilter<{name}.Where>"));
+        } else if n.list {
             cifs.push("CanList".into());
         }
-        if n.insert {
+        if let Some(key) = self.bound_key(&n) {
+            cifs.push(format!("CanInsertBound<{key}, {name}.NewFields>"));
+        } else if n.insert {
             cifs.push("CanInsert".into());
+        }
+        if n.can_put() {
+            cifs.push("CanPut".into());
         }
         if watch.is_some() {
             cifs.push(format!("CanWatch<{name}Change>"));
@@ -764,12 +1038,17 @@ impl W<'_> {
         self.file(
             &format!("{name}Coll"),
             format!(
-                "/** The {{@code {}}} nodes under one parent{}. {} */\npublic record {name}Coll(Path path) implements {} {{\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n{}{}}}\n",
+                "/** The {{@code {}}} nodes under one parent{}. {} */\npublic record {name}Coll(Path path) implements {} {{\n    public {name}Coll {{\n        path.requireType({}, false);\n    }}\n\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n{}{}}}\n",
                 n.tpath,
                 if n.parent.is_none() { " (the aggregate's roots)" } else { "" },
                 self.grants(&n, false),
                 cifs.join(", "),
-                n.list_limit.map(|l| format!("\n    /** The profile's limit for a listing: what a listing without {{@code limit(n)}} asks for. */\n    @Override\n    public Integer grantLimit() {{\n        return {};\n    }}\n", l.min(i32::MAX as u64))).unwrap_or_default(),
+                q(&n.tpath),
+                [
+                    n.list_limit.map(|l| format!("\n    /** The profile's limit for a listing: what a listing without {{@code limit(n)}} asks for. */\n    @Override\n    public OptionalInt grantLimit() {{\n        return OptionalInt.of({});\n    }}\n", l.min(i32::MAX as u64))).unwrap_or_default(),
+                    if Self::can_where(&n) && n.list { format!("\n    @Override\n    public {name}.Where where() {{\n        return new {name}.Where();\n    }}\n") } else { String::new() },
+                ]
+                .concat(),
                 watch.as_ref().map(|(_, m)| m.as_str()).unwrap_or("")
             ),
         );
@@ -830,6 +1109,132 @@ impl W<'_> {
         }
         (ps.join(", "), level)
     }
+
+    fn file_with_imports(&mut self, name: &str, mut imps: Vec<&str>, body: String) {
+        imps.sort_unstable();
+        imps.dedup();
+        let mut imp_block = imps.into_iter().map(|f| format!("import {f};\n")).collect::<String>();
+        if !imp_block.is_empty() {
+            imp_block.push('\n');
+        }
+        let path = format!("{}/{name}.java", self.package.replace('.', "/"));
+        self.files.push((path, format!("{HEADER}package {};\n\n{}{body}", self.package, imp_block)));
+    }
+
+    fn spring_repositories(&mut self) {
+        let mut beans = String::new();
+        let mut cfg_imports: Vec<&str> = vec![
+            "com.oliviadb.data.aggregate.AggregateMapping",
+            "org.springframework.context.annotation.Bean",
+            "org.springframework.context.annotation.Configuration",
+        ];
+        for i in 0..self.m.nodes.len() {
+            let n = self.m.nodes[i].clone();
+            if n.parent.is_some() || n.unkeyed || n.twin || n.key.len() != 1 || !n.get || !n.list || !n.delete || !n.can_put() || new_differs(&n) {
+                continue;
+            }
+            let readable_new = n.new_fields.iter().all(|nf| n.fields.iter().any(|rf| rf.name == nf.name && !rf.masked && rf.required == !nf.optional));
+            if !readable_new {
+                continue;
+            }
+            let (k_name, k_ty) = &n.key[0];
+            let key_prop = id(k_name);
+            let key_pascal = pascal(k_name);
+            let id_ty = self.decl_ty(&n, k_name, k_ty, true);
+            let comparable_key = matches!(k_ty, Type::String { .. } | Type::Int { .. } | Type::Date | Type::Timestamp | Type::Decimal { .. });
+            let string_key = matches!(k_ty, Type::String { .. });
+
+            let mut repo_imports: Vec<&str> = vec!["com.oliviadb.data.aggregate.AggregateRepository"];
+            let mut methods = String::new();
+            if string_key {
+                repo_imports.push("java.util.List");
+                methods.push_str(&format!("\n    List<{}> findBy{key_pascal}StartingWith(String prefix);\n", n.name));
+            }
+            if comparable_key {
+                repo_imports.push("java.util.List");
+                methods.push_str(&format!("\n    List<{}> findBy{key_pascal}Between({id_ty} from, {id_ty} to);\n", n.name));
+            }
+
+            let mut idx_bindings = String::new();
+            let mut bound_props: Vec<String> = vec![];
+            for ix in self.m.indexes.clone() {
+                if ix.root != i || !ix.on_root || ix.parts.len() != 1 {
+                    continue;
+                }
+                let (part_name, part_ty) = &ix.parts[0];
+                if matches!(part_ty, Type::Ref { .. }) {
+                    continue;
+                }
+                let is_readable_field = n.fields.iter().any(|f| f.name == *part_name && !f.masked && !n.variants.iter().any(|v| v.field == f.name));
+                if !is_readable_field {
+                    continue;
+                }
+                let prop = id(part_name);
+                if prop == key_prop || bound_props.contains(&prop) {
+                    continue;
+                }
+                bound_props.push(prop.clone());
+                let val_ty = self.decl_ty(&n, part_name, part_ty, true);
+                let prop_pascal = pascal(part_name);
+                if ix.unique {
+                    repo_imports.push("java.util.Optional");
+                    methods.push_str(&format!("\n    Optional<{}> findBy{prop_pascal}({val_ty} {prop});\n", n.name));
+                    idx_bindings.push_str(&format!("\n                .withUniqueIndex({}, {val_ty}.class, Index::{})", q(&prop), id(&ix.name)));
+                } else {
+                    repo_imports.push("java.util.List");
+                    methods.push_str(&format!("\n    List<{}> findBy{prop_pascal}({val_ty} {prop});\n", n.name));
+                    idx_bindings.push_str(&format!("\n                .withManyIndex({}, {val_ty}.class, Index::{})", q(&prop), id(&ix.name)));
+                }
+            }
+
+            let repo_body = format!(
+                "/** Spring Data repository for {{@code {}}} roots. */\npublic interface {}Repository extends AggregateRepository<{}, {id_ty}> {{{methods}}}\n",
+                n.tpath, n.name, n.name
+            );
+            for (sym, fqcn) in IMPORTABLE {
+                if names(&repo_body, sym) {
+                    repo_imports.push(fqcn);
+                }
+            }
+            self.file_with_imports(&format!("{}Repository", n.name), repo_imports, repo_body);
+
+            let mut new_args = vec![format!("m.{key_prop}()")];
+            for nf in &n.new_fields {
+                new_args.push(format!("m.{}()", id(&nf.name)));
+            }
+            let range_line = if comparable_key {
+                cfg_imports.push("java.util.Comparator");
+                "\n                .withKeyRanges(Comparator.naturalOrder())"
+            } else {
+                ""
+            };
+            beans.push_str(&format!(
+                "\n    @Bean\n    public AggregateMapping<{}, {id_ty}> {}Mapping() {{\n        return AggregateMapping.of(\n                        {}.class,\n                        {id_ty}.class,\n                        {},\n                        {}::{key_prop},\n                        {}::key,\n                        {}.all(),\n                        m -> new {}.New({})){range_line}{idx_bindings};\n    }}\n",
+                n.name,
+                camel(&n.name),
+                n.name,
+                q(&key_prop),
+                n.name,
+                n.name,
+                n.name,
+                n.name,
+                new_args.join(", "),
+            ));
+        }
+        if !beans.is_empty() {
+            let cfg_name = format!("{}Repositories", pascal(&self.m.schema));
+            let cfg_body = format!(
+                "/** Spring Data {{@link AggregateMapping}} beans for {{@code {}}}. */\n@Configuration(proxyBeanMethods = false)\npublic class {cfg_name} {{{beans}}}\n",
+                self.m.schema
+            );
+            for (sym, fqcn) in IMPORTABLE {
+                if names(&cfg_body, sym) {
+                    cfg_imports.push(fqcn);
+                }
+            }
+            self.file_with_imports(&cfg_name, cfg_imports, cfg_body);
+        }
+    }
 }
 
 /// `List.of(a, b)`, one element per line at `ind` spaces when there are any.
@@ -856,7 +1261,9 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
         }
         p
     });
-    let mut w = W { m, package, files: vec![] };
+    let pkg_path = format!("{}/package-info.java", package.replace('.', "/"));
+    let pkg_decl = format!("{HEADER}/** Typed models and requests for this schema and profile. */\n@org.jspecify.annotations.NullMarked\npackage {package};\n");
+    let mut w = W { m, package, files: vec![(pkg_path, pkg_decl)] };
     for i in 0..m.nodes.len() {
         w.model(i);
     }
@@ -880,7 +1287,7 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
         let mut parts = vec![];
         for (k, t) in &x.parts {
             let ty = match t {
-                Type::Ref { .. } => "String".to_string(),
+                Type::Ref { target, .. } => format!("Ref<{}>", w.ref_target(root, target).unwrap_or_else(|| "Object".into())),
                 t => w.decl_ty(root, k, t, false),
             };
             ps.push(format!("{ty} {}", id(k)));
@@ -897,18 +1304,46 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
             parts.join(", ")
         ));
     }
+    for x in m.indexes.iter().filter(|x| !x.unique) {
+        // The range form: the leading parts but the last, equal; `db.range(..)` bounds the rest.
+        let root = &m.nodes[x.root];
+        let mut ps = vec![];
+        let mut parts = vec![];
+        for (k, t) in x.parts.iter().take(x.parts.len().saturating_sub(1)) {
+            let ty = match t {
+                Type::Ref { target, .. } => format!("Ref<{}>", w.ref_target(root, target).unwrap_or_else(|| "Object".into())),
+                t => w.decl_ty(root, k, t, false),
+            };
+            ps.push(format!("{ty} {}", id(k)));
+            parts.push(id(k));
+        }
+        let args = if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) };
+        ix.push_str(&format!(
+            "\n    /** The range form of {{@code {0}}}: the leading parts but the last; {{@code db.range(..)}} bounds the rest. */\n    public static Many<{1}> {2}Range({3}) {{\n        return Many.of({4}, {1}.TYPE{5});\n    }}\n",
+            x.name,
+            root.name,
+            id(&x.name),
+            ps.join(", "),
+            q(&x.name),
+            args
+        ));
+    }
     ix.push_str("}\n");
-    w.file("Index", ix);
+    // A schema (or profile) with no index has no `Index` class: an empty one is noise to import.
+    if !m.indexes.is_empty() {
+        w.file("Index", ix);
+    }
     let db = format!("{}Db", pascal(&m.schema));
     w.file(
         &db,
         format!(
-            "/** Schema {{@code {}}} version {}{}: the typed database. */\npublic class {db} extends Db {{\n    /** The schema's name and version the code was generated from. */\n    public static final String SCHEMA = {};\n\n    public static final int VERSION = {};\n\n    /** The release of the generator and the runtime interface the code was written for. */\n    public static final String GENERATOR = {};\n\n    public static final int RUNTIME_ABI = ModelType.requireRuntime(GENERATOR, {RUNTIME_ABI});\n\n    public {db}(OliviaDbClient client) {{\n        super(client);\n    }}\n\n    public {db}(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
+            "/** Schema {{@code {}}} version {}{}: the typed database. */\npublic class {db} extends Db {{\n    /** The schema's name and version the code was generated from. */\n    public static final String SCHEMA = {};\n\n    public static final int VERSION = {};\n\n    /** The layout id of each node type the code reads and writes, by its path ({{@code Customer/Account}}): the Spring Boot starter compares them with the server's catalog at startup. */\n    public static final java.util.Map<String, String> LAYOUTS = java.util.Map.ofEntries(\n{});\n\n    /** The release of the generator and the runtime interface the code was written for. */\n    public static final String GENERATOR = {};\n\n    public static final int RUNTIME_ABI = ModelType.requireRuntime(GENERATOR, {RUNTIME_ABI});\n\n    public {db}(OliviaDbClient client) {{\n        super(client);\n    }}\n\n    public {db}(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
             m.schema,
             m.version,
             m.profile.as_ref().map(|p| format!(", profile {{@code {p}}}")).unwrap_or_default(),
             q(&m.schema),
             m.version,
+            m.nodes.iter().map(|n| format!("            java.util.Map.entry({}, {})", q(&n.tpath), q(&n.layout))).collect::<Vec<_>>().join(",\n"),
             q(GENERATOR)
         ),
     );
@@ -933,6 +1368,9 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
                 pascal(&m.schema)
             ),
         );
+    }
+    if m.spring {
+        w.spring_repositories();
     }
     w.files
 }

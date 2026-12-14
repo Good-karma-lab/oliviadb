@@ -15,7 +15,7 @@
 
 mod dsl_server;
 
-use dsl_server::{bank, bank_conflict, bank_next, root, start, start_evolved, start_profiles};
+use dsl_server::{OPTIONAL, bank, bank_conflict, bank_next, root, start, start_evolved, start_optional, start_profiles};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -140,4 +140,34 @@ fn typed_rust_code_of_the_bank_example() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success() && err.contains(why), "{bin}.rs must not compile ({why}):\n{err}");
     }
+}
+
+#[test]
+fn typed_rust_code_of_optional_fields() {
+    let Some(sdk) = rust_sdk() else { return };
+    let b = start_optional("rust-optional");
+    let dir = b.dir.join("rust");
+    generate(OPTIONAL, None, &dir.join("people"), &sdk, "people");
+    let run = dir.join("run");
+    std::fs::create_dir_all(run.join("src/bin")).unwrap();
+    std::fs::write(
+        run.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"dsl-run\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npeople = {{ path = \"../people\" }}\noliviadb = {{ path = \"{}\" }}\n",
+            sdk.display()
+        ),
+    )
+    .unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    std::fs::copy(src.join("optional.rs"), run.join("src/bin/optional.rs")).unwrap();
+    std::fs::write(run.join("src/lib.rs"), "").unwrap();
+    ok(&cargo(&run, &["build", "--bin", "optional"]), "cargo build optional");
+    let o = Command::new(root().join("target/generated-clients/debug/optional"))
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-opt")
+        .output()
+        .unwrap();
+    ok(&o, "optional");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # A release from a tag vX.Y.Z: the binaries (oliviadb, oliviadb-server, oliviadb-sql-server,
-# oliviadb-lsp, liboliviadb_dli, liboliviadb_dli_jni for the Java DL/I jar) per platform with checksums and an SPDX SBOM, the GitHub
+# oliviadb-lsp, oliviadb-mcp (the stdio MCP server, without the built-in models), liboliviadb_dli, liboliviadb_dli_jni for the Java DL/I jar) per platform with checksums and an SPDX SBOM, the GitHub
 # Release with the CHANGELOG section as notes, and the core image on GHCR with its
 # provenance and SBOM attestations. Keyless signatures (Sigstore) and GitHub artifact
 # attestations are made once the repository is public: they write the repository's name
@@ -53,29 +53,35 @@ jobs:
           CROSS: ${{ matrix.cross }}
         run: |
           if [ "$CROSS" = "true" ]; then
-            cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-dli-lib -p oliviadb-dli-jni
+            cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp -p oliviadb-dli-lib -p oliviadb-dli-jni
             mkdir -p target/release
-            for f in oliviadb oliviadb-server oliviadb-sql-server oliviadb-lsp liboliviadb_dli.dylib liboliviadb_dli_jni.dylib; do
+            for f in oliviadb oliviadb-server oliviadb-sql-server oliviadb-lsp oliviadb-mcp liboliviadb_dli.dylib liboliviadb_dli_jni.dylib; do
               cp target/"$TARGET"/release/"$f" target/release/
             done
             if [ -f target/"$TARGET"/release/liboliviadb_dli.a ]; then cp target/"$TARGET"/release/liboliviadb_dli.a target/release/; fi
             # The binaries are of the target's architecture, not the runner's.
             file target/release/oliviadb target/release/liboliviadb_dli.dylib | tee /dev/stderr | grep -q arm64
           elif [ "$MUSL" = "true" ]; then
-            cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp
+            cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp
             mkdir -p target/release && cp target/"$TARGET"/release/oliviadb target/"$TARGET"/release/oliviadb-server \
-              target/"$TARGET"/release/oliviadb-sql-server target/"$TARGET"/release/oliviadb-lsp target/release/
+              target/"$TARGET"/release/oliviadb-sql-server target/"$TARGET"/release/oliviadb-lsp target/"$TARGET"/release/oliviadb-mcp target/release/
           else
-            cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-dli-lib -p oliviadb-dli-jni
+            cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp -p oliviadb-dli-lib -p oliviadb-dli-jni
           fi
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
           name="oliviadb-${TAG}-${TARGET}"
           mkdir -p "dist/$name"
-          cp target/release/oliviadb target/release/oliviadb-server target/release/oliviadb-sql-server target/release/oliviadb-lsp "dist/$name/"
+          cp target/release/oliviadb target/release/oliviadb-server target/release/oliviadb-sql-server target/release/oliviadb-lsp target/release/oliviadb-mcp "dist/$name/"
           # The libraries only (not cargo's dep-info and rlib files next to them); none on musl.
           for f in target/release/liboliviadb_dli.so target/release/liboliviadb_dli.dylib target/release/liboliviadb_dli.a \
                    target/release/liboliviadb_dli_jni.so target/release/liboliviadb_dli_jni.dylib; do
@@ -87,6 +93,8 @@ jobs:
           for f in "dist/$name"/*.dylib; do
             if [ -f "$f" ]; then otool -D "$f" | tail -1 | tee /dev/stderr | grep -qx "@rpath/$(basename "$f")"; fi
           done
+          # macOS: Developer ID signature, hardened runtime and notarisation (OliviaDB/oliviadb#139).
+          if [ "$RUNNER_OS" = "macOS" ]; then sh tools/macos/sign-notarize.sh "dist/$name"; fi
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,6 +168,36 @@ jobs:
           [ -z "$extra" ] || { echo "::error::files not meant as assets: $extra"; exit 1; }
           gh release create "$TAG" "$@" --title "OliviaDB $TAG" --notes-file notes.md --verify-tag
 
+  # The crates `oliviadb-embedded` (the in-process aggregates for Rust tests, docs/testing.md) is
+  # built from, to crates.io, each after the crates it depends on (crates.io resolves a dependency
+  # from its index when the dependent is published, and `cargo publish` waits for the index to show
+  # the crate it just published). Off until the repository variable OLIVIADB_CRATES_PUBLISH is
+  # "true" (RELEASING.md). The same `cargo package` step runs in CI's `ci` script (`cargo publish
+  # --dry-run`), so a graph that does not resolve is found before the tag.
+  crates:
+    needs: binaries
+    if: ${{ vars.OLIVIADB_CRATES_PUBLISH == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          # Dependencies first: observe, core; memory, schema, shm, backfill, models (the
+          # optional dependency of mcp and server); mcp, dli; dli-serve, dli-view; ops, sql;
+          # server; embedded.
+          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do
+            cargo publish --locked -p "oliviadb-$c"
+          done
+
   # The core image for linux/amd64 and linux/arm64, each built natively on its own runner and
   # pushed by digest, then one multi-arch manifest per tag (image-merge). Every platform image
   # carries its provenance (mode=max) and SBOM attestations. The image goes to GHCR always and
@@ -232,6 +270,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # Keyless signing of the manifests (public repositories only, as for the archives).
+      id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -271,4 +311,22 @@ jobs:
             # shellcheck disable=SC2046,SC2086
             docker buildx imagetools create $tags $(printf "$repo@sha256:%s " *)
             docker buildx imagetools inspect "$repo:${DOCKER_METADATA_OUTPUT_VERSION}"
+          done
+      # The same keyless Sigstore signing as SHA256SUMS of the archives (job publish): each
+      # repository's manifest digest is signed, the signature stored in the registry beside the
+      # image (docs/docker.md, "Verify an image"). Private repositories: the attestations of
+      # the image jobs only, as the signature would write the repository's name into a public log.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: ${{ !github.event.repository.private }}
+      - name: Sign the image manifests (keyless)
+        if: ${{ !github.event.repository.private }}
+        env:
+          OWNER: ${{ github.repository_owner }}
+          HUB: ${{ vars.OLIVIADB_DOCKERHUB_PUBLISH }}
+        run: |
+          ghcr="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/oliviadb"
+          for repo in "$ghcr" $( [ "$HUB" = "true" ] && echo docker.io/oliviadb/oliviadb ); do
+            digest=$(docker buildx imagetools inspect "$repo:${DOCKER_METADATA_OUTPUT_VERSION}" --format '{{ .Manifest.Digest }}')
+            [ -n "$digest" ] || { echo "::error::no digest for $repo"; exit 1; }
+            cosign sign --yes "$repo@$digest"
           done

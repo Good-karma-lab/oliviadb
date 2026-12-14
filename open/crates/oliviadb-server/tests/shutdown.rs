@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Graceful shutdown (OliviaDB/oliviadb#173, `oliviadb_server::drain`): once the server drains,
+//! a new request is refused with 503 `shutting-down` and `retryable: true` (it was not done, so it
+//! may be sent again), the liveness probe still answers, readiness does not, and the drain waits
+//! for a request that has started, a write past its deadline. The semantics are those of
+//! `docs/network-api.md`, Errors: `retryable: true` means the request was not done.
+
+use oliviadb_mcp::{Core, Identity, Profile};
+use oliviadb_memory::{Config, Memory};
+use oliviadb_server::auth::{ApiKey, AuthConfig, sha256};
+use oliviadb_server::{App, MemoryOnly};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn start(tag: &str) -> (Arc<App>, std::net::SocketAddr, std::path::PathBuf) {
+    let d = std::env::temp_dir().join(format!("oliviadb-server-shutdown-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-3"))).unwrap());
+    let key = ApiKey {
+        id: None,
+        expires_ms: None,
+        sha256: sha256(b"k"),
+        identity: Identity { tenant: "acme".into(), principal: "agent".into(), teams: vec![], profiles: vec![Profile::Read, Profile::Memory] },
+        attrs: HashMap::new(),
+    };
+    let app = Arc::new(App::new(Core::new(mem), AuthConfig { jwt: None, api_keys: vec![key] }, Arc::new(MemoryOnly)));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve(app.clone(), l, None));
+    (app, addr, d)
+}
+
+/// (status, headers lowercased, JSON body) of one request on a new connection.
+async fn call(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String, Value) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).await.unwrap();
+    let text = String::from_utf8_lossy(&got).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_lowercase(), serde_json::from_str(body.trim()).unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_server_refuses_new_requests_as_retryable_and_keeps_the_liveness_probe() {
+    let (app, addr, d) = start("refuse").await;
+    let (st, _, _) = call(addr, "POST", "/v1/memory/recall", r#"{"query":"x"}"#).await;
+    assert_eq!(st, 200, "served before the drain");
+    assert_eq!(call(addr, "GET", "/readyz", "").await.0, 200);
+
+    app.drain.begin();
+    for (m, p, b) in [("POST", "/v1/memory/recall", r#"{"query":"x"}"#), ("POST", "/v1/memory/remember", r#"{"text":"t"}"#), ("GET", "/v1/path?p=x", "")] {
+        let (st, head, v) = call(addr, m, p, b).await;
+        assert_eq!(st, 503, "{m} {p}: {v}");
+        assert_eq!(v["retryable"], true, "{v}");
+        assert!(v["type"].as_str().unwrap().ends_with("/shutting-down"), "{v}");
+        assert!(head.contains("retry-after: 1"), "{head}");
+    }
+    assert_eq!(call(addr, "GET", "/healthz", "").await.0, 200, "alive while it drains");
+    assert_eq!(call(addr, "GET", "/readyz", "").await.0, 503, "not ready: a balancer stops sending");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A request that started before the drain is not cut: the drain waits for it, a write past the
+/// deadline too, and reads alone are cut at the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drain_waits_for_a_write_in_work_past_its_deadline() {
+    let (app, addr, d) = start("wait").await;
+    let write = app.drain.enter(true).expect("in work");
+    let read = app.drain.enter(false).expect("in work");
+    app.drain.begin();
+    assert_eq!(call(addr, "POST", "/v1/memory/recall", r#"{"query":"x"}"#).await.0, 503);
+    let a = app.clone();
+    let waiter = tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let left = a.drain.wait(Duration::from_millis(150), |_, _| {});
+        (left, t0.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiter.is_finished(), "the write is still in work: the drain does not end");
+    drop(write);
+    let (left, took) = waiter.await.unwrap();
+    assert_eq!(left, 1, "the read the deadline cut");
+    assert!(took >= Duration::from_millis(450), "{took:?}");
+    drop(read);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The Redis-protocol facade: a command that starts once the server drains is refused (TRYAGAIN,
+/// the problem's 503: it was not done), one before the drain is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_server_refuses_a_redis_command_with_tryagain() {
+    let (app, _, d) = start("resp").await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::resp::serve(app.clone(), l, None));
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    async fn cmd(s: &mut tokio::net::TcpStream, args: &[&str]) -> String {
+        let mut b = format!("*{}\r\n", args.len());
+        for a in args {
+            b += &format!("${}\r\n{a}\r\n", a.len());
+        }
+        s.write_all(b.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+    assert!(cmd(&mut s, &["AUTH", "k"]).await.starts_with("+OK"));
+    // No native data on this server: the command reaches the data plane and is answered "not found".
+    let before = cmd(&mut s, &["GET", "Customer/1"]).await;
+    assert!(!before.contains("TRYAGAIN"), "{before}");
+    app.drain.begin();
+    let after = cmd(&mut s, &["GET", "Customer/1"]).await;
+    assert!(after.starts_with("-TRYAGAIN"), "{after}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A command in work is held by the drain, and its guard is released when it ends.
+#[test]
+fn an_owned_guard_counts_as_a_request_in_work_until_it_is_dropped() {
+    let d = Arc::new(oliviadb_server::drain::Drain::default());
+    let w = d.enter_owned(true).unwrap();
+    assert_eq!(d.counts(), (1, 1));
+    d.begin();
+    assert!(d.enter_owned(false).is_none(), "refused once draining");
+    drop(w);
+    assert_eq!(d.counts(), (0, 0));
+}
+
+/// The listener of a high-availability node: once it drains, a request is refused as the
+/// application's are, also before the node is primary; `/healthz` answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_ha_listener_refuses_requests_and_waits_for_the_ones_in_work() {
+    let (app, _, d) = start("ha").await;
+    let ha = oliviadb_server::HaListener::new();
+    ha.activate(app.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve_ha(ha.clone(), l, None));
+    assert_eq!(call(addr, "POST", "/v1/memory/recall", r#"{"query":"x"}"#).await.0, 200);
+    let write = app.drain.enter_owned(true).unwrap();
+    let h2 = ha.clone();
+    let waiter = tokio::task::spawn_blocking(move || h2.drain(Duration::from_millis(50), |_, _| {}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (st, _, v) = call(addr, "POST", "/v1/memory/recall", r#"{"query":"x"}"#).await;
+    assert_eq!(st, 503, "{v}");
+    assert!(v["type"].as_str().unwrap().ends_with("/shutting-down"), "{v}");
+    assert_eq!(call(addr, "GET", "/healthz", "").await.0, 200);
+    assert!(!waiter.is_finished(), "a write is in work: the drain waits");
+    drop(write);
+    assert_eq!(waiter.await.unwrap(), 0);
+    let _ = std::fs::remove_dir_all(d);
+}

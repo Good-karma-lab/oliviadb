@@ -53,6 +53,43 @@ public class Evolve {
                 eq(c.accounts().stream().map(x -> x.number() + "/" + x.balance() + "/" + x.memo()).toList(),
                         List.of("A1/100.00/moved", "A2/0.00/n2"), "after");
             }
+            // The same builder call compiles against both versions. The added memo uses the
+            // string type default on the newer version (spec/schema.md 4.5).
+            var oldNew = com.oliviadb.gen.bank.Account.newNode("A-3").currency("EUR").build();
+            var nextNew = Account.newNode("A-3").currency("EUR").build();
+            eq(List.of(oldNew.number(), oldNew.currency(), oldNew.balance()),
+                    List.of(nextNew.number(), nextNew.currency(), nextNew.balance()), "same named builder");
+            eq(List.of(nextNew.memo(), nextNew.balance(), nextNew.status()),
+                    List.of("", new BigDecimal("0.00"), AccountStatus.OPEN), "schema defaults");
+            try {
+                com.oliviadb.gen.bank.Customer.newNode("C8").build();
+                throw new AssertionError("an insert needs a chosen variant");
+            } catch (IllegalStateException e) {
+                if (!e.getMessage().contains("missing field kind")) {
+                    throw e;
+                }
+            }
+            // Old generated code on both transports, after the server widens the enum and
+            // rewrites the accounts. The plan permits the addition without changing O or C.
+            var oldHttp = new com.oliviadb.gen.bank.BankDb(OliviaDbClient.builder(
+                    URI.create(System.getenv("OLIVIADB_URL"))).apiKey(key).build());
+            var oldNative = new com.oliviadb.gen.bank.BankDb(nat);
+            var oldCustomer = com.oliviadb.gen.bank.Customer.key("C1");
+            for (var old : List.of(oldHttp, oldNative)) {
+                eq(old.list(oldCustomer.accounts()).send().nodes().get(0).status().name(), "OPEN", "old model reads open");
+            }
+            http.update(Customer.key("C1").account("A2"), p -> p.setStatus(AccountStatus.FROZEN));
+            for (var old : List.of(oldHttp, oldNative)) {
+                eq(old.get(oldCustomer.account("A1")).send().status().name(), "OPEN", "other node still reads");
+                try {
+                    old.list(oldCustomer.accounts()).send();
+                    throw new AssertionError("old model accepted frozen");
+                } catch (com.oliviadb.client.dsl.SchemaMismatchException e) {
+                    if (!e.getMessage().contains("Customer/Account.status") || !e.getMessage().contains("frozen")) {
+                        throw e;
+                    }
+                }
+            }
         }
         System.out.println("dsl Evolve.java: older versions read by field number, written back in the generated layout");
     }

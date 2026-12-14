@@ -5,6 +5,6 @@ import com.oliviadb.gen.bank.teller.Customer;
 
 public class BadDelete {
     static void f(BankDb db) {
-        db.delete(Customer.key("C1")).send();
+        db.delete(Customer.key("C1"));
     }
 }

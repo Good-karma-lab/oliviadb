@@ -1,16 +1,18 @@
+diff --git a/open/crates/oliviadb-server/src/native/write.rs b/open/crates/oliviadb-server/src/native/write.rs
+index 723c6fbc..b5375fa8 100644
 --- a/open/crates/oliviadb-server/src/native/write.rs
 +++ b/open/crates/oliviadb-server/src/native/write.rs
-@@ -73,6 +73,9 @@
-     pub results: Vec<Value>,
-     /// Aggregate records written: (aggregate, root key).
-     pub records: BTreeSet<(String, String)>,
+@@ -131,6 +131,9 @@ pub(crate) struct Batch {
+     /// Nodes an `on delete cascade` rule deletes, as (grant path, request path, the rule's
+     /// field): each must be a node the profile may delete itself (issue 127).
+     pub cascaded: Vec<(String, String, String)>,
 +    /// MUTATION for the Elle setup's proof (tools/elle/mutation.patch), never in a build: the
 +    /// first record a precondition names.
 +    pub first: Option<(String, String)>,
  }
  
- impl Native {
-@@ -279,6 +282,13 @@
+ /// What a dry run of a transaction leaves: its results, records and the version it read.
+@@ -495,6 +498,13 @@ impl Native {
              return Err(missing());
          }
          if o.op == "unchanged" {

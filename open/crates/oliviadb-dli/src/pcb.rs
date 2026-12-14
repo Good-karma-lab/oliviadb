@@ -99,8 +99,9 @@ impl<'a> DbMask<'a> {
     }
 
     pub fn level(&mut self, n: u8) {
-        let s = format!("{:02}", n.min(99));
-        self.put(8, &self.rt.text(&s, 2));
+        let n = n.min(99);
+        let b = self.rt.charset.encode(&[b'0' + n / 10, b'0' + n % 10]);
+        self.put(8, &b);
     }
 
     pub fn segname(&mut self, name: &str) {

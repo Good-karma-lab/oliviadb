@@ -44,10 +44,18 @@ type Ops = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 #[doc(hidden)]
 pub static LISTING_BUILD_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
 
+/// Test hook: run once at the start of [`Native::maintain`], while the maintenance thread
+/// holds a strong [`App`] reference.
+#[doc(hidden)]
+pub static MAINT_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
 impl Native {
     /// One maintenance pass (asynchronous indexes, then history).
     pub fn maintain(&self) -> Result<MaintReport, String> {
         self.local_only("native maintenance").map_err(|p| p.detail)?;
+        if let Some(hook) = MAINT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            hook();
+        }
         let mut rep = MaintReport::default();
         for (aname, agg) in &self.aggs {
             for (ty, t) in agg.types.iter().enumerate() {
@@ -515,24 +523,86 @@ impl Native {
     }
 }
 
+/// Handle for the background native maintenance thread started by
+/// [`App::spawn_native_maintenance`]. Dropping the handle stops the thread and waits for any
+/// in-flight maintenance pass to finish and release its [`App`] reference.
+#[must_use = "dropping NativeMaintenance stops the background maintenance thread"]
+pub struct NativeMaintenance {
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativeMaintenance {
+    /// Signal the maintenance thread to exit and wait for it to finish.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let mut stopped = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn stop_signal(&self) -> Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> {
+        self.stop.clone()
+    }
+}
+
+impl Drop for NativeMaintenance {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl App {
     /// Run the native data plane's maintenance ([`Native::maintain`]) every `every` on a
-    /// thread of its own, while the application lives; errors go to standard error.
-    pub fn spawn_native_maintenance(self: &Arc<App>, every: std::time::Duration) {
+    /// thread of its own, while the returned [`NativeMaintenance`] handle and application live;
+    /// errors go to standard error.
+    pub fn spawn_native_maintenance(self: &Arc<App>, every: std::time::Duration) -> NativeMaintenance {
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         if self.native.as_ref().is_none_or(|n| n.external()) {
-            return;
+            return NativeMaintenance { stop, thread: None };
         }
         let weak = Arc::downgrade(self);
-        std::thread::spawn(move || {
+        let stop_thread = stop.clone();
+        let thread = std::thread::spawn(move || {
+            // The same failure every second is one line, repeated once a minute: a frozen node
+            // would otherwise fill the log with it.
+            let mut last: Option<(String, std::time::Instant)> = None;
+            let (lock, cvar) = &*stop_thread;
             loop {
-                std::thread::sleep(every);
+                {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = cvar.wait_timeout_while(guard, every, |stopped| !*stopped).unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        return;
+                    }
+                }
                 let Some(app) = weak.upgrade() else { return };
                 if let Some(n) = &app.native
                     && let Err(e) = n.maintain()
                 {
-                    crate::elog!("{}", json!({"native_maintenance": e}));
+                    let cause = app.core.memory().frozen();
+                    let text = match &cause {
+                        Some(c) => format!("{e}; cause: {c}"),
+                        None => e,
+                    };
+                    if last.as_ref().is_none_or(|(t, at)| *t != text || at.elapsed() >= std::time::Duration::from_secs(60)) {
+                        crate::elog!("{}", json!({"native_maintenance": text, "frozen": cause.is_some()}));
+                        last = Some((text, std::time::Instant::now()));
+                    }
+                } else {
+                    last = None;
                 }
             }
         });
+        NativeMaintenance { stop, thread: Some(thread) }
     }
 }

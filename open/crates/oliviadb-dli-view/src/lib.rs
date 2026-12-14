@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! DL/I databases as layer-1 operational data for agents and for the SQL projection.
 //!
 //! * [`replica::ReplicaSource`]: physical databases of a [`oliviadb_dli::System`] (kept current
@@ -15,6 +17,7 @@ pub mod catalog;
 pub mod cobol;
 pub mod layout;
 pub mod replica;
+pub mod unload;
 
 use oliviadb_memory::operational::AgentView;
 use std::collections::HashMap;

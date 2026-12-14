@@ -6,13 +6,14 @@
 
 use crate::layout::{Cond, SegLayout, encode, key_text};
 use oliviadb_core::pathkey::Comp;
+use oliviadb_dli::SystemHandle;
 use oliviadb_dli::capture::ChangeKind;
 use oliviadb_dli::dbd::{Access, Dbd};
 use oliviadb_dli::store::Store;
 use oliviadb_dli::{Runtime, System};
 use oliviadb_memory::operational::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Layouts keyed by (DBD, segment), overriding the DBD's FIELD statements.
 pub type Layouts = HashMap<(String, String), SegLayout>;
@@ -46,7 +47,7 @@ pub struct RawNode {
 }
 
 pub struct ReplicaSource {
-    sys: Arc<Mutex<System>>,
+    sys: SystemHandle,
     rt: Runtime,
     dbds: Vec<String>,
     layouts: Layouts,
@@ -70,7 +71,8 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 impl ReplicaSource {
     /// Serve the databases `dbds` of `sys` (physical HD or HISAM databases), whose data
     /// is in runtime `rt`'s representation (EBCDIC for a replica of the source system).
-    pub fn new(sys: Arc<Mutex<System>>, dbds: &[&str], rt: Runtime) -> Result<ReplicaSource, String> {
+    pub fn new(sys: impl Into<SystemHandle>, dbds: &[&str], rt: Runtime) -> Result<ReplicaSource, String> {
+        let sys = sys.into();
         {
             let mut s = sys.lock().unwrap();
             for d in dbds {
@@ -171,7 +173,7 @@ impl ReplicaSource {
     }
 
     /// The system the data is read from.
-    pub fn system(&self) -> &Arc<Mutex<System>> {
+    pub fn system(&self) -> &SystemHandle {
         &self.sys
     }
 

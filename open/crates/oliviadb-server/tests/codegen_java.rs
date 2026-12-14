@@ -18,7 +18,10 @@
 
 mod dsl_server;
 
-use dsl_server::{bank, bank_conflict, bank_next, root, start, start_evolved, start_profiles};
+use dsl_server::{
+    OPTIONAL, STOCK, bank, bank_conflict, bank_next, posting_schema, root, start, start_evolved, start_java_posting, start_optional, start_profiles,
+    start_stock,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -110,6 +113,7 @@ fn typed_java_code_of_the_bank_example() {
     generate(&bank(), Some("kyc_agent"), &gen_dir, "com.oliviadb.gen.bank.kyc");
     generate(&bank_next(), None, &gen_dir, "com.oliviadb.gen.banknext");
     generate(&bank_conflict(), None, &gen_dir, "com.oliviadb.gen.bankconflict");
+    generate(&posting_schema(), Some("poster"), &gen_dir, "com.oliviadb.gen.posting");
     let mut gen_files = vec![];
     java_files(&gen_dir, &mut gen_files);
     let classes = dir.join("classes");
@@ -117,7 +121,18 @@ fn typed_java_code_of_the_bank_example() {
     let cp = format!("{}:{sdk_cp}", classes.display());
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
     ok(
-        &javac(&cp, &classes, &[src.join("Bank.java"), src.join("Mismatch.java"), src.join("Evolve.java"), src.join("Teller.java"), src.join("Kyc.java")]),
+        &javac(
+            &cp,
+            &classes,
+            &[
+                src.join("Bank.java"),
+                src.join("Mismatch.java"),
+                src.join("Evolve.java"),
+                src.join("Teller.java"),
+                src.join("Kyc.java"),
+                src.join("Posting.java"),
+            ],
+        ),
         "javac of the programs",
     );
     for prog in ["Bank", "Mismatch"] {
@@ -162,6 +177,17 @@ fn typed_java_code_of_the_bank_example() {
         ok(&o, &format!("java {prog}"));
         eprint!("{}", String::from_utf8_lossy(&o.stdout));
     }
+    let posting = start_java_posting("java-posting");
+    let o = Command::new(java_tool("java"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg("Posting")
+        .env("OLIVIADB_URL", &posting.url)
+        .env("OLIVIADB_NATIVE_ADDR", &posting.native)
+        .env("OLIVIADB_KEY", "k-poster")
+        .output()
+        .unwrap();
+    ok(&o, "java Posting");
     // What the profile does not grant, and a key of the wrong type, do not compile.
     let bad = dir.join("bad");
     for (prog, why) in [
@@ -184,4 +210,64 @@ fn typed_java_code_of_the_bank_example() {
             assert!(err.contains(missing), "{prog}: {missing}:\n{err}");
         }
     }
+}
+
+#[test]
+fn typed_java_code_of_optional_fields() {
+    let b = start_optional("java-optional");
+    let dir = b.dir.join("java");
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(sdk_cp) = java_classpath(&dir) else { return };
+    let gen_dir = dir.join("gen");
+    generate(OPTIONAL, None, &gen_dir, "com.oliviadb.gen.people");
+    let mut gen_files = vec![];
+    java_files(&gen_dir, &mut gen_files);
+    let classes = dir.join("classes");
+    ok(&javac(&sdk_cp, &classes, &gen_files), "javac of the generated code");
+    let cp = format!("{}:{sdk_cp}", classes.display());
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    ok(&javac(&cp, &classes, &[src.join("Optional.java")]), "javac of the program");
+    let o = Command::new(java_tool("java"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg("Optional")
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-opt")
+        .output()
+        .unwrap();
+    ok(&o, "java Optional");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn typed_java_code_of_sum_min_and_max() {
+    let b = start_stock("java-stock");
+    let dir = b.dir.join("java");
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(sdk_cp) = java_classpath(&dir) else { return };
+    let gen_dir = dir.join("gen");
+    generate(STOCK, Some("stk"), &gen_dir, "com.oliviadb.gen.stock.stk");
+    let mut gen_files = vec![];
+    java_files(&gen_dir, &mut gen_files);
+    let classes = dir.join("classes");
+    ok(&javac(&sdk_cp, &classes, &gen_files), "javac of the generated code");
+    // The masked field has no handle in `Shelf.Fields`.
+    let shelf = std::fs::read_to_string(gen_dir.join("com/oliviadb/gen/stock/stk/Shelf.java")).unwrap();
+    let fields = shelf.split("public static final class Fields").nth(1).unwrap().split("/** Start a new node").next().unwrap();
+    assert!(fields.contains("count()") && fields.contains("price()") && !fields.contains("secret"), "{fields}");
+    let cp = format!("{}:{sdk_cp}", classes.display());
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    ok(&javac(&cp, &classes, &[src.join("Stock.java")]), "javac of the program");
+    let o = Command::new(java_tool("java"))
+        .arg("-cp")
+        .arg(&cp)
+        .arg("Stock")
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-stk")
+        .output()
+        .unwrap();
+    ok(&o, "java Stock");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
 }

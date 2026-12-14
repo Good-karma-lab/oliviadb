@@ -215,3 +215,29 @@ fn listing_pages_read_about_one_page() {
     drop(m);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Appends commute: the server picks the key, so concurrent appends to one namespace all
+/// succeed (none answers a version conflict) and none is lost.
+#[test]
+fn concurrent_appends_all_succeed() {
+    let d = std::env::temp_dir().join(format!("oliviadb-state-append-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let m = std::sync::Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-append"))).unwrap());
+    let threads: Vec<_> = (0..16)
+        .map(|t| {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                for r in 0..20 {
+                    m.state.append("acme", "a", &ns(&["race", "x"]), json!({"t": t, "r": r}), &Put::default()).expect("append must not conflict");
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let l = m.state.list("acme", "a", &ns(&["race", "x"]), None, 1000, false).unwrap();
+    assert_eq!(l.len(), 16 * 20);
+    drop(m);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -132,7 +132,7 @@ fn app(d: &Path) -> Arc<App> {
         runtime: RT,
         views: vec![],
         randomizers: vec![],
-        programs: Some(ProgramsConfig { unix: None, lock_timeout: None, grants }),
+        programs: Some(ProgramsConfig { unix: None, lock_timeout: None, grants, ..Default::default() }),
     };
     let dli = Dli::open(&cfg).unwrap();
     let mem = Arc::new(Memory::open(Config::new(d.join("mem"), oliviadb_testkit::key("master-w"))).unwrap());

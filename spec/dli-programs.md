@@ -114,11 +114,25 @@ when the connection to the server ended.
 
 ### 2.2 C ABI version 16 (additive)
 
-`oliviadb_abi_version()` returns 16. Every function of version 15 keeps its behaviour.
+Version 16 added the following entry point without changing the functions of version 15.
 
 | function | does |
 |---|---|
 | `oliviadb_call_layout(prog, pcb, json, len, variant)` | a call site's layout (section 3.5): the layout of the I/O area of the program's next call through database PCB `pcb` (1: the PSB's first database PCB), JSON as `schema.md` 4.1 with its `source` (`kind`, `name`, `text`); `variant` the REDEFINES variant the writes record (-1: none). Returns the layout's local number, or -1 with `oliviadb_last_error()`; in client mode `OLIVIADB_LOST` when the connection ended |
+
+### 2.3 C ABI version 17 (additive)
+
+`oliviadb_abi_version()` returns 17. Earlier entry points keep their behaviour.
+`oliviadb_call_group` runs an ordered database-call group in client mode (section 3.7).
+It returns the number of member results, each with its own status, I/O area and optional
+PCB mask, or a negative group-level error. Ordinary DL/I entry points do not group calls.
+
+### 2.4 C ABI version 19 (additive)
+
+`oliviadb_abi_version()` returns 19. Earlier entry points keep their behaviour.
+`oliviadb_call_reads` runs independent retrievals through distinct database PCBs in one
+request in client mode (section 3.8). It returns the number of member results, each with its own
+status, I/O area and PCB mask, or a negative request-level error.
 
 ## 3. The DL/I frames of the native protocol
 
@@ -142,7 +156,7 @@ request, one answer.
 | `0x38 DLI_MEMBERS` | server → client | `members: varint count, (kind: u8 (0 DBD, 1 PSB), name: str, hash: u64, source: lp)*`: every member, its source hash and its source |
 | `0x39 DLI_LAYOUT` | client → server | `program: u32`; `pcb: u16` (1 the PSB's first database PCB); `variant: i32` (-1 none); `layout: lp` (UTF-8 JSON, `schema.md` 4.1, with its `source`): a call site's layout, section 3.5 |
 | `0x3A DLI_LAYOUT_NUMBER` | server → client | `number: u32`: the layout's local number in the registry of the PCB's database |
-| `0x3B DLI_CALL_AHEAD` | client → server | the DLI_CALL fields, then `served: u16` (how many results of the program's last read-ahead the program was given; `0xFFFF` all, or none outstanding) and `ahead: u16` (the most calls to run ahead of this one, section 3.6; 0 none) |
+| `0x3B DLI_CALL_AHEAD` | client → server | the DLI_CALL fields, then `served: u16` (how many results of the program's last read-ahead the program was given; `0xFFFF` all, or none outstanding) and `ahead: u16` (the most calls to run ahead of this one, section 3.6; 0 none), then, when `dli_pattern` was negotiated, optionally a call pattern (section 3.6, Patterns) |
 | `0x3C DLI_RESULTS` | server → client | `result: lp` (the call's DLI_RESULT body); `ahead: varint count, lp*` (the results run ahead, each a DLI_RESULT body) |
 | `0x3D DLI_SETTLE` | client → server | `program: u32`; `served: u16` (as in DLI_CALL_AHEAD); answered with DLI_DONE |
 | `0x3E DLI_WATCH` | client → server | empty: this connection is the control connection of its HELLO's `dli_session`; the stream stays open, and the server sends DLI_TAKE_BACK frames on it (section 3.6) |
@@ -224,15 +238,29 @@ to the program's next identical calls without asking.
 
 Negotiation. HELLO's option `dli_read_ahead` (a number, the most calls the client wants run
 ahead; `0` or absent: none) asks for it; a server that runs calls ahead answers READY with
-`dli_read_ahead` set to the most it runs (64 here). Without it in READY the client uses
-DLI_CALL only. The library asks for 64 unless `OLIVIADB_DLI_READ_AHEAD` or the connect option
+`dli_read_ahead` set to the most it runs (1024 here). Without it in READY the client uses
+DLI_CALL only. The library asks for 1024 unless `OLIVIADB_DLI_READ_AHEAD` or the connect option
 `read_ahead` says otherwise (0: off).
 
 The server. For DLI_CALL_AHEAD it first settles the program's last read-ahead (below), then
 runs the call as DLI_CALL does. When the call is GN or GNP on a database PCB, carries no
 commit point's sequence number, ended with status blank, GA or GK and `ahead` is above 0, it
 runs the same call again, each time with the PCB mask the one before left, up to `ahead` times
-(at most 64) and while the answer stays within half of `max_frame`. It stops after a result
+(at most 1024) and while the answer stays within half of `max_frame`. When the call is a GU on a database PCB that ended with status blank, GA or GK
+and `ahead` is above 0, the calls run ahead are not the GU again but unqualified GNPs (no SSAs),
+each under the parent the GU established: a program that reads a segment and then its dependents
+(a dossier: a database record) is given the GU and those GNPs in one reply. The rules below, for
+stopping and for isolation, apply to those GNPs as to a GN's. These GNPs stop also when the
+results already carry the server's record limit (`programs.record_prefetch_bytes`, section 4:
+256 KiB unless set; 0 runs none), and none are run when the PCB is sensitive to one segment type
+only (there is nothing below the segment). The library asks for them only after it has seen the
+program make a GU and then, at once, an unqualified GNP on the same PCB (kept per PCB), and
+`record_prefetch=0` (`OLIVIADB_DLI_RECORD_PREFETCH=0`) never asks; a read-ahead after a GU that
+gave no result switches that off for the PCB until the pattern is seen again. How many it asks for
+follows section 3.6's window, below, with its own window for each PCB: 32 first. A GNP of the
+program that does not match the next result (it has SSAs, or another PCB or function) ends the
+read-ahead as for a GN. The server puts the program back to where it was after the last result
+the client reports as given (`served`), exactly as for GN. It stops after a result
 with GB or GE (that result is sent), and before any other outcome: another status, an abnormal
 end, a call that sets statuses in other PCBs, a call that writes the I/O area beyond the bytes
 it returns, or a lock it cannot get at once. Such a call is not sent and leaves nothing behind.
@@ -266,6 +294,32 @@ has not reached. So:
   change it, or have it uncommitted, before then, and each result is what the program's own call
   would return when it makes it.
 
+Patterns. Calls that do not repeat unchanged (a GU of a customer, GNPs of the ACCT type, then
+GNPs of the TXN type) are run ahead when the client sends their shape. HELLO's option
+`dli_pattern=1` asks for it (with `dli_read_ahead`); a server that runs patterns answers READY
+with `dli_pattern=1` (`programs.pattern_bytes`, section 4, is not 0). A DLI_CALL_AHEAD may then
+end, after `ahead`, with `new: u8` (1 when the pattern differs from the last one the client
+sent for this PCB) and the pattern as a length-prefixed string: `cycle: u8`, `steps: varint`
+(1 to 64), and for each step `repeat: u8` (for 1, then `times: varint`, the most calls of the run, 0 for no bound), the function (4 bytes), the I/O area length (varint),
+the number of SSAs (varint, at most 15) and each SSA (length-prefixed); at most 16 KiB of SSAs.
+Step 0 is the call of the request itself. After a call that ended with blank, GA or GK the server
+runs the steps that follow, up to `ahead` calls and `programs.pattern_bytes` bytes, each call
+with its own I/O area length and SSAs, under every rule of this section (isolation, stopping,
+settling by `served`). Which step is next is the same function on both sides: after step `j`
+with a result that returned a segment (blank, GA, GK) it is `j` again when the step `repeats` and fewer than `times` of its calls (0: any number) have been made in the run,
+else `j + 1`; after GE it is `j + 1`; after GB or any other status there is none; after the last
+step it is step 0 when the pattern cycles, else there is none. Only GU, GN and GNP steps are
+run: a pattern with any other function is run not at all. The client gives a result to the program
+only when its call is the step the result belongs to, with the same SSAs and I/O area length and
+the mask the last result left; else the read-ahead ends as for a GN. The client learns a pattern
+from the retrieval calls of one PCB: a run of identical calls is one step that repeats, with `times` the most calls seen in a run of it (a pattern is not run further than the program was seen to walk); a call
+that begins a new run with the shape of the first run's call (function, I/O area length, each
+SSA's length and first eight bytes) ends the repetition, which is the pattern (cycling when
+that call is the first byte for byte); a call that is not a GU, GN or GNP, or is on another PCB,
+discards the repetition in progress. A pattern read-ahead the program was not given in full
+shrinks the window; one it was given none of three times is forgotten. `pattern=0`
+(`OLIVIADB_DLI_PATTERN=0`) never sends one.
+
 The server runs calls ahead only for a program whose session has a control connection of the
 same caller: the client opens a second connection with the same `dli_session`, sends DLI_WATCH
 and keeps a thread reading it. When the control connection ends, nothing more is run ahead for
@@ -282,16 +336,175 @@ any update, a commit point, a backout, a call-site layout, INQY) ends the read-a
 server learns how many results were given in that call's DLI_CALL_AHEAD `served`, or, for
 DLI_END, DLI_LAYOUT and an INQY through the AIB, in a DLI_SETTLE sent first. A read-ahead whose
 results were all given needs no settling. A read-ahead taken back gives no more results; the
-program's next call goes to the server and settles it with the number the client answered. The library asks for few calls first (4) and doubles
-the number each time the program takes every result, halving it when it leaves some.
+program's next call goes to the server and settles it with the number the client answered. The window, the number of calls the library asks the server to run ahead (`ahead`), is kept
+for each PCB, one for a walk (GN, GNP, GHN, GHNP) and one for the record after a GU. A window of
+a walk starts at 4. It doubles, up to the 1024 the server runs, when the program was given every
+result of a read-ahead that the server ended by its own limit (not at the data's end, GB or GE);
+after the program stopped early that needs a streak of such read-aheads that doubles each time
+(up to 8 in a row) and halves each time a larger window was then used in full. When the program
+leaves results unused (any other call, or the end of the program, while some are not given), the
+window becomes the calls the walk made after its first call (at least 1), so a program that reads
+short walks over-fetches about one result a walk and one that sweeps reaches the full window in
+about ten requests. A read-ahead the program was given in full that ended with the data leaves the
+window as it is.
 
 Settling. The server keeps, for the program's last read-ahead, where the program was before
 each result: the PCB's position and its positional locks as the program's own calls would have
 left them. When told that `n` results were given, it puts the program back to where it was
 after the `n`th (its later locks go) and counts those `n` calls in its call statistics; the
 others are not counted. A read-ahead taken back is settled with the number the client gave in
-its DLI_TAKE_BACK, whatever a later `served` says. Any request of the program other than DLI_CALL_AHEAD and DLI_SETTLE
-settles it as all given.
+its DLI_TAKE_BACK, whatever a later `served` says. Any request of the program other than
+DLI_CALL_AHEAD, DLI_SETTLE and DLI_CALL_GROUP settles it as all given.
+
+Hold walks. A GHN or GHNP on a database PCB is run ahead as a GN or GNP is, the same call again
+with `ahead` results at most, but each call takes its record's hold lock (the lock a get hold call
+takes: IMS 15 Application Programming APIs, "GHN call"; the record stays locked for update until
+the program moves to another record without changing it). Those hold locks are the read-ahead's
+too: another program's request for such a record, one the program has not been given, is
+answered by taking the read-ahead back exactly as for a share lock (above), so no other program
+waits for a record the program has not reached. The IBM pages leave open whether locks may be taken
+before the call that returns the record is made; the rule above is what makes the answer the same
+as without it: the program never holds, nor makes anybody wait for, more than its own calls
+would. A read-ahead the program has been given part of keeps its locks beyond the results given
+until the program's next request settles it, or the sync point, program end or refusal ends it
+(all of them go with the program's other locks).
+
+A read-ahead across a REPL. A program that updates what it reads makes a REPL after each
+GHN. A DLI_CALL_AHEAD whose function is REPL, on the PCB of a hold walk that has a read-ahead
+(it is not taken back), whose database is a physical one, and whose `ahead` is `0xFFFF`, asks the
+server to carry the read-ahead on: it puts the program where the first `served` results leave it,
+runs the REPL there (the REPL's status is its own: the REPL is not deferred, and an exclusive lock
+for the replaced segment is taken as without read-ahead), and then puts the program back where
+the whole read-ahead leaves it, with the locks of the results beyond `served` still held. A
+REPL changes the data of the one segment, not the sequence after it (Application Programming
+APIs, IMS 15.4, "REPL call", https://www.ibm.com/docs/en/SSEPH2_15.4.0/pdf/IMS_15.4_Application_Programming_APIs.pdf:
+a REPL must be preceded by a get hold call (GHU, GHN or GHNP), and uses only unqualified SSAs;
+the status codes of a REPL of a changed key are the REPL's own. The manual text on a changed
+sequence field was read from search excerpts of that PDF, not the page itself, and the pages
+say nothing of what a REPL does to a secondary index entry or a logical path, which is why only
+physical databases are carried across), so the results beyond are what the program's own calls would return. The answer
+is DLI_RESULTS with the REPL's result, no results ahead, and one more byte after them: 1 when the
+read-ahead was kept, 0 when it was settled at `served` instead (the PCB is not a hold walk, the
+read-ahead was taken back, or the database is a logical view or secondary index). The client
+may then go on giving its results only when that byte is 1 and the REPL's status was blank; a
+take-back that arrives while the REPL runs is answered at once by the client and settles the
+read-ahead at the count it gives when the REPL has ended. A DLET or an ISRT is never carried
+across (a deleted segment's dependents and an inserted segment are part of the sequence ahead);
+neither is a REPL with `ahead` below `0xFFFF`: they settle the read-ahead first, as every call.
+
+A REPL cannot ride the next GHN in one request without deferring it: the program is answered the
+REPL's own status before it makes the GHN, so a request that carries both must not run the GHN
+unless the REPL answered blank, which is the group of 3.7 and which the library sends only for
+`defer_repl`. With a read-ahead the GHN needs no request at all, and the group would save a
+round trip only on the one GHN per read-ahead that is not already read.
+
+### 3.7 Ordered database-call groups
+
+A synchronous DL/I call still completes with its own status before the application makes
+another call. An application can opt in to an ordered group when it already knows the next
+call's inputs and will make that call **only after blank status**, with no intervening
+processing that affects either call. The group is an OliviaDB transport operation, not a new
+IMS call. HELLO asks with `dli_call_group=1` (or `2`, below); READY echoes it if supported. Without that
+option in READY the client must use individual calls or report lack of support before
+sending anything.
+
+`0x41 DLI_CALL_GROUP` (client to server) carries `program: u32`, `pcb: u16`,
+`served: u16` (as in section 3.6), `mask: lp`, and a varint count followed by that many
+members. Each member is `function: 4 bytes` in the program's encoding, then a varint area
+count (1–64) and the areas, each `lp` (I/O area first, then SSAs). The group uses one database
+PCB throughout (not the I/O PCB or GSAM), and contains either 1–4096 ISRTs, or two calls:
+REPL or DLET followed by GHU, GHN or GHNP. Inputs are independent; the client supplies them
+all, not references to an earlier member's output. No sync point is part of the group.
+The request fits in `max_frame`. Before running any member the server validates the
+envelope and also requires
+`16 + sum(32 + PCB mask size + member I/O area size) <= floor(max_frame/2)`.
+Clients may use smaller groups.
+
+The server claims the program for the group, settles ordinary read-ahead using `served`,
+and runs each member with the ordinary call engine, using the mask left by the preceding
+call. It does not hold a system-wide lock across calls. It stops at the first nonblank
+status, abnormal end or server refusal; later calls do not run. `0x42 DLI_GROUP_RESULT`
+(server to client) carries a varint count followed by that many length-prefixed
+DLI_RESULT bodies in order, including the stopping result. A member refused by the
+server has return code −1 and error text. A normally answered group never defers a
+status to another call. Earlier writes are not rolled back merely because a later
+call returned a nonblank status. They remain subject to the program's ordinary commit,
+backout and abnormal-end rules. A connection loss does not license a retry of the
+group; the program on that connection ends abnormally as in section 3.4.
+
+For an update loop, get the first held segment normally. After computing its replacement,
+send REPL and the next GHN in one group. The result includes both outcomes; the next GHN
+does not run if REPL fails. Use a single mutation where the program must make a commit
+point, inspect additional feedback, compute the next SSA from the mutation's result, or
+do other intervening work. DLET follows the same transport rule; the next retrieval
+starts at the position left by the actual delete. For load, group the prepared ISRTs
+between the application's existing commit points, preserving order (including parent
+before dependent) and stopping at the first nonblank status. ISRTs are ordinary calls,
+with no bypass of load-mode rules, exits, validation or locking.
+
+Isolation and hold. IMS's [GU/GHU call](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.apr/ims_gughucall.htm)
+and [GN/GHN call](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.apr/ims_gnghncall.htm)
+describe keeping the hold across other processing and the limits on intervening calls on
+the same PCB. [REPL](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.apr/ims_replcall.htm)
+requires a preceding get hold and describes release of an unchanged segment's lock on
+moving to another database record. [DLET](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.apr/ims_dletcall.htm)
+requires a get hold and removes the held segment and its physical dependents.
+[Locking to provide program isolation](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.dag/ims_lockprogisolation.htm)
+and [processing options](https://www.ibm.com/docs/en/SSEPH2_15.5.0/com.ibm.ims155.doc.apg/ims_processingoptions.htm)
+distinguish positioning locks from update locks held to commit. A group does not replace
+get-hold locks with read locks, lock any future record early, or preserve prefetched bytes
+across a mutation. It acquires and releases exactly the locks of its executed calls.
+
+#### A group that ends with a commit point
+
+An update program's usual pair is a replacement and the sync point that follows it. A client
+that wants both in one trip asks with `dli_call_group=2` (READY echoes `2` if supported; `1`
+alone is the group of this section without the frames below). The frames are
+`0x43 DLI_CALL_GROUP_SYNC` (client to server) and `0x44 DLI_GROUP_SYNC_RESULT` (server to client).
+
+DLI_CALL_GROUP_SYNC has the body of DLI_CALL_GROUP followed by `seq: u64`, the commit point's
+sequence number (section 3.4, never 0). The group is either 1 to 4096 ISRTs, or one REPL, or one
+DLET, on one database PCB. The server runs the members as for DLI_CALL_GROUP and stops at the
+first nonblank status, abnormal end or refusal. When every member ran and returned blank, it
+then makes the program's commit point exactly as DLI_END with `how` 2 and the same `seq` does
+(the log is durable before the answer is sent, the program's locks are released, its positions
+are as that commit point leaves them), and answers `committed: 1`. Otherwise it makes no commit
+point and answers `committed: 0`, the program's unit of work as it stands, and the program
+decides (its next call may back out or make a commit point). DLI_GROUP_SYNC_RESULT is the body of
+DLI_GROUP_RESULT followed by `committed: u8`. A commit point that fails answers with the error
+frame DLI_END's failure would. The program's own calls produce the same statuses, results and
+log as the separate calls would: the group only sends them together. A connection loss during
+the request is as one during a commit point (section 3.4): the client asks DLI_OUTCOME with
+`seq`, and never repeats the group.
+
+### 3.8 Independent reads over distinct database PCBs
+
+A program that has several database PCBs (one PSB, several views of one or more databases)
+often issues a retrieval on each one before it looks at any answer: a GU on the customer
+PCB and a GU on the rate PCB, say. Each such call is a round trip. The frames below send them
+in one request. The client asks with `dli_call_reads=1` in HELLO; READY echoes it if supported.
+Without it in READY the client uses individual calls.
+
+`0x45 DLI_CALL_READS` (client to server) carries `program: u32`, `served: u16` (as in section
+3.6), and a varint count (2 to 64) followed by that many members. Each member is
+`pcb: u16`, `function: 4 bytes` in the program's encoding, `mask: lp` (the PCB's mask as the
+client holds it, as in DLI_CALL) and a varint area count (0 to 64) with the areas, each `lp`
+(I/O area first, then SSAs). Every member's function is GU, GN or GNP, and every `pcb` is a
+different full-function database PCB (not the I/O PCB, not GSAM). The members are independent:
+the client supplies every input before it sees any answer. Get-hold calls are not members; a hold
+takes locks that a program's later update depends on, and it is made with the ordinary call.
+
+The server claims the program, settles ordinary read-ahead using `served`, and runs the members
+in order, each as the ordinary DLI_CALL of that PCB would run, with no read-ahead. The result is
+exactly the one the program gets by issuing the same calls one after the other in member order:
+the statuses, the positions, the locks taken and the waits are those of the separate calls. A
+member's nonblank status (GE, GB, GA and the like) does not stop the others, because the PCBs
+share no position; an abnormal end of the program or a server refusal does stop them, and is the
+last result, as in section 3.7. `0x46 DLI_READS_RESULT` (server to client) carries a varint count
+followed by that many length-prefixed DLI_RESULT bodies in member order, including the stopping
+result. The reply budget is the one of section 3.7 (`16 + sum(32 + mask size + I/O area size) <=
+floor(max_frame/2)`). A connection loss is as in section 3.4: the retrievals changed no data, but
+the positions of the PCBs are unknown to the client, and the program ends abnormally as there.
 
 ## 4. Server configuration
 
@@ -303,6 +516,12 @@ The `dli` section of the server (`docs/network-api.md`, "DL/I databases") gains:
                      "grants": {"batch-cobol": ["PARTPSB", "PAYPSB"], "parts-api": ["PARTPSB"]}},
         "views": {"parts-agent": "dli/PARTVIEW.psb"}}
 ```
+
+`programs.record_prefetch_bytes` (optional, 262144 unless set; 0: none) is the most bytes the
+results run ahead of a GU carry (section 3.6).
+
+`programs.pattern_bytes` (optional, 262144 unless set; 0: none, and `dli_pattern` is not offered) is
+the most bytes the results run ahead of a client's call pattern carry (section 3.6, Patterns).
 
 `programs` turns the DL/I frames on (on the native listener and, with `unix`, on that socket);
 `grants` names, per principal, the PSBs it may schedule (a principal not named schedules
@@ -340,6 +559,11 @@ then visited in another order than IMS visits them, the data are the same.
 * The read-only view during writes: a reader sees a unit of work whole or not at all.
 * Call-site layouts (section 3.5), in process and in client mode with the same outcome: the
   number, the version headers of the writes, the source text by its digest, the refusals.
+* Independent reads (section 3.8): the results equal those of the same calls issued one by one
+  in member order, statuses and positions included (a member that returns GE or GB does not stop
+  the others; a later GN on each PCB continues from its position); refusals before anything runs
+  of a repeated PCB, a hold call, an update call, the I/O PCB, a GSAM PCB, fewer than two or
+  more than 64 members; no support without the READY option.
 * Read-ahead (section 3.6): results in hierarchic sequence (GB, GE last); settling part of
   a read-ahead puts the position and locks back; another program's update or uncommitted
   insert stops it, and the program then reads the committed data; another program's update of a

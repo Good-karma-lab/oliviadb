@@ -109,7 +109,11 @@ header `Authorization: Token <key>` (or an OAuth bearer token), and it lists and
 A request whose `Origin` header does not name the server is refused (403), so browsers on other
 sites cannot reach it.
 
-**On one machine.** A client that starts its MCP servers as processes runs `oliviadb-mcp`:
+**On one machine.** A client that starts its MCP servers as processes runs `oliviadb-mcp`. It is in
+every release archive beside `oliviadb-server` (built without the [built-in models](models.md):
+`--models` there answers that the build has no `models` feature), and in the container image
+(with them, at `/usr/local/bin/oliviadb-mcp`; the weights are mounted as for the server).
+From source: `cargo build --release -p oliviadb-mcp` (add `--features models` for `--models`).
 
 ```text
 oliviadb-mcp --dir DIR --tenant T --principal P [--teams a,b] [--profiles read,memory,admin] [--models] [--no-rerank]
@@ -161,9 +165,16 @@ arguments, rights and results are the same.
 * Results carry what those revisions define: `resultType`, `ttlMs` and `cacheScope` are
   left out. `server/discover` and `subscriptions/listen` do not exist there (-32601); watches are
   read with `resources/read` as over HTTP in 2026-07-28.
-* A multi round-trip request (`resultType: input_required`) does not exist before 2026-07-28:
-  `memory_erase_subject`, which needs the operator's confirmation, answers a tool error that says so.
-  Erase with a client of 2026-07-28 or over REST.
+* A multi round-trip request (`resultType: input_required`) does not exist before 2026-07-28,
+  and a client of those revisions may not offer elicitation. `memory_erase_subject`, which needs
+  another admin's confirmation, is carried by its arguments instead, as the REST route is
+  (202 and a `request_state`): the first call erases nothing and answers a normal result whose
+  `structuredContent` is `{"status": "confirmation_required", "request_state": "...",
+  "confirm_with": "<URL>", "message": "..."}`. Another principal with the admin profile confirms
+  at `confirm_with` (`GET /v1/admin/confirmations/<id>`, as for REST); then the same call with the
+  same `entity`, `request_state` and `confirm: true` erases (once: a repeat is a tool error, and so
+  is a call before the confirmation or with `request_state` but without `confirm: true`). Any
+  other tool that needs a round trip answers a tool error that says so.
 
 Sources: modelcontextprotocol.io/specification/2025-06-18 and /2025-11-25, `basic/lifecycle`
 (Initialization, Version Negotiation) and `basic/transports` (Streamable HTTP: Sending
@@ -238,7 +249,7 @@ details; remember decisions with `memory_remember`.* The three retrieval tools a
 | memory | `memory_watch_delete` (a watch of yours, by URI) | destructive |
 | read | `memory_watch_list` (your watches, with the time left) | read-only, idempotent |
 | read | `state_get`, `state_list`, `state_namespaces`, `state_search` (agent state: one document; a namespace in key order; namespaces under a prefix; filter and ranked search; the three lists answer `next`, an opaque cursor, to pass back as `after`) | read-only, idempotent |
-| memory | `state_put` (a JSON document under a namespace and key; TTL, `expected_version`, `index`, `vector`, `visibility`), `state_append` (a fresh key above every key of the namespace), `state_update` (operations applied atomically) | not destructive |
+| memory | `swarm_claim`, `swarm_heartbeat`, `swarm_release` (task claims of a swarm: one lease holder per task, an epoch that grows at each new holder, [docs/agent-memory.md](agent-memory.md#task-claims)), `state_put` (a JSON document under a namespace and key; TTL, `expected_version`, `index`, `vector`, `visibility`), `state_append` (a fresh key above every key of the namespace), `state_update` (operations applied atomically) | not destructive |
 | memory | `state_delete` (one document, or every document under a namespace with `prefix`) | destructive |
 | admin | `memory_export_subject` | read-only |
 | admin | `memory_erase_subject` (needs out-of-band confirmation; `purge`: then the recall index's purge) | destructive |
@@ -259,6 +270,9 @@ completion offers only catalogue names (path types), never values.
   and, for a claim or a digest, its `facts` (`id`, `entity`, `attr`, `value`, `scope`), so a
   client that shows only the structured result sees the memory. `memory_expand` of a digest
   returns every fact it stands for, each with its id.
+  An item's `tokens` is what its line adds to the prompt; the pack's `tokens` is the count of its
+  whole `text`, never above the budget, and the items' numbers add up to it (to the rounding of
+  each line).
 * **Ids are strings.** Fact, episode and node ids and `wts` are 64-bit integers; above 2^53 they
   are decimal strings in the structured result and in the text form (a JSON number would be
   rounded by a JavaScript client and name another record). Send ids back as strings; numbers are
@@ -526,8 +540,8 @@ properties of RDF and Wikidata.
 <!-- test: guide-memory/09-many.sh -->
 ```sh
 . ./memory.env
-post() { curl -fsS -H "Authorization: Token $OLIVIADB_KEY" -H 'Content-Type: application/json' "$OLIVIADB_URL$1" -d "$2"; }
-post /v1/memory/attributes '{"attr": "spoken language", "cardinality": "many"}'
+# The declaration is the administrator's: the key with the memory and admin profiles (dpo.key).
+KEY=$(cat dpo.key) post /v1/memory/attributes '{"attr": "spoken language", "cardinality": "many"}'
 for l in French German Spanish; do
   post /v1/memory/facts "{\"entity\": \"Quill Team\", \"attr\": \"spoken language\", \"value\": \"$l\", \"evidence\": \"docs example\", \"visibility\": \"tenant\"}" > /dev/null
 done
@@ -654,7 +668,9 @@ answers as missing). `resources/list` lists the same URIs.
   filtered (row predicates, attribute visibility) and masked (values, personal-data
   class) by the same policy.
 * Untrusted episode text flagged by the injection guard is withheld from recall and from
-  path reads, shown only through `memory_expand` with a warning. The guard is one of the
+  path reads, shown only through `memory_expand` with a warning. A pack lists such items
+  last, with `"withheld": true`, and the answer of the `memory_remember` that wrote the text has
+  `"flagged": true` and says so in its text, so its author knows. The guard is one of the
   built-in [models](models.md) and is **off by default**: without it nothing is ever flagged, so
   no episode text has been checked. The server then says so: a recall pack carries a notice
   above its episodes, the structured items of episodes have `"trust": "unchecked"`,
@@ -681,7 +697,9 @@ checksum), plus a check that the validator rejects a malformed result.
 revision at `POST /mcp`, behind the network API's authentication (API keys or OAuth
 bearer tokens: the caller's identity and profiles, as for the REST routes). The
 revision has no sessions: every request is a session of the caller over the shared core,
-answered with one JSON object. The transport's rules are enforced: `MCP-Protocol-Version`
+answered with one JSON object. Send one message per POST: a batch array gets 400
+`Invalid Request` (-32600), whereas malformed JSON gets 400 `Parse error` (-32700).
+The transport's rules are enforced: `MCP-Protocol-Version`
 and `Mcp-Method` on every request and `Mcp-Name` on `tools/call`, `resources/read` and
 `prompts/get`, each equal to the body (the `=?base64?...?=` form decoded), else 400 with
 `HeaderMismatch` (-32020); another version 400 (-32022, listing the supported ones); an

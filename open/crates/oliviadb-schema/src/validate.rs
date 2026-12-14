@@ -18,6 +18,9 @@ struct V<'a> {
     out: Vec<Problem>,
 }
 
+/// The node types one aggregate holds (`oliviadb_core::schema::Schema::new` refuses 255).
+const MAX_NODE_TYPES: usize = 254;
+
 impl V<'_> {
     fn bad(&mut self, at: impl Into<String>, msg: impl Into<String>) {
         self.out.push(Problem { at: at.into(), msg: msg.into() });
@@ -47,7 +50,22 @@ impl V<'_> {
         self.sc.node(&full).is_some()
     }
 
+    /// The checks of one node type and, below it, of its child types. The checks of one type are
+    /// in `node_checks`, so that the frames of the recursion stay small (a debug build gives the
+    /// checks a large frame; an aggregate nests up to 254 deep, issue 136).
     fn node(&mut self, agg: &str, path: &str, n: &NodeType, names: &mut HashSet<String>, codes: &mut HashSet<u16>) {
+        let at = self.node_checks(agg, path, n, names, codes);
+        let mut cn = HashSet::new();
+        for c in &n.children {
+            if !cn.insert(c.name.as_str()) {
+                self.bad(&at, format!("{}: two child types named {}", n.name, c.name));
+            }
+            self.node(agg, &format!("{path}/{}", c.name), c, names, codes);
+        }
+    }
+
+    #[inline(never)]
+    fn node_checks(&mut self, agg: &str, path: &str, n: &NodeType, names: &mut HashSet<String>, codes: &mut HashSet<u16>) -> String {
         let at = format!("node/{path}");
         if !names.insert(n.name.clone()) {
             self.bad(&at, format!("{agg}: two node types named {}", n.name));
@@ -76,9 +94,17 @@ impl V<'_> {
             if !Self::key_type_ok(&k.ty) {
                 self.bad(&at, format!("{}: key part {} cannot be a ref", n.name, k.name));
             }
+            if matches!(k.ty, Type::String { len: 0, .. } | Type::Bytes(0)) {
+                self.bad(&at, format!("{}.{}: a fixed width of 0 holds nothing", n.name, k.name));
+            }
         }
         let mut nums = HashSet::new();
         let mut fnames = HashSet::new();
+        for k in &n.key {
+            if n.all_fields().any(|f| f.name == k.name && f.optional) {
+                self.bad(&at, format!("{}: key part {} cannot be an optional field", n.name, k.name));
+            }
+        }
         for f in n.all_fields() {
             let fat = format!("field/{path}/{}", f.name);
             if f.number == 0 {
@@ -95,16 +121,56 @@ impl V<'_> {
             {
                 self.bad(&fat, format!("{}.{}: ref {target} names no node type", n.name, f.name));
             }
+            if f.optional && f.backfill.is_some() {
+                self.bad(
+                    &fat,
+                    format!("{}.{}: backfill is for a field that was optional and is required now; an optional field has no backfill", n.name, f.name),
+                );
+            }
+            if f.backfill.is_some() && matches!(f.ty, Type::Text | Type::Ref { .. }) {
+                self.bad(
+                    &fat,
+                    format!(
+                        "{}.{}: backfill: text and ref values are stored after the fixed area and take no backfill (set a value with oliviadb migrate first)",
+                        n.name, f.name
+                    ),
+                );
+            } else if let Some(b) = &f.backfill
+                && let Err(e) = crate::codec::backfill_value(&f.ty, b)
+            {
+                self.bad(&fat, format!("{}.{}: backfill {b:?}: {e}", n.name, f.name));
+            }
+            if matches!(f.ty, Type::String { len: 0, .. } | Type::Bytes(0)) {
+                self.bad(&fat, format!("{}.{}: a fixed width of 0 holds nothing", n.name, f.name));
+            }
             if let Type::Enum(v) = &f.ty {
                 let mut seen = HashSet::new();
+                let mut stored: Vec<(&str, &str)> = vec![];
                 for m in v {
                     if !seen.insert(m.name.as_str()) {
                         self.bad(&fat, format!("{}.{}: enum member {} twice", n.name, f.name, m.name));
                     }
+                    // Two members with one stored value cannot be told apart when read back
+                    // (spec/schema.md 4.1: the value is what is stored; issue 124).
+                    if let Some((first, _)) = stored.iter().find(|(_, val)| *val == m.value.as_str()) {
+                        self.bad(&fat, format!("{}.{}: enum stored value {:?} twice ({first}, {})", n.name, f.name, m.value, m.name));
+                    }
+                    stored.push((m.name.as_str(), m.value.as_str()));
                 }
             }
         }
+        for f in n.variants.iter().flat_map(|v| v.cases.iter().flat_map(|c| c.fields.iter())) {
+            if f.optional || f.backfill.is_some() {
+                self.bad(
+                    format!("field/{path}/{}", f.name),
+                    format!("{}.{}: a field of a variant case is required (optional and backfill are for the type's own fields)", n.name, f.name),
+                );
+            }
+        }
         for v in &n.variants {
+            if n.fields.iter().any(|f| f.number == v.discriminator && (f.optional || f.backfill.is_some())) {
+                self.bad(&at, format!("{}: the discriminator field {} is required", n.name, v.discriminator));
+            }
             if !n.fields.iter().any(|f| f.number == v.discriminator) {
                 self.bad(&at, format!("{}: variant on field number {}, which is not a field of the type", n.name, v.discriminator));
             }
@@ -115,7 +181,8 @@ impl V<'_> {
                 }
                 for x in &c.values {
                     if !seen.insert(x.as_str()) {
-                        self.bad(&at, format!("{}: discriminator value {x:?} in two cases", n.name));
+                        // At the case that repeats the value, not at the type.
+                        self.bad(format!("case/{path}/{x}"), format!("{}: discriminator value {x:?} in two cases", n.name));
                     }
                 }
             }
@@ -137,16 +204,12 @@ impl V<'_> {
                     self.bad(&at, format!("{}: listing index include ({f}): no such field", n.name));
                 } else if !seen.insert(f.as_str()) {
                     self.bad(&at, format!("{}: listing index include ({f}) twice", n.name));
+                } else if n.field(f).is_some_and(|x| x.optional) {
+                    self.bad(&at, format!("{}: listing index include ({f}): optional fields are not carried by a listing index (spec/schema.md 9)", n.name));
                 }
             }
         }
-        let mut cn = HashSet::new();
-        for c in &n.children {
-            if !cn.insert(c.name.as_str()) {
-                self.bad(&at, format!("{}: two child types named {}", n.name, c.name));
-            }
-            self.node(agg, &format!("{path}/{}", c.name), c, names, codes);
-        }
+        at
     }
 
     fn aggregate(&mut self, a: &Aggregate) {
@@ -154,6 +217,11 @@ impl V<'_> {
         let mut names = HashSet::new();
         let mut codes = HashSet::new();
         self.node(&a.name, &a.name, &a.root, &mut names, &mut codes);
+        // The limit the server applies when it opens the aggregate (`Schema::new`: fewer than
+        // 255 types), said here, with the aggregate and the count (issue 137).
+        if names.len() > MAX_NODE_TYPES {
+            self.bad(&at, format!("{}: {} node types, at most {MAX_NODE_TYPES} in one aggregate (docs/limits.md)", a.name, names.len()));
+        }
         let key_part = |k: &str| a.root.key.iter().any(|p| p.name == k);
         if let Some(p) = &a.placement {
             if p.on.is_empty() || p.buckets == 0 {
@@ -181,6 +249,16 @@ impl V<'_> {
             && !a.root.has_name(s)
         {
             self.bad(&at, format!("{}: subject {s} is not a key part or field of the root", a.name));
+        }
+        // The subject's key is named by the root key (spec/schema.md 3, `subject`; the server
+        // keeps one key per root key): a root key of several parts has no one subject.
+        if a.subject.is_some() && a.root.key.len() > 1 {
+            self.bad(&at, format!("{}: subject needs a root key of one part, this one has {}", a.name, a.root.key.len()));
+        }
+        if let Some(h) = &a.history
+            && duration_ms(h) == Some(0)
+        {
+            self.bad(&at, format!("{}: history {h:?} keeps nothing: use a duration above zero", a.name));
         }
     }
 
@@ -212,6 +290,7 @@ impl V<'_> {
                     self.bad(&at, format!("{}: indexed twice", p.field));
                 }
                 match n.field(&p.field) {
+                    Some(f) if f.optional => self.bad(&at, format!("{}: optional; an index part must be required (spec/schema.md 3)", f.name)),
                     Some(f) if matches!(f.ty, Type::String { .. } | Type::Text) => {
                         if f.pii.is_some() && !v.pii.contains(&f.name) {
                             self.bad(&at, format!("{}: personal data; add pii to this index part to allow embedding", f.name));
@@ -235,6 +314,9 @@ impl V<'_> {
         for p in &i.parts {
             if !sub.iter().any(|(_, t)| t.has_name(&p.field)) {
                 self.bad(&at, format!("index {}: {} is not a field of {} or of a type under it", i.name, p.field, i.on));
+            }
+            if sub.iter().any(|(_, t)| t.field(&p.field).is_some_and(|f| f.optional)) {
+                self.bad(&at, format!("index {}: {} is optional; an index part must be required (spec/schema.md 3)", i.name, p.field));
             }
         }
     }
@@ -268,6 +350,39 @@ impl V<'_> {
                     g.path
                 ),
             );
+        }
+        // An agent writes only through `propose`: with `txn scope cross` and no `propose` grant
+        // (and no direct write, which the check above names) the scope can never be used.
+        if p.cross_aggregate && p.kind == PrincipalKind::Agent && !p.grants.iter().any(|g| g.propose) && !p.grants.iter().any(|g| g.verb.writes()) {
+            self.bad(
+                &pat,
+                format!("profile {}: txn scope cross is never used: an agent writes only through propose and this profile has no propose grant", p.name),
+            );
+        }
+        // `propose` is the way an agent writes (spec/schema.md 6.3): a proposal of a service
+        // profile could never be approved ("approve proposals of" names agent profiles only).
+        if p.kind != PrincipalKind::Agent
+            && let Some(g) = p.grants.iter().find(|g| g.propose)
+        {
+            self.bad(
+                &pat,
+                format!(
+                    "profile {}: `propose {} {}` is for agent profiles; a {} writes with `{} {}`",
+                    p.name,
+                    g.verb.word(),
+                    g.path,
+                    p.kind.word(),
+                    g.verb.word(),
+                    g.path
+                ),
+            );
+        }
+        for g in &p.grants {
+            if let Some(f) = &g.fields
+                && let Some(x) = g.except.iter().find_map(|e| e.rsplit_once('.').map(|(_, field)| field).filter(|field| f.iter().any(|y| y == field)))
+            {
+                self.bad(&pat, format!("profile {}: {} {}: fields({}) and except name {x}, which contradict", p.name, g.verb.word(), g.path, f.join(", ")));
+            }
         }
         if p.kind == PrincipalKind::Program && (p.txn_max_records.is_some() || !p.txn_on.is_empty()) {
             self.bad(&pat, format!("profile {}: a program's transaction is its DL/I sync point; txn scope cross takes no max or on here", p.name));

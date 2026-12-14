@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# The bank-scale matrix's two servers (bench/bank-scale/harness/matrix.sh): PostgreSQL and
+# OliviaDB's DL/I server with the same CPU and memory limits (BANK_MEM, well below the data size),
+# the same buffer budget (BANK_BUF_MB), data on named volumes, ports on 127.0.0.1 only, TLS on both.
+name: oliviadb-bank2
+services:
+  postgres:
+    image: postgres:16.6
+    container_name: oliviadb-bank2-pg
+    environment: {POSTGRES_USER: bench, POSTGRES_PASSWORD: bench, POSTGRES_DB: bench}
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "shared_buffers=${BANK_BUF_MB:-128}MB", "-c", "effective_cache_size=${BANK_BUF_MB:-128}MB"]
+    volumes:
+      - ../../postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - pg-data:/var/lib/postgresql/data
+    ports: ["127.0.0.1:55434:5432"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bench"], interval: 2s, start_period: 30s}
+    cpus: 4
+    mem_limit: ${BANK_MEM:-384m}
+    shm_size: 256m
+  oliviadb:
+    image: ${OLIVIADB_IMAGE:-oliviadb:dliperf8}
+    container_name: oliviadb-bank2-db
+    environment:
+      OLIVIADB_SCHEMA: /bench/bench.olv
+      OLIVIADB_API_KEY: bench-key
+      OLIVIADB_TENANT: bench
+      OLIVIADB_PRINCIPAL: bench
+      OLIVIADB_DEMO: "0"
+      OLIVIADB_SQL: "0"
+      OLIVIADB_CACHE_MB: "${BANK_BUF_MB:-128}"
+      OLIVIADB_NATIVE: "1"
+      OLIVIADB_HTTP_LIMITS: "off"
+      OLIVIADB_DLI_STORE: /data/dli
+      OLIVIADB_DLI_LIBRARY: /bench/lib
+      OLIVIADB_DLI_PROGRAMS: BANK2PSB,BANK2RD,BANK3RD
+      OLIVIADB_DLI_RUNTIME: ascii-le
+      OLIVIADB_ADMIN_KEY: "${BANK_ADMIN_KEY:-}"
+    volumes:
+      - ../../bench.olv:/bench/bench.olv:ro
+      - ./lib:/bench/lib:ro
+      - olv-data:/data
+    ports: ["127.0.0.1:57657:7655"]
+    healthcheck: {test: ["CMD", "/usr/local/bin/oliviadb-entrypoint", "--health"], interval: 2s}
+    cpus: 4
+    mem_limit: ${BANK_MEM:-384m}
+volumes:
+  pg-data:
+  olv-data:

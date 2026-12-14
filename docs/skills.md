@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Skills for coding agents
 
+For a step-by-step walkthrough from installing these skills and connecting MCP to a generated
+typed client and a passing live-server test, see
+[Runbook: Build with a coding agent](guide-coding-agent.md).
+
 OliviaDB ships three skills, in the repository's `skills/` directory:
 
 | Skill | For |

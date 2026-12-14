@@ -57,6 +57,13 @@ fn hot_counters_count_every_increment() {
     eprintln!("{} transactions, {attempts} attempts, {pessimistic} went pessimistic", reports.len());
     // Contention happened and was resolved both ways.
     assert!(attempts as usize > reports.len() && pessimistic > 0);
+    // The counters of the tree are the sums of the reports (issue 176: exported as attempts and
+    // pessimistic attempts, so that the factor of a hot key can be watched).
+    let st = db.tx_stats();
+    assert_eq!(st.transactions, reports.len() as u64);
+    assert_eq!(st.attempts, u64::from(attempts));
+    assert_eq!(st.pessimistic_attempts, reports.iter().map(|r| u64::from(r.pessimistic)).sum::<u64>());
+    assert_eq!(st.failed, 0);
     assert!(reports.iter().all(|r| r.version > 0));
 }
 
@@ -191,6 +198,36 @@ fn locks_time_out_with_a_retryable_error() {
         .unwrap();
     assert_eq!(r.attempts, 1);
     assert_eq!(int(db.lock().unwrap().get(b"x", u64::MAX).unwrap()), 2);
+}
+
+/// Transactions waiting for the locks of a hot key are served in the order they came (issue 176:
+/// the tail of a hot key). Without the queue each release woke every waiter and any of them took
+/// the locks, so a waiter could be overtaken again and again; with it the order is the arrival
+/// order, which bounds a waiter's turn by the holders ahead of it.
+#[test]
+fn waiters_for_a_hot_key_are_served_in_turn() {
+    let db = txdb(9);
+    let set = || LockSet { keys: [b"hot".to_vec()].into(), spans: Default::default() };
+    for round in 0..12 {
+        let held = db.hold(set(), Duration::from_secs(5)).unwrap();
+        let order = Arc::new(std::sync::Mutex::new(vec![]));
+        let mut hs = vec![];
+        for who in 0..4u8 {
+            let (db, order) = (db.clone(), order.clone());
+            hs.push(std::thread::spawn(move || {
+                let g = db.hold(LockSet { keys: [b"hot".to_vec()].into(), spans: Default::default() }, Duration::from_secs(5)).unwrap();
+                order.lock().unwrap().push(who);
+                drop(g);
+            }));
+            // Each is waiting before the next one starts.
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        drop(held);
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3], "round {round}");
+    }
 }
 
 #[test]

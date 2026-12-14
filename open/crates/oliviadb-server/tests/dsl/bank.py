@@ -8,11 +8,13 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import os
+import time
 from decimal import Decimal
 
 from bank import Account, AccountStatus, Customer, CustomerKindRetail, Db, Index, Path
+from bank import Txn as TxnModel
 from oliviadb import OliviaDbClient
-from oliviadb.dsl import Txn
+from oliviadb.dsl import Cmp, Ref, Txn
 from oliviadb.native import NativeClient
 
 
@@ -37,8 +39,28 @@ def tasks(db: Db) -> Customer:
     assert [a.number for a in page.nodes] == ["A2"] and page.next is None, page
     # 4. The customer of a card through the unique index, and an untyped read.
     owner = db.lookup(Index.card_by_pan("4111111111111111"))
-    assert owner is not None and owner.id == "C1"
+    assert owner is not None and owner.root is not None and owner.root.id == "C1"
     assert db.lookup(Index.card_by_pan("0000")) is None
+    # count and where on a listing; an index range: txn_by_merchant (merchant, posted desc), M1's two
+    # entries then M2's one (the index is async: its entries appear after the maintenance pass).
+    txns = Customer.key("C1").account("A1").txns()
+    assert db.count(txns) == 3
+    assert db.count(txns, where=TxnModel.Where(merchant=Ref("M1"))) == 2
+    assert [str(t.amount) for t in db.list(txns, where=TxnModel.Where(merchant=Ref("M2"))).nodes] == ["-12.00"]
+    # An enum member and a comparison as where values.
+    accounts = Customer.key("C1").accounts()
+    assert db.count(accounts, where=Account.Where(status=AccountStatus.OPEN)) == 2
+    assert db.count(txns, where=TxnModel.Where(merchant=Cmp(ne=Ref("M1")))) == 1
+    by_m1 = Index.txn_by_merchant_range("M1")
+    for _ in range(100):
+        if db.lookup_count(by_m1) == 2:
+            break
+        time.sleep(0.1)
+    assert db.lookup_count(by_m1) == 2
+    r1 = db.lookup_page(by_m1, limit=1)
+    r2 = db.lookup_page(by_m1, limit=1, after=r1.next)
+    assert len(r1.nodes) == 1 and len(r2.nodes) == 1 and r1.nodes[0].path != r2.nodes[0].path
+    assert db.lookup_count(Index.txn_by_merchant_range("M2")) == 1
     anything = db.get_untyped(Path.root("Customer").key("C1"))
     assert (anything.type, anything.fields["name"]) == ("Customer", "Ada Lovelace")
     return c

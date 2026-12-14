@@ -2,7 +2,7 @@
 // The four tasks of spec/sdk-dsl.md section 5 on the whole-schema module of bank.olv, over HTTP
 // and over the native protocol, against the data tests/codegen_ts.rs loads: the same tasks and
 // hand-worked expectations as bank.rs.
-import { Customer, Db, Decimal, Index, Path, PlainDate, type Account } from "./bank.ts";
+import { Customer, Db, Decimal, Ref, Index, Path, PlainDate, type Account, type Merchant } from "./bank.ts";
 import { OliviaDbClient } from "@olivia-db/client";
 import { NativeClient } from "@olivia-db/client/native";
 
@@ -40,16 +40,30 @@ async function tasks(db: Db): Promise<unknown> {
   eq((a1.txns ?? []).map((t) => t.amount.toString()), ["-12.00", "-4.50", "-3.00"], "amounts");
   eq(a1.txns![0].merchant.text, "M2", "merchant");
   eq((c.cards ?? []).map((k) => [k.pan, k.account.text]), [["4111111111111111", "A1"]], "cards");
-  // A node read leaves the child listings out and says so.
+  // A node read leaves the child listings empty and says so.
   const n = await db.get(Customer.key("C1"));
-  eq([n.isTree, n.accounts], [false, undefined], "node read");
+  eq([n.isTree, n.accounts], [false, []], "node read");
   // 2. A page of accounts after a key.
   const page = await db.list(Customer.key("C1").accounts(), { after: "A1", limit: 50 });
   eq([page.nodes.map((a) => a.number), page.next], [["A2"], undefined], "page");
   // 4. The customer of a card through the unique index, and an untyped read.
   const owner = await db.lookup(Index.cardByPan("4111111111111111"));
-  eq(owner?.id, "C1", "owner");
+  eq(owner?.root?.id, "C1", "owner");
   eq(await db.lookup(Index.cardByPan("0000")), undefined, "no owner");
+  // count and where on a listing; an index range: txn_by_merchant (merchant, posted desc), M1's two
+  // entries then M2's one (the index is async: its entries appear after the maintenance pass).
+  const txns = () => Customer.key("C1").account("A1").txns();
+  eq(await db.count(txns()), 3n, "count");
+  eq(await db.count(txns(), { where: { merchant: new Ref<Merchant>("M1") } }), 2n, "where count");
+  const m2 = await db.list(txns(), { where: { merchant: new Ref<Merchant>("M2") } });
+  eq(m2.nodes.map((t) => t.amount.toString()), ["-12.00"], "where");
+  const byM1 = Index.txnByMerchantRange("M1");
+  for (let i = 0; i < 100 && (await db.lookupCount(byM1)) !== 2n; i++) await new Promise((r) => setTimeout(r, 100));
+  eq(await db.lookupCount(byM1), 2n, "range count");
+  const r1 = await db.lookupPage(byM1, { limit: 1 });
+  const r2 = await db.lookupPage(byM1, { limit: 1, after: { next: r1.next! } });
+  eq([r1.hits.length, r2.hits.length, r1.hits[0].path !== r2.hits[0].path], [1, 1, true], "range pages");
+  eq(await db.lookupCount(Index.txnByMerchantRange("M2")), 1n, "range M2");
   const any = await db.getUntyped(Path.root("Customer").key("C1"));
   eq([any.type, any.fields.name], ["Customer", "Ada Lovelace"], "untyped");
   return c;

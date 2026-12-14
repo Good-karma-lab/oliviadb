@@ -79,22 +79,44 @@ fn fast() -> HttpLimits {
     }
 }
 
-/// Security review SEC-04: TCP connections that never send a TLS ClientHello stayed open; now
-/// each is closed at the handshake deadline, and a TLS client is served meanwhile.
+/// The TLS listener admits one refusal handshake beyond its capacity, and no more.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_tls_capacity_applies_before_handshake() {
-    use oliviadb_server::wire::{Limits, serve};
+async fn native_tls_capacity_has_one_bounded_refusal_slot() {
+    use oliviadb_server::wire::{self, Limits, Rd, op, serve};
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let tls = oliviadb_server::tls_config(cert.cert.pem().as_bytes(), cert.signing_key.serialize_pem().as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let cc = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cc));
     for (max_connections, max_connections_per_address) in [(1, 0), (10, 1)] {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a = l.local_addr().unwrap();
         let limits = Limits { max_connections, max_connections_per_address, handshake_timeout: Duration::from_secs(10), ..Limits::default() };
-        let server = tokio::spawn(serve(app(&format!("native-tls-capacity-{max_connections}"), fast()), l, Some(tls.clone()), limits, false));
-        // With the first slot in use, the next socket must close without entering TLS.
+        let server = tokio::spawn(serve(app(&format!("native-tls-capacity-{max_connections}"), fast()), l, Some(tls.clone()), limits.clone(), false));
         let first = TcpStream::connect(a).await.unwrap();
-        let mut next = TcpStream::connect(a).await.unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), next.read(&mut [0])).await.unwrap().unwrap(), 0);
+        let mut next = tokio::time::timeout(BOUND, connector.connect("localhost".try_into().unwrap(), TcpStream::connect(a).await.unwrap()))
+            .await
+            .expect("a bounded refusal handshake")
+            .expect("the refusal slot still negotiates TLS");
+        let mut excess = TcpStream::connect(a).await.unwrap();
+        assert_eq!(tokio::time::timeout(BOUND, excess.read(&mut [0])).await.unwrap().unwrap(), 0);
+        // READY, then a recognizable retryable refusal instead of a TLS error.
+        next.write_all(&wire::frame(op::HELLO, 1, &[0, 1, 0, 1, 0])).await.unwrap();
+        let mut bytes = vec![];
+        tokio::time::timeout(BOUND, next.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        let (ready, used) = wire::parse(&bytes, limits.max_frame).unwrap().unwrap();
+        assert_eq!(ready.op, op::READY);
+        let (error, _) = wire::parse(&bytes[used..], limits.max_frame).unwrap().unwrap();
+        assert_eq!(error.op, op::ERROR);
+        let mut r = Rd::new(&error.body);
+        assert_eq!(r.u16().unwrap(), 503);
+        let p: serde_json::Value = serde_json::from_slice(r.lp().unwrap()).unwrap();
+        assert_eq!(p["retryable"], true);
         drop(first);
         server.abort();
         let _ = server.await;

@@ -119,6 +119,9 @@ pub struct NodeType {
     pub listing_index: Option<Vec<String>>,
     /// The component code, fixed at the first deployment.
     pub code: Option<u16>,
+    /// `group name` (spec/schema.md 4.10): the storage group of this type and its descendants;
+    /// `None` inherits the parent's, the root's is `primary` (stored clustered).
+    pub group: Option<String>,
     pub ims: Option<Json>,
 }
 
@@ -136,6 +139,7 @@ impl NodeType {
             tier: None,
             listing_index: None,
             code: None,
+            group: None,
             ims: None,
         }
     }
@@ -177,6 +181,12 @@ pub struct Field {
     pub number: u32,
     pub name: String,
     pub ty: Type,
+    /// The field may have no value (`optional`, `spec/schema.md` 3).
+    pub optional: bool,
+    /// The value, in its text form, that a read shows for a version written while the field
+    /// was optional and had none, on a field that is required now (`backfill`,
+    /// `spec/schema.md` 4.5).
+    pub backfill: Option<String>,
     /// Personal-data class (`pii(name)`; `pii` alone: "personal").
     pub pii: Option<String>,
     pub label: Option<String>,

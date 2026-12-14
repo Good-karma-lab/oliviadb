@@ -1,0 +1,207 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Queries beyond a key
+
+A typed client can read a node by its key, list a type by a key range, look a record up by an
+exact index key, and search text or vectors. This page covers what goes further: **a range or a
+prefix of an index**, **a filter over a page of a listing**, and **a count**. They keep the rule
+of the rest of OliviaDB: every call has a cheap, bounded plan, and what the caller's profile
+hides is never shown, not even by a count.
+
+## What it is for
+
+* "The accounts of customer `C1` opened in 2026": a range over an index on `(customer, opened)`.
+* "Entries whose reference starts with `T:`": a prefix over an index on `ref`.
+* "The notes of `C1` where `pinned = true`": a filter over a page of the listing, so that 1000 nodes
+  need not travel to the client for ten.
+* "How many entries does `A-1` have": a count.
+
+<figure class="olv-diagram" markdown>
+
+--8<-- "docs/assets/diagrams/queries.svg"
+
+<figcaption>A query reads one bounded page in key or index order; the profile's rows and the filter pick the matches; <code>next</code> continues</figcaption>
+</figure>
+
+## How it works
+
+A listing (`GET /v1/aggregates/Shelf/first/Book`) and an index (`GET /v1/lookup/book_by_isbn`) are
+both ordered key ranges, so a page of either is cheap. A query adds to that page, never to the work
+per call:
+
+| you ask | parameters | the call examines |
+|---|---|---|
+| an index range | `key` (leading parts), `from`, `to`, `prefix`, `after`, `limit` | at most 10 000 entries, skipping what your profile hides, until `limit` hits |
+| a filter | `where`, `limit`, `after` on a listing | at most `limit` nodes |
+| a count | `count=true`, `limit` | at most `limit` nodes or entries |
+
+* **A page is the bound.** With `where`, `limit` is the number of nodes **examined**; the answer
+  holds the matches among them and `next`, the cursor behind the last one examined (also when
+  none matched). To read the whole listing follow `next` until it is `null`. The server never
+  stops short silently, and never scans a whole table for you.
+* **`count`** answers `{"count", "scanned", "next", "version"}`. A longer total is the sum of the
+  pages; read them at one `as_of` version (the typed clients' `count()` does that).
+* **Rights, rows and masks apply first.** A node your profile's `rows` rule hides is neither
+  returned nor counted. A filter may name only a field your profile shows as stored: a field
+  that a `mask` replaces or a grant leaves out is refused with 403, because the matches would
+  tell the value.
+* **Index ranges**: `key=a,b` fixes the first parts; `from` and `to` (both inclusive) bound the
+  parts after them; `prefix=T:` means the next part is a string that starts with that text.
+  `next` is passed back as `after`.
+
+`where` is a JSON object: `{"pinned": true}`, or comparisons `{"amount": {"ge": "1.00", "lt": "5.00"}}`
+(`eq`, `ne`, `gt`, `ge`, `lt`, `le`; all conditions must hold). Order comparisons work on numbers,
+decimals, strings, dates and timestamps; other types compare for equality only.
+
+## Try it
+
+With the server and variables of the [network API](network-api.md#your-first-request):
+
+```sh
+curl -fsS -G "$OLIVIADB_URL/v1/aggregates/Shelf/first/Book" -H "Authorization: Token $OLIVIADB_KEY" \
+  --data-urlencode 'where={"price":{"ge":"8.00"}}' --data-urlencode 'limit=50'
+curl -fsS -G "$OLIVIADB_URL/v1/lookup/book_by_isbn" -H "Authorization: Token $OLIVIADB_KEY" \
+  --data-urlencode 'prefix=97800000000' --data-urlencode 'count=true'
+```
+
+Every typed client has them as calls, and the code generator's conditions leave out a field the
+profile masks, so a filter on one does not compile (Python: type-check):
+
+The examples are the bank example's (`spec/schema/examples/bank.olv`: the listing of the
+transactions of an account, and `index txn_by_merchant on Customer/Account/Txn(merchant, posted desc)`).
+
+=== "Rust"
+
+    ```rust
+    let txns = || Customer::key("C1").account("A1").txns();
+    let page = db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M1"))).limit(50).send()?; // page.next continues
+    let n = db.list(txns()).where_(TxnWhere::default().amount_cmp(Cmp::Lt, dec("0"))).count()?;
+    let hits = db.lookup(Index::txn_by_merchant_range("M1")).limit(100).page()?;            // hits.hits, hits.next
+    let m1 = db.lookup(Index::txn_by_merchant_range("M1")).count()?;
+    ```
+
+=== "Java"
+
+    ```java
+    var txns = Customer.key("C1").account("A1").txns();
+    Page<Txn> page = db.list(txns, w -> w.merchant(new Ref<>("M1"))).limit(50).send();
+    long n = db.list(txns, w -> w.amount(Where.Order.LT, BigDecimal.ZERO)).count();
+    LookupPage<Customer> hits = db.range(Index.txnByMerchantRange("M1")).limit(100).page();
+    long m1 = db.range(Index.txnByMerchantRange("M1")).count();
+    ```
+
+=== "TypeScript"
+
+    ```ts
+    const txns = Customer.key("C1").account("A1").txns();
+    const page = await db.list(txns, { where: { merchant: new Ref<Merchant>("M1") }, limit: 50 });
+    const n = await db.count(txns, { where: { amount: { lt: Decimal.parse("0") } } });
+    const hits = await db.lookupPage(Index.txnByMerchantRange("M1"), { limit: 100 });
+    const m1 = await db.lookupCount(Index.txnByMerchantRange("M1"));
+    ```
+
+=== "Python"
+
+    ```python
+    txns = Customer.key("C1").account("A1").txns()
+    page = db.list(txns, where=Txn.Where(merchant=Ref("M1")), limit=50)        # page.next continues
+    n = db.count(txns, where=Txn.Where(amount=Cmp(lt=Decimal("0"))))        # the sum of the pages
+    hits = db.lookup_page(Index.txn_by_merchant_range("M1"), limit=100)
+    m1 = db.lookup_count(Index.txn_by_merchant_range("M1"))
+    ```
+
+A count over several pages reads every page at the first page's version (`as_of`), so a profile
+that does not allow reads as of a time (`consistency strong`) is answered 403 past the first page:
+count with a `limit` that covers the listing, or use a profile that allows `as_of`.
+
+A generated `Index.name_range(parts)` takes the leading parts of a non-unique index but the last one
+(none for a one-part index) and bounds the rest with `from`/`to` or `prefix`.
+
+!!! agent "Ask your agent"
+    ```text
+    Use the oliviadb skill. In my schema, add an index on Account(customer, opened) and a
+    profile grant `lookup account_by_customer_opened -> Customer`. Then write the typed query
+    for "accounts of C1 opened in 2026" with a range, read every page by following next, and
+    check with `oliviadb profile check` that the plan is a bounded index range.
+    ```
+
+## Sum, min and max of a field over a listing
+
+A listing takes `aggregate=sum:FIELD`, `min:FIELD` or `max:FIELD`: the aggregate of a field over the
+nodes the page examined and the profile shows (and `where` matched). It is a bounded read like a count:
+`limit` nodes from `after`, with `prefix` and `to`, within the listing grant's `limit`.
+
+```sh
+# the balances of C1's accounts opened in the first 50 keys: exact sum, one page
+curl -H "Authorization: Bearer $KEY" \
+  "$URL/v1/aggregates/Customer/C1/Account?aggregate=sum:balance&limit=50"
+# {"count":2,"scanned":2,"next":null,"version":"...","aggregate":{"op":"sum","field":"balance","value":"350.00","values":2}}
+```
+
+* **Exact.** A sum of integers or decimals is exact, as PostgreSQL's `sum` of `numeric` is
+  ([PostgreSQL, Aggregate Functions](https://www.postgresql.org/docs/current/functions-aggregate.html)):
+  its `value` is text, the integer or the decimal at the field's scale. It is held in 38 digits; a sum that
+  does not fit is 422 `aggregate overflow`, never a wrapped number. A float has no sum (it would depend on
+  the order of the additions) but has `min` and `max`, like strings, dates and timestamps.
+* **Null and empty.** A node without a value (an optional field left out) is ignored and an aggregate of no
+  value is `null` (with `values: 0`), as in PostgreSQL. Count and sum of an empty range are not 0 here:
+  `count` is 0 and the sum is `null`.
+* **Pages.** One request is one page; follow `next` and add the sums, or take the least or greatest
+  value of the pages. Do it at one `as_of` version (as `count()` does); the typed clients do it for you (below).
+* **Typed.** The generated code has a handle per field the profile shows as stored (`Note.Fields.amount()`
+  in Java, `NoteFields::amount()` in Rust, `NoteFields.amount` in TypeScript, `Note.Fields.amount` in Python),
+  and the listing's `sum`, `min` and `max` take it; the clients follow `next` at one `as_of` version and
+  combine the pages exactly. A masked or hidden field has no handle, `sum` takes only integer and decimal
+  handles (a float has `min` and `max`), and the result is none for no value:
+
+  === "Rust"
+
+      ```rust
+      let total: Option<Decimal> = db.list(Note::all()).sum(NoteFields::amount())?;   // exact
+      let first: Option<Date> = db.list(Note::all()).min(NoteFields::booked())?;
+      ```
+
+  === "Java"
+
+      ```java
+      Optional<BigDecimal> total = db.list(Note.all()).sum(Note.Fields.amount());
+      Optional<LocalDate> last = db.list(Note.all()).max(Note.Fields.booked());
+      ```
+
+  === "TypeScript"
+
+      ```ts
+      const total: Decimal | undefined = await db.sum(Note.all(), NoteFields.amount);
+      const last = await db.max(Note.all(), NoteFields.booked, { where: { kind: "fee" } });
+      ```
+
+  === "Python"
+
+      ```python
+      total: Decimal | None = db.sum(Note.all(), Note.Fields.amount)
+      last = db.max(Note.all(), Note.Fields.booked, where={"kind": "fee"})
+      ```
+
+  The sum of an integer field is the language's wide integer (`i128`, `BigInteger`, `bigint`, `int`);
+  a total that does not fit is an error, never a wrapped number.
+* **Masks.** Only a field the profile shows as stored can be aggregated: a masked field or one left out by
+  `fields(...)` or `except` is 403, as in `where`. A node a `rows` rule hides is in no aggregate.
+* **MCP.** `aggregate_read` takes the same `aggregate` argument.
+
+## Switches and limits
+
+* There is nothing to switch on: the parameters are part of the read routes. A listing needs the
+  `list` grant (its `limit` bounds `limit` here too), an index the `lookup` grant.
+* `oliviadb profile check` and the profile read mode (`?profile=...`) show the plan:
+  `key_range_filter` for a filter, `key_range_count` for a count and `key_range_aggregate` for a sum, min or max, with the number of nodes visited.
+* Not offered, and open in the [gaps](status.md): aggregates over an index range, `avg`, grouping, sorting by
+  anything but the key (an index gives another order).
+* **Typed rows for the SQL projection: a decision, not a gap.** The typed clients do not
+  generate row types for the SQL projection (`oliviadb codegen` makes the types of the
+  aggregates, which the typed queries above return). The projection speaks the PostgreSQL wire
+  protocol and publishes its tables and columns in `information_schema` and `pg_catalog`
+  ([SQL](sql.md)), which is what the code generators of the PostgreSQL ecosystem read; a
+  second generator of ours would have to follow every one of their conventions. So use the
+  generator your language already has, pointed at the projection (read-only, over TLS), and
+  use the typed client when you want the aggregate's own types, with its grants and masks.
+  Which generators read the projection's catalog without a change has not been checked
+  release by release; a generator that fails on it is a bug to report, with the statement it sent.

@@ -162,6 +162,12 @@ pub fn ordinal_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
     if let (Some(lo), Some(hi)) = (lo, hi) {
         assert!(lo < hi, "ordinal_between: lo must be below hi");
     }
+    // Inserting after the twin just inserted (lo longer than hi: the space above lo is what is
+    // left of a bisection that went the same way before) goes up by one digit instead of
+    // bisecting what is left, so that building a list line by line grows the ordinal by one
+    // byte per 254 inserts, not per 8 (issue 126). Bisecting stays for every other case: it
+    // is what keeps random inserts and inserts at one fixed place short.
+    let climb = matches!((lo, hi), (Some(l), Some(h)) if l.len() > h.len());
     let mut out: Vec<u32> = vec![];
     let mut i = 0;
     loop {
@@ -195,7 +201,7 @@ pub fn ordinal_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
         loop {
             let da = a.get(i).copied().unwrap_or(0);
             if da < B - 1 {
-                let m = if b.is_none() {
+                let m = if b.is_none() || climb {
                     da + 1
                 } else if lo.is_none() {
                     B - 1
@@ -264,6 +270,46 @@ mod tests {
         assert_eq!(prefix_successor(&[0xFF, 0xFF]), None);
         assert!(key_successor(b"ab").as_slice() > b"ab".as_slice());
         assert!(key_successor(b"ab").as_slice() < b"ab\x00\x00".as_slice());
+    }
+
+    /// Building a list line by line: each new twin goes right after the one just inserted, in
+    /// front of a twin that was there before (issue 126: 3000 such inserts made a segment of 861
+    /// bytes). The order holds, and the longest ordinal stays short; the other patterns do not
+    /// grow faster than they did (always after one twin; always before the last).
+    #[test]
+    fn ordinals_stay_short_when_inserting_after_the_last_inserted() {
+        let check = |list: &Vec<Vec<u8>>| {
+            assert!(list.windows(2).all(|w| enc(&w[0]) < enc(&w[1])), "ordered");
+        };
+        // After the one just inserted, before a fixed successor.
+        let mut list: Vec<Vec<u8>> = vec![ordinal_between(None, None), vec![]];
+        list[1] = ordinal_between(Some(&list[0]), None);
+        for at in 0..3000 {
+            let m = ordinal_between(Some(&list[at]), Some(&list[at + 1]));
+            list.insert(at + 1, m);
+        }
+        check(&list);
+        let longest = list.iter().map(Vec::len).max().unwrap();
+        assert!(longest <= 20, "after the last inserted: {longest} bytes");
+        // Always after the first twin (each new one lands before the previous new one).
+        let mut list: Vec<Vec<u8>> = vec![ordinal_between(None, None)];
+        list.push(ordinal_between(Some(&list[0]), None));
+        for _ in 0..3000 {
+            let m = ordinal_between(Some(&list[0]), Some(&list[1]));
+            list.insert(1, m);
+        }
+        check(&list);
+        assert!(list.iter().map(Vec::len).max().unwrap() <= 400, "always after one twin");
+        // Always before the same twin (the new one goes between its predecessor and it).
+        let mut list: Vec<Vec<u8>> = vec![ordinal_between(None, None)];
+        list.push(ordinal_between(Some(&list[0]), None));
+        for _ in 0..3000 {
+            let n = list.len();
+            let m = ordinal_between(Some(&list[n - 2]), Some(&list[n - 1]));
+            list.insert(n - 1, m);
+        }
+        check(&list);
+        assert!(list.iter().map(Vec::len).max().unwrap() <= 400, "always before one twin");
     }
 
     #[test]

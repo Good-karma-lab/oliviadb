@@ -49,6 +49,14 @@ pub(crate) fn ref_key(tenant: &str, target: &[u8], referrer: &[u8]) -> Vec<u8> {
     [ref_prefix(tenant, target), referrer.to_vec()].concat()
 }
 
+/// The most index entries one lookup examines (hidden ones are skipped within it); a `next`
+/// continues past it.
+pub(crate) const MAX_INDEX_SCAN: usize = 10_000;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 pub(crate) fn ix_prefix(tenant: &str, name: &str) -> Vec<u8> {
     [&xprefix(tenant)[..], &[2], name.as_bytes(), &[0]].concat()
 }
@@ -145,7 +153,7 @@ impl Native {
             }
             Some(up) => {
                 if up >= steps.len() || !std::ptr::eq(ta, agg) {
-                    return Err(inv(format!("{}: a relative ref above the root", r.field)));
+                    return Err(inv(format!("{}: a relative ref above the root", r.field)).with("field", r.field.clone()));
                 }
                 out = steps[..steps.len() - up].to_vec();
                 let mut t = out.last().unwrap().ty;
@@ -157,14 +165,15 @@ impl Native {
         }
         let segs: Vec<&str> = val.split('/').collect();
         if segs.len() != types.len() {
-            return Err(inv(format!("{}: a reference to {} names {} level(s) (keys separated by /), {} given", r.field, ta.name, types.len(), segs.len())));
+            return Err(inv(format!("{}: a reference to {} names {} level(s) (keys separated by /), {} given", r.field, ta.name, types.len(), segs.len()))
+                .with("field", r.field.clone()));
         }
         for (t, s) in types.into_iter().zip(segs) {
             let p = ta.parse_seg(t, s, false)?;
             let ord = match p.ord {
                 None => None,
                 Some(super::keys::Ord::Exact(o)) => Some(o),
-                _ => return Err(inv(format!("{}: a reference names a twin by its ~ordinal", r.field))),
+                _ => return Err(inv(format!("{}: a reference names a twin by its ~ordinal", r.field)).with("field", r.field.clone())),
             };
             out.push(Step { ty: t, key: p.key.unwrap(), ord });
         }
@@ -219,7 +228,20 @@ impl Native {
             }
             Native::observe(app, &v, &name, &d);
         }
+        super::refuse_unknown_params(
+            q,
+            "GET /v1/lookup/<index>",
+            &["key", "from", "to", "prefix", "after", "limit", "count", "as_of", "where", "profile", "traceparent"],
+        )?;
         let agg = &self.aggs[&ix.agg];
+        let counting = match q.get("count").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(inv("count: expected true or false")),
+        };
+        if counting && rows.is_some() {
+            return Err(internal("count has no row form"));
+        }
         let limit = q
             .get("limit")
             .map(|x| x.parse::<usize>().map_err(|_| inv("limit: a number")))
@@ -227,13 +249,16 @@ impl Native {
             .unwrap_or(super::DEFAULT_LIST)
             .clamp(1, super::MAX_LIST);
         let tenant = v.tenant().to_string();
-        let mut prefix = ix_prefix(&tenant, &ix.name);
-        if let Some(text) = q.get("key") {
+        let base = ix_prefix(&tenant, &ix.name);
+        // The range (spec/native-protocol.md 4.4): `key` fixes the leading parts, `from` and
+        // `to` (inclusive, leading parts of what follows) or `prefix` (a string part's start)
+        // bound the next ones; `after` continues behind a `next`.
+        let encode = |text: &str, skip: usize, out: &mut Vec<u8>, what: &str| -> Result<usize, Problem> {
             let parts: Vec<&str> = text.split(',').collect();
-            if parts.len() > ix.parts.len() {
-                return Err(inv(format!("key: at most {} parts", ix.parts.len())));
+            if skip + parts.len() > ix.parts.len() {
+                return Err(inv(format!("{what}: at most {} parts of the index in all", ix.parts.len())));
             }
-            for ((src, part), raw) in ix.parts.iter().zip(parts) {
+            for ((src, part), raw) in ix.parts.iter().skip(skip).zip(&parts) {
                 let t = match src {
                     IdxSrc::Key(i) => agg.types[ix.ty].key[*i].ty.clone(),
                     IdxSrc::Field(_, t) => t.clone(),
@@ -241,65 +266,146 @@ impl Native {
                 let s = super::keys::unpct(raw)?;
                 let kv = match t {
                     Type::Ref { .. } => KeyValue::Str(s),
-                    t => oliviadb_schema::codec::key_from_text(&t, &s).map_err(|e| inv(format!("key: {e}")))?,
+                    t => oliviadb_schema::codec::key_from_text(&t, &s).map_err(|e| inv(format!("{what}: {e}")))?,
                 };
-                oliviadb_core::typedkey::encode(&mut prefix, part, &kv).map_err(|e| inv(format!("key: {e}")))?;
+                oliviadb_core::typedkey::encode(out, part, &kv).map_err(|e| inv(format!("{what}: {e}")))?;
             }
+            Ok(parts.len())
+        };
+        let mut prefix = base.clone();
+        let fixed = match q.get("key") {
+            Some(text) => encode(text, 0, &mut prefix, "key")?,
+            None => 0,
+        };
+        let mut start = prefix.clone();
+        let mut end = oliviadb_core::pathkey::prefix_successor(&prefix);
+        if q.contains_key("prefix") && (q.contains_key("from") || q.contains_key("to")) {
+            return Err(inv("prefix and from/to are alternatives"));
         }
+        if let Some(text) = q.get("from") {
+            encode(text, fixed, &mut start, "from")?;
+        }
+        if let Some(text) = q.get("to") {
+            let mut hi = prefix.clone();
+            encode(text, fixed, &mut hi, "to")?;
+            end = oliviadb_core::pathkey::prefix_successor(&hi);
+        }
+        if let Some(text) = q.get("prefix") {
+            // A string part's encoding ends with a terminator (spec/path-keys.md): without it
+            // the bytes start every longer string.
+            if fixed >= ix.parts.len() {
+                return Err(inv("prefix: every part of the index is fixed by key"));
+            }
+            let (src, part) = &ix.parts[fixed];
+            let t = match src {
+                IdxSrc::Key(i) => agg.types[ix.ty].key[*i].ty.clone(),
+                IdxSrc::Field(_, t) => t.clone(),
+            };
+            let mut enc = vec![];
+            oliviadb_core::typedkey::encode(&mut enc, part, &KeyValue::Str(super::keys::unpct(text)?)).map_err(|e| inv(format!("prefix: {e}")))?;
+            if !matches!(t, Type::String { .. } | Type::Text) || !enc.ends_with(&[0, 1]) {
+                return Err(inv(format!("prefix: part {} of the index {} is not an ascending string", fixed + 1, ix.name)));
+            }
+            enc.truncate(enc.len() - 2);
+            start.extend_from_slice(&enc);
+            end = oliviadb_core::pathkey::prefix_successor(&start);
+        }
+        if let Some(c) = q.get("after").filter(|c| !c.is_empty()) {
+            let bytes = (c.len() % 2 == 0 && c.is_ascii())
+                .then(|| (0..c.len()).step_by(2).map(|i| u8::from_str_radix(&c[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>().ok())
+                .flatten()
+                .ok_or_else(|| inv("after: the next of an earlier answer"))?;
+            let at = [&base[..], &bytes[..]].concat();
+            if at < start || end.as_deref().is_some_and(|e| at.as_slice() >= e) {
+                return Err(inv("after: not a position within this range"));
+            }
+            start = at;
+            start.push(0);
+        }
+        // Entries examined by one call: the limit counts hits, hidden entries are skipped
+        // within this bound, and a `next` continues when it is spent.
+        let budget = if counting { limit } else { MAX_INDEX_SCAN };
         self.mem.state.native_read(|db, visible| -> Result<Value, Problem> {
             let mut src = Snap { db, txn: Txn::new(visible) };
-            let end = oliviadb_core::pathkey::prefix_successor(&prefix);
             let ns = agg.ns(&tenant).len();
             let mut results = vec![];
+            let (mut examined, mut hits) = (0usize, 0usize);
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut more = false;
             if let Some(out) = rows.as_deref_mut() {
                 out.base(String::new());
             }
-            for (_, node) in src.scan(&prefix, end.as_deref())? {
-                if results.len() == limit {
+            'scan: loop {
+                let chunk = (budget - examined).min(limit.max(16));
+                let page = src.scan_n(&start, end.as_deref(), chunk)?;
+                let last = page.last().map(|(k, _)| k.clone());
+                let full = page.len() == chunk;
+                for (ek, node) in page {
+                    examined += 1;
+                    cursor = Some(ek);
+                    let Some(stored) = src.get(&node)? else { continue };
+                    let steps = agg.steps_of(&node[ns..])?;
+                    if !self.ancestors_visible(&v, &mut src, agg, &steps, steps.len())? {
+                        continue;
+                    }
+                    let Opened::Fields(f, _) = self.open_value(&mut src, agg, &tenant, &node, &stored, true)? else { continue };
+                    if !self.admits(&v, &agg.types[ix.ty], &f) {
+                        continue;
+                    }
+                    hits += 1;
+                    if counting {
+                        continue;
+                    }
+                    if let Some(out) = rows.as_deref_mut() {
+                        let (hit, record) = (agg.path_text(&steps), agg.path_text(&steps[..1]));
+                        let ps = vec![super::keys::PStep { ty: 0, key: Some(steps[0].key.clone()), ord: None }];
+                        let d = v.guard.check(&agg.guard_path(&ps, None), &Access::Get);
+                        let mut shown = false;
+                        if d.allowed && !d.observed {
+                            let rk = agg.key(&tenant, &steps[..1])?;
+                            if let Some(rs) = src.get(&rk)? {
+                                out.extra.hit = (steps.len() > 1).then(|| hit.clone());
+                                shown = out.node(self, &v, &mut src, agg, &steps[..1], &rk, &rk[ns..], &rs, &d, 0, None)?;
+                                out.extra = Default::default();
+                            }
+                        }
+                        if !shown {
+                            out.path_entry(&record, &hit);
+                        }
+                        results.push(Value::Null);
+                    } else {
+                        let mut r = json!({"path": agg.path_text(&steps), "record": agg.path_text(&steps[..1])});
+                        // The root as the profile's get shows it, when it grants that.
+                        let ps = vec![super::keys::PStep { ty: 0, key: Some(steps[0].key.clone()), ord: None }];
+                        let d = v.guard.check(&agg.guard_path(&ps, None), &Access::Get);
+                        if d.allowed && !d.observed {
+                            let rk = agg.key(&tenant, &steps[..1])?;
+                            if let Some(rs) = src.get(&rk)?
+                                && let Some(root) = self.render(&v, &mut src, agg, &steps[..1], &rk, &rs, &d)?
+                            {
+                                r["root"] = root;
+                            }
+                        }
+                        results.push(r);
+                    }
+                    if !counting && hits == limit {
+                        // Stopped by the limit: whatever follows is for the `next`.
+                        more = true;
+                        break 'scan;
+                    }
+                }
+                if !full {
                     break;
                 }
-                let Some(stored) = src.get(&node)? else { continue };
-                let steps = agg.steps_of(&node[ns..])?;
-                if !self.ancestors_visible(&v, &mut src, agg, &steps, steps.len())? {
-                    continue;
+                if examined >= budget {
+                    more = true;
+                    break;
                 }
-                let Opened::Fields(f, _) = self.open_value(&mut src, agg, &tenant, &node, &stored, true)? else { continue };
-                if !self.admits(&v, &agg.types[ix.ty], &f) {
-                    continue;
-                }
-                if let Some(out) = rows.as_deref_mut() {
-                    let (hit, record) = (agg.path_text(&steps), agg.path_text(&steps[..1]));
-                    let ps = vec![super::keys::PStep { ty: 0, key: Some(steps[0].key.clone()), ord: None }];
-                    let d = v.guard.check(&agg.guard_path(&ps, None), &Access::Get);
-                    let mut shown = false;
-                    if d.allowed && !d.observed {
-                        let rk = agg.key(&tenant, &steps[..1])?;
-                        if let Some(rs) = src.get(&rk)? {
-                            out.extra.hit = (steps.len() > 1).then(|| hit.clone());
-                            shown = out.node(self, &v, &mut src, agg, &steps[..1], &rk, &rk[ns..], &rs, &d, 0, None)?;
-                            out.extra = Default::default();
-                        }
-                    }
-                    if !shown {
-                        out.path_entry(&record, &hit);
-                    }
-                    results.push(Value::Null);
-                    continue;
-                }
-                let mut r = json!({"path": agg.path_text(&steps), "record": agg.path_text(&steps[..1])});
-                // The root as the profile's get shows it, when it grants that.
-                let ps = vec![super::keys::PStep { ty: 0, key: Some(steps[0].key.clone()), ord: None }];
-                let d = v.guard.check(&agg.guard_path(&ps, None), &Access::Get);
-                if d.allowed && !d.observed {
-                    let rk = agg.key(&tenant, &steps[..1])?;
-                    if let Some(rs) = src.get(&rk)?
-                        && let Some(root) = self.render(&v, &mut src, agg, &steps[..1], &rk, &rs, &d)?
-                    {
-                        r["root"] = root;
-                    }
-                }
-                results.push(r);
+                let Some(mut k) = last else { break };
+                k.push(0);
+                start = k;
             }
+            let next: Option<String> = more.then(|| cursor.as_deref().map(|k| hex(&k[base.len()..]))).flatten();
             if let Some(out) = rows.take() {
                 if ix.asynchronous {
                     let applied =
@@ -308,10 +414,19 @@ impl Native {
                         !oliviadb_core::journal::entries(db, oliviadb_memory::state::NATIVE_JOURNAL, applied, visible, 1).map_err(internal)?.is_empty();
                     out.async_state(applied, pending);
                 }
-                out.finish(Some(visible), None);
+                out.finish(Some(visible), next.as_deref());
                 return Ok(Value::Null);
             }
-            let mut out = json!({"index": ix.name, "results": results, "version": big(visible)});
+            let mut out = if counting {
+                json!({"index": ix.name, "count": hits, "scanned": examined, "version": big(visible)})
+            } else {
+                json!({"index": ix.name, "results": results, "version": big(visible)})
+            };
+            if let Some(n) = &next {
+                out["next"] = json!(n);
+            } else if counting {
+                out["next"] = Value::Null;
+            }
             if ix.asynchronous {
                 let applied = src.get(&applied_key(&ix.name))?.and_then(|b| b.get(..8).and_then(|x| x.try_into().ok()).map(u64::from_be_bytes)).unwrap_or(0);
                 let pending = !oliviadb_core::journal::entries(db, oliviadb_memory::state::NATIVE_JOURNAL, applied, visible, 1).map_err(internal)?.is_empty();

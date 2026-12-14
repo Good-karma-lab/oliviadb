@@ -281,6 +281,16 @@ its `request_state` and runs once. A process that serves no confirmation route (
 use of the MCP core) gives `https://oliviadb.invalid/confirm/<nonce>`, which only its
 embedding code can approve.
 
+**Answer.** A subject the store holds nothing about is refused with 404 by the first request,
+before a second administrator is asked to confirm. The erase answer (200) has, besides the
+counts of what was deleted, `state_items_deleted` (the agent-state documents removed: those with
+a top-level `subject` equal to the name, and the Mem0-compatible memories of that `user_id`) and
+`not_reached`, the list of what the erasure did not and could not reach (episodes that only name
+the person in their text when no personal-data detector found them, exports and backups already
+taken, the audit log, the change stream, an index in an external vector store); a subject under
+legal hold keeps its state documents and says so there. The subject export
+(`POST /v1/admin/subjects/export`) has `agent_state` and the same `not_reached`.
+
 Subject erasure destroys the subject's key first, then deletes the subject's records and
 every index entry of those records (by their document entries), in the same commits as the
 records.

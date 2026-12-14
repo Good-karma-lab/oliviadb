@@ -62,8 +62,19 @@ pub fn canonical_words(s: &str) -> Vec<String> {
         out.push(t);
     }
     let mut res: Vec<String> = vec![];
+    // In the time part of an ISO 8601 duration (`PT2M`, `PT1H30M`: ISO 8601-1 4.4.3.2) `M` is
+    // minutes, not metres.
+    let mut in_time = false;
     for (i, t) in out.iter().enumerate() {
         if (t == "pt" || t == "p") && out.get(i + 1).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            in_time = t == "pt";
+            continue;
+        }
+        if in_time && !(t.bytes().all(|b| b.is_ascii_digit()) || matches!(t.as_str(), "h" | "m" | "s")) {
+            in_time = false;
+        }
+        if in_time && t == "m" {
+            res.push("min".to_string());
             continue;
         }
         res.push(
@@ -152,7 +163,33 @@ impl TokenCounter for ApproxTokens {
 }
 
 /// Turns text into a vector (unit length).
+/// The start of the text of a failure of a model service that retrying will not change (a
+/// refused key, a request the service rejects with a 4xx other than 408 and 429, another
+/// number of dimensions than `dims` says): the memory still refuses the request, but the
+/// server answers it as not retryable, with the operator-facing text that follows.
+pub const MODEL_REFUSED: &str = "model refused, not retryable";
+
+/// What a model behind a network service has done since the server started
+/// (`GET /v1/admin/stats`, `models`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelHealth {
+    pub model: String,
+    /// Requests (after their retries) answered and failed.
+    pub calls: u64,
+    pub failures: u64,
+    /// Failures since the last success (0: the last request worked).
+    pub consecutive_failures: u64,
+    pub last_error: Option<String>,
+    /// Unix milliseconds of the last failure and the last success.
+    pub last_error_at_ms: Option<u64>,
+    pub last_ok_at_ms: Option<u64>,
+}
+
 pub trait Embedder: Send + Sync {
+    /// How the model behind a service has been answering (none for a built-in model).
+    fn health(&self) -> Option<ModelHealth> {
+        None
+    }
     fn embed(&self, s: &str) -> Vec<f32>;
     /// A search query (models trained with a query instruction add it here; default: as text).
     fn embed_query(&self, s: &str) -> Vec<f32> {
@@ -165,6 +202,12 @@ pub trait Embedder: Send + Sync {
     /// index then keeps none, and a reader embeds the document's text when it needs one.
     fn stored(&self) -> bool {
         true
+    }
+    /// Whether the embedder masks every text itself before the model sees it (`send_masked`
+    /// of a service): the vector of a text is then the vector of its masked form, and the
+    /// memory sends the text once.
+    fn sends_masked(&self) -> bool {
+        false
     }
     fn dims(&self) -> usize;
     /// [`Embedder::embed`] for an embedder that can fail (a model behind a network service):
@@ -188,6 +231,10 @@ pub trait Embedder: Send + Sync {
 
 /// Scores how well passages answer a query (a cross-encoder); higher is better.
 pub trait Reranker: Send + Sync {
+    /// See [`Embedder::health`].
+    fn health(&self) -> Option<ModelHealth> {
+        None
+    }
     fn score(&self, query: &str, passages: &[&str]) -> Vec<f32>;
     fn model_id(&self) -> &str;
     /// [`Reranker::score`] for a reranker that can fail (a service): one score per passage.
@@ -284,8 +331,13 @@ pub struct Bm25 {
 
 impl Bm25 {
     pub fn add(&mut self, id: u64, text: &str) {
+        self.add_terms(id, terms(text));
+    }
+
+    /// [`Bm25::add`] for terms the caller split already (`terms(text)`), so that the split
+    /// can happen before the index's lock is taken.
+    pub fn add_terms(&mut self, id: u64, ts: Vec<String>) {
         self.remove(id);
-        let ts = terms(text);
         let dl = ts.len() as u32;
         self.lens.insert(id, dl);
         self.total += ts.len() as u64;
@@ -597,12 +649,18 @@ pub trait TextMasker: Send + Sync {
 
 /// `text` with every span replaced by `[KIND]`.
 pub fn apply_mask(text: &str, spans: &[(usize, usize, String)]) -> String {
+    let marks = placeholders(text);
     let mut v: Vec<&(usize, usize, String)> = spans.iter().collect();
     v.sort_by_key(|s| s.0);
     let mut out = String::new();
     let mut at = 0;
     for (s, e, k) in v {
         if *s < at || *e > text.len() {
+            continue;
+        }
+        // Masking is idempotent: a span that touches a placeholder the text already
+        // holds (`[PERSON]`) is not masked again (it would become `[[PERSON]]`).
+        if marks.iter().any(|&(a, b)| *s < b && a < *e) {
             continue;
         }
         out += &text[at..*s];
@@ -613,9 +671,49 @@ pub fn apply_mask(text: &str, spans: &[(usize, usize, String)]) -> String {
     out
 }
 
+/// The byte ranges of the placeholders `[KIND]` (capital letters and underscores) in `text`.
+pub fn placeholders(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'[' {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_uppercase() || b[j] == b'_') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b']' && j - i > 2 {
+                out.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_8601_minutes_and_hours_match_their_words() {
+        assert!(value_in_text("it takes 2 minutes", "PT2M"));
+        assert!(value_in_text("it takes 90 minutes", "PT90M"));
+        assert!(value_in_text("waits 1 hour 30 minutes", "PT1H30M"));
+        assert!(value_in_text("waits 30 seconds", "PT30S"));
+    }
+
+    #[test]
+    fn masking_leaves_its_own_placeholders_alone() {
+        let once = "[PERSON] moved to [LOCATION]; mail [EMAIL]";
+        // A model that tags the placeholder text itself, or a part of it.
+        let spans = vec![(0, 8, "PERSON".to_string()), (1, 7, "PERSON".to_string()), (18, 28, "ORGANIZATION".to_string()), (31, 36, "X".to_string())];
+        assert_eq!(apply_mask(once, &spans), once);
+        // Real text beside a placeholder is still masked.
+        assert_eq!(apply_mask("[PERSON] met Bob", &[(13, 16, "PERSON".into())]), "[PERSON] met [PERSON]");
+    }
 
     #[test]
     fn bm25_and_embedder() {

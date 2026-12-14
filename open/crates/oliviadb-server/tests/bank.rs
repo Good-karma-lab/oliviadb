@@ -26,6 +26,7 @@ profile loader for service "loader" {
   get    Customer/{id}/**
   get    Merchant/{id}
   insert Customer
+  update Customer/{id}
   insert Customer/{id}/Account
   insert Customer/{id}/Account/{n}/Txn
   insert Customer/{id}/Card
@@ -130,12 +131,21 @@ async fn the_bank_example_under_its_profiles() {
     assert_eq!(st, 422, "{v}");
     let (st, v) = call(a, "POST", "/v1/aggregates/Customer/C1/Card/4000000000000002", "k-loader", Some(json!({"fields": {"account": "A7"}}))).await;
     assert_eq!(st, 422, "{v}");
+    // A field of another case than the kind says is named in the error (issue 130: it said
+    // that birth_date was missing), on a patch as on a post.
+    let (st, v) = call(a, "PATCH", "/v1/aggregates/Customer/C1", "k-loader", Some(json!({"fields": {"reg_no": "HRB 7"}}))).await;
+    assert_eq!(st, 422, "{v}");
+    assert_eq!(v["field"], "reg_no", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("reg_no"), "{v}");
     // on delete restrict: the merchant (explicit) and the account (the default).
     let (st, v) = call(a, "DELETE", "/v1/aggregates/Merchant/M1", "k-loader", None).await;
     assert_eq!(st, 409, "{v}");
     let (st, v) = call(a, "DELETE", "/v1/aggregates/Customer/C1/Account/A1", "k-loader", None).await;
     assert_eq!(st, 409, "{v}");
     assert!(v["detail"].as_str().unwrap().contains("Customer/C1/Card/4111111111111111"), "{v}");
+    // The members say it as fields: what is kept, who refers to it, through which field.
+    assert_eq!((v["target"].as_str(), v["existing"].as_str()), (Some("Customer/C1/Account/A1"), Some("Customer/C1/Card/4111111111111111")), "{v}");
+    assert!(v["field"].is_string(), "{v}");
 
     // A subject's record is stored sealed; a merchant (no subject) in clear.
     let stored = app.core.memory().state.native_read(|db, ts| {

@@ -23,6 +23,7 @@ aggregate Customer {
   child Account [number: string(8)] unique {
     1 balance: decimal(18,2)
   }
+  child Alias [kind: string(1)] duplicate { 1 v: string(20) }
 }
 aggregate Ledger {
   key id: string(8)
@@ -36,6 +37,7 @@ aggregate Patient {
 profile loader for service "loader" {
   insert Customer
   insert Customer/{id}/Account
+  insert Customer/{id}/Alias
   insert Ledger
   insert Patient
   update Customer/{id}
@@ -54,6 +56,7 @@ profile advisor for agent "advisor" {
   propose update Customer/{id}/Account/{n} fields(balance)
   propose insert Customer/{id}/Account
   propose delete Customer/{id}/Account/{n}
+  propose delete Customer/{id}/Alias/{k}
   propose update Ledger/{id}
   propose update Patient/{id}
 }
@@ -67,6 +70,10 @@ profile manager for service "manager" {
   get Customer/{id}/**
   get Ledger/{id}
   get Patient/{id}
+}
+profile narrow for service "narrow" {
+  approve proposals of advisor
+  get Customer/{id} fields(name)
 }
 profile blind for service "blind" {
   approve proposals of advisor
@@ -136,6 +143,7 @@ async fn start_app(name: &str, proposals: bool) -> (Addr, Log, std::path::PathBu
             key("k-scout", "scout", rw()),
             key("k-mgr", "manager", rw()),
             key("k-blind", "blind", rw()),
+            key("k-narrow", "narrow", rw()),
             key("k-mgr2", "manager2", rw()),
             key("k-clerk", "clerk", rw()),
             key("k-ops", "ops", vec![Profile::Read, Profile::Admin]),
@@ -363,6 +371,13 @@ async fn approval_applies_a_cross_aggregate_proposal_as_one_transaction() {
     let tx = log.events("txn");
     assert_eq!(tx.len(), 1, "{tx:?}");
     assert_eq!(tx[0]["records"], json!([["Customer", "C1"], ["Ledger", "L1"]]));
+    // Issue 131: the transaction line says which proposal it applies, who approved it and why.
+    assert_eq!(
+        (&tx[0]["proposal"], &tx[0]["approved_by"], &tx[0]["approval_reason"]),
+        (&json!(id), &json!("manager"), &json!("checked with the customer")),
+        "{:?}",
+        tx[0]
+    );
     cleanup(d);
 }
 
@@ -382,6 +397,7 @@ async fn a_record_that_changed_makes_the_proposal_stale_and_nothing_is_applied()
     let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/approve"), "k-mgr", Some(json!({}))).await;
     assert_eq!((st, &v["type"]), (409, &json!("proposal-stale")), "{v}");
     assert!(v["detail"].as_str().unwrap().contains("Ledger/L1"), "the clear error names the record: {v}");
+    assert_eq!(v["proposal"], json!(id), "the stale answer names the proposal as a member: {v}");
     // All or none: the customer's region, which did not change, was not applied either.
     assert_eq!(field(a, "Customer/C1", "region").await, "EU");
     assert_eq!(field(a, "Ledger/L1", "total").await, "9.00");
@@ -411,6 +427,9 @@ async fn reject_records_who_and_why_and_withdraw_is_the_authors() {
     let id = p["id"].as_str().unwrap();
     let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/reject"), "k-mgr", Some(json!({}))).await;
     assert_eq!(st, 422, "a rejection says why: {v}");
+    // Without a body, as `approve` accepts: a missing reason is 422, not a malformed body (issue 131).
+    let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/reject"), "k-mgr", None).await;
+    assert_eq!((st, &v["type"]), (422, &json!("invalid-request")), "{v}");
     let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/reject"), "k-adv", Some(json!({"reason": "x"}))).await;
     assert_eq!(st, 403, "an author does not reject: {v}");
     let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/reject"), "k-mgr", Some(json!({"reason": "wrong region"}))).await;
@@ -799,5 +818,76 @@ async fn a_listing_closes_expired_proposals_so_the_pending_index_holds_live_ones
     // They are still there, as expired, for those who ask for them.
     let (_, l) = call(a, "GET", "/v1/proposals?status=expired", "k-mgr", None).await;
     assert_eq!(l["proposals"].as_array().unwrap().len(), 5, "{l}");
+    cleanup(d);
+}
+
+/// A twin named by position in a proposal is pinned to its ordinal when the proposal is
+/// submitted (issue 122): the diff and the approval name the node the agent meant, however the
+/// twins move meanwhile. spec/schema.md 6.3 and path-keys.md (`~ordinal` names a twin, `@n`
+/// the one that stands at n now).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twin_named_by_position_in_a_proposal_stays_the_node_it_named() {
+    let (a, _log, d) = start("pin-twin").await;
+    load(a).await;
+    for v in ["old1", "old2"] {
+        let (st, r) = call(a, "POST", "/v1/aggregates/Customer/C1/Alias/K", "k-loader", Some(json!({"fields": {"v": v}}))).await;
+        assert_eq!(st, 201, "{r}");
+    }
+    let (st, r) = call(a, "POST", "/v1/aggregates/Customer/C1/Alias/K", "k-loader", Some(json!({"fields": {"v": "NEW"}, "position": "first"}))).await;
+    assert_eq!(st, 201, "{r}");
+    let (st, p) = submit(a, "k-adv", "remove NEW", json!([{"op": "delete", "path": "Customer/C1/Alias/K@0"}])).await;
+    assert_eq!(st, 201, "{p}");
+    let id = p["id"].as_str().unwrap();
+    let (_, v) = call(a, "GET", &format!("/v1/proposals/{id}"), "k-mgr", None).await;
+    let path = v["ops"][0]["path"].as_str().unwrap().to_string();
+    assert!(path.contains('~') && !path.contains('@'), "pinned to an ordinal: {v}");
+    assert_eq!(v["ops"][0]["before"]["v"], "NEW", "{v}");
+    // Another twin takes position 0 meanwhile.
+    let (st, r) = call(a, "POST", "/v1/aggregates/Customer/C1/Alias/K", "k-loader", Some(json!({"fields": {"v": "NEWER"}, "position": "first"}))).await;
+    assert_eq!(st, 201, "{r}");
+    let (_, v) = call(a, "GET", &format!("/v1/proposals/{id}"), "k-mgr", None).await;
+    assert_eq!(v["ops"][0]["before"]["v"], "NEW", "still the node the agent named: {v}");
+    let (st, v) = call(a, "POST", &format!("/v1/proposals/{id}/approve"), "k-mgr", Some(json!({"reason": "ok"}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, l) = call(a, "GET", "/v1/aggregates/Customer/C1/Alias?limit=10", "k-loader", None).await;
+    let left: Vec<&str> = l["nodes"].as_array().unwrap().iter().map(|n| n["fields"]["v"].as_str().unwrap()).collect();
+    assert_eq!(left, ["NEWER", "old1", "old2"], "{l}");
+    // A position nobody holds is refused at submission.
+    let (st, r) = submit(a, "k-adv", "x", json!([{"op": "delete", "path": "Customer/C1/Alias/K@9"}])).await;
+    assert_eq!(st, 404, "{r}");
+    cleanup(d);
+}
+
+/// `unchanged` and `check` of a transaction do not take a position (issue 122): it names
+/// whatever twin stands there at commit, not the node that was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_and_check_refuse_a_twin_named_by_position() {
+    let (a, _log, d) = start("unchanged-pos").await;
+    load(a).await;
+    let (st, r) = call(a, "POST", "/v1/aggregates/Customer/C1/Alias/K", "k-loader", Some(json!({"fields": {"v": "x"}}))).await;
+    assert_eq!(st, 201, "{r}");
+    let (st, r) = call(a, "POST", "/v1/txn", "k-loader", Some(json!({"ops": [{"op": "unchanged", "path": "Customer/C1/Alias/K@0", "since": "1"}]}))).await;
+    assert_eq!(st, 422, "{r}");
+    assert!(text(&r["detail"]).contains("~ordinal"), "{r}");
+    cleanup(d);
+}
+
+/// An approver that does not see a changed field is told that something it cannot see changes
+/// (issue 123): the operation is not shown as one that changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_approver_cannot_see_is_counted_not_hidden() {
+    let (a, _log, d) = start("hidden-changes").await;
+    load(a).await;
+    let (st, p) = submit(a, "k-adv", "move", json!([region("C1", "US")])).await;
+    assert_eq!(st, 201, "{p}");
+    let id = p["id"].as_str().unwrap();
+    let (st, v) = call(a, "GET", &format!("/v1/proposals/{id}"), "k-narrow", None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["ops"][0]["changes"], json!({}), "{v}");
+    assert_eq!(v["ops"][0]["hidden_changes"], json!(1), "{v}");
+    assert!(!v.to_string().contains("\"US\""), "the value stays hidden: {v}");
+    // An approver that sees the field has no such member.
+    let (_, v) = call(a, "GET", &format!("/v1/proposals/{id}"), "k-mgr", None).await;
+    assert!(v["ops"][0].get("hidden_changes").is_none(), "{v}");
     cleanup(d);
 }

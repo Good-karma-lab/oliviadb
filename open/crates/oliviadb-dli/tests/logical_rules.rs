@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial
 //! Logical relationships (level 5), delete rules L and B and path inserts through
 //! logical databases, OliviaDB's own tests.
 
@@ -222,4 +222,29 @@ fn path_insert_through_a_logical_database_in(split: bool) {
     let (st, _) = r.call(&mut sys, 2, "ISRT", &["ORDER   *D", "ITEMPART "], "O003ACME    P0010002P001BOLT");
     assert_eq!((st, r.fb(2).as_str()), (Status::AJ, "ITEMPART:        "));
     assert_eq!(r.call(&mut sys, 0, "GU", &["ORDER   (ORDNO   = O003)"], "").0, Status::GE);
+}
+
+// Messages and Codes, Volume 4, "DL/I status codes", II (p.160): the
+// sequential position is just before the duplicate, including a logical twin.
+both!(logical_isrt_ii_positions_before_the_duplicate, logical_isrt_ii_positions_before_the_duplicate_across_stores, logical_isrt_ii_in);
+fn logical_isrt_ii_in(split: bool) {
+    let mut sys = system(split);
+    let mut r = Run::new(&mut sys);
+    load(&mut sys, &mut r);
+    let o1 = "ORDER   (ORDNO   = O001)";
+    let o2 = "ORDER   (ORDNO   = O002)";
+    let p1 = "PART    (PARTNO  = P001)";
+    let p2 = "PART    (PARTNO  = P002)";
+
+    assert_eq!(r.call(&mut sys, 2, "GU", &[o2], "").0, Status::OK);
+    assert_eq!(r.call(&mut sys, 2, "ISRT", &["ORDER    "], "O001ACME    ").0, Status::II);
+    assert_eq!(r.call(&mut sys, 2, "GN", &[], ""), (Status::OK, "O001ACME".into()));
+
+    assert_eq!(r.call(&mut sys, 2, "GU", &[o2], "").0, Status::OK);
+    assert_eq!(r.call(&mut sys, 2, "ISRT", &[o1, "ITEMPART "], "P0020005P002NUT       ").0, Status::II);
+    assert_eq!(r.call(&mut sys, 2, "GN", &[], ""), (Status::OK, "P0020005P002NUT".into()));
+
+    assert_eq!(r.call(&mut sys, 3, "GU", &[p2], "").0, Status::OK);
+    assert_eq!(r.call(&mut sys, 3, "ISRT", &[p1, "PARTORD  "], "O0020001O002INITECH").0, Status::II);
+    assert_eq!(r.call(&mut sys, 3, "GN", &[], ""), (Status::OK, "O0020001O002INITECH".into()));
 }

@@ -17,7 +17,7 @@
 
 mod dsl_server;
 
-use dsl_server::{bank, bank_conflict, bank_next, root, start, start_evolved, start_profiles};
+use dsl_server::{OPTIONAL, STOCK, bank, bank_conflict, bank_next, root, start, start_evolved, start_optional, start_profiles, start_stock};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -154,4 +154,54 @@ fn typed_python_code_of_the_bank_example() {
         let err = String::from_utf8_lossy(&o.stdout);
         assert!(!o.status.success() && err.contains(why), "{prog} must not type-check ({why}):\n{err}");
     }
+}
+
+#[test]
+fn typed_python_code_of_optional_fields() {
+    let Some((sdk, mypy_bin)) = py_sdk() else { return };
+    let b = start_optional("python-optional");
+    let dir = b.dir.join("python");
+    std::fs::create_dir_all(&dir).unwrap();
+    generate(OPTIONAL, None, &dir, "people");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    std::fs::copy(src.join("optional.py"), dir.join("prog_optional.py")).unwrap();
+    ok(&mypy(&mypy_bin, &sdk, &dir, &["people", "prog_optional.py"]), "mypy");
+    let o = Command::new("python3")
+        .arg("prog_optional.py")
+        .current_dir(&dir)
+        .env("PYTHONPATH", format!("{}:{}", sdk.display(), dir.display()))
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-opt")
+        .output()
+        .unwrap();
+    ok(&o, "python3 prog_optional.py");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn typed_python_code_of_sum_min_and_max() {
+    let Some((sdk, mypy_bin)) = py_sdk() else { return };
+    let b = start_stock("python-stock");
+    let dir = b.dir.join("python");
+    std::fs::create_dir_all(&dir).unwrap();
+    generate(STOCK, Some("stk"), &dir, "stock_stk");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    std::fs::copy(src.join("stock.py"), dir.join("prog_stock.py")).unwrap();
+    // The generated `Shelf.Fields` and the program type-check (`--strict`); the masked field has no handle.
+    ok(&mypy(&mypy_bin, &sdk, &dir, &["stock_stk", "prog_stock.py"]), "mypy");
+    let generated = std::fs::read_to_string(dir.join("stock_stk/__init__.py")).unwrap();
+    let fields = generated.split("    class Fields:").nth(1).unwrap().split("    @staticmethod").next().unwrap();
+    assert!(fields.contains("count:") && fields.contains("price:") && !fields.contains("secret"), "{fields}");
+    let o = Command::new("python3")
+        .arg("prog_stock.py")
+        .current_dir(&dir)
+        .env("PYTHONPATH", format!("{}:{}", sdk.display(), dir.display()))
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-stk")
+        .output()
+        .unwrap();
+    ok(&o, "python3 prog_stock.py");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
 }

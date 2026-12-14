@@ -49,6 +49,33 @@ pub const NATIVE_LAYOUTS: &[u8] = b"\xFF\xFFL";
 const KEY_MARK: u8 = 0x01;
 /// The scope of items every principal of a tenant sees.
 pub const TENANT_SCOPE: &str = "*";
+/// What the scope of a team's items starts with. Byte 2 starts it, so it is no principal's
+/// scope ([`StateStore::validate_identity`] refuses such a principal) and not the tenant's.
+pub const TEAM_SCOPE_PREFIX: &str = "\u{2}team:";
+
+/// The scope of the items of team `team`.
+pub fn team_scope(team: &str) -> String {
+    format!("{TEAM_SCOPE_PREFIX}{team}")
+}
+
+/// A scope more than one principal reads: the tenant's or a team's.
+fn is_shared_scope(scope: &str) -> bool {
+    scope == TENANT_SCOPE || scope.starts_with(TEAM_SCOPE_PREFIX)
+}
+
+/// The scopes a caller reads, in the order of precedence: its own, its teams' (sorted,
+/// each once), the tenant's (unless `private_only`, which reads the caller's own alone).
+fn read_scopes(principal: &str, teams: &[String], private_only: bool) -> Vec<String> {
+    let mut v = vec![principal.to_string()];
+    if !private_only {
+        let mut t: Vec<String> = teams.iter().map(|x| team_scope(x)).collect();
+        t.sort();
+        t.dedup();
+        v.extend(t);
+        v.push(TENANT_SCOPE.to_string());
+    }
+    v
+}
 /// The namespaces used by the Mem0 facade, including its extra copies of memory text.
 pub const MEM0_MEMORIES: [&str; 2] = ["mem0", "memories"];
 pub const MEM0_HISTORY: &str = "~history";
@@ -64,7 +91,7 @@ pub struct Item {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub expires_ms: Option<u64>,
-    /// "private" or "tenant".
+    /// "private", "team" or "tenant".
     pub visibility: &'static str,
     /// Search score (search results only).
     pub score: Option<f32>,
@@ -99,7 +126,10 @@ pub struct Put {
     pub vector: Option<Vec<f32>>,
     /// Visible to every principal of the tenant.
     pub tenant_visible: bool,
-    /// For a tenant-visible item created by this write: any principal of the tenant may
+    /// Visible to the principals of this team (the writer must be a member: only
+    /// [`StateStore::transact_as`] writes team items). Not with `tenant_visible`.
+    pub team: Option<String>,
+    /// For a tenant- or team-visible item created by this write: any principal of the tenant may
     /// change it, with `expected_version` (compare-and-set). Without it only the principal
     /// that created the item changes or deletes it; the others read it.
     pub shared: bool,
@@ -203,6 +233,11 @@ impl From<oliviadb_core::Error> for StateError {
             // The write freeze (a storage error on this node): retryable, here after the
             // operator clears it or on the standby (docs/operations.md).
             oliviadb_core::Error::Poisoned | oliviadb_core::Error::Busy(_) => StateError::Unavailable(e.to_string()),
+            // A storage error of a write: the engine froze the node when it failed to append the
+            // write to its log, so the write was not applied and is safe to send again once the
+            // operator has cleared the cause (the cause is in the text). A sync that fails after
+            // the write was logged never reaches here: it is `Unconfirmed`, outcome unknown.
+            oliviadb_core::Error::Io(_) => StateError::Unavailable(format!("storage error, the write was not applied: {e}")),
             e => StateError::Engine(e),
         }
     }
@@ -271,6 +306,8 @@ struct Space {
 
 pub struct StateStore {
     db: TxDb,
+    /// The tree's version and sync handles, taken without the tree's lock (group commit).
+    sync_pub: Arc<oliviadb_core::syncpub::SyncPub>,
     keys: Arc<KeyStore>,
     embedder: Arc<dyn Embedder>,
     clock: Arc<dyn Clock>,
@@ -292,6 +329,7 @@ pub struct StateView<'a> {
     store: &'a StateStore,
     tenant: &'a str,
     principal: &'a str,
+    teams: &'a [String],
     private_only: bool,
     projection: Option<Projection<'a>>,
 }
@@ -343,8 +381,8 @@ impl Projection<'_> {
 }
 
 impl StateView<'_> {
-    fn scopes(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.principal).chain((!self.private_only).then_some(TENANT_SCOPE))
+    fn scopes(&self) -> Vec<String> {
+        read_scopes(self.principal, self.teams, self.private_only)
     }
 
     /// Project a value returned by a state write, without rewriting the stored document.
@@ -378,12 +416,13 @@ impl StateView<'_> {
     }
 
     pub fn get(&self, ns: &[String], key: &str) -> Result<Option<Item>> {
-        let scopes = StateStore::scopes(self.principal);
-        Ok(self.store.get_in(self.tenant, &scopes[..if self.private_only { 1 } else { 2 }], ns, key)?.map(|i| self.show(i)))
+        let scopes = self.scopes();
+        let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        Ok(self.store.get_in(self.tenant, &scopes, ns, key)?.map(|i| self.show(i)))
     }
 
     pub fn list_page(&self, ns: &[String], after: Option<&str>, limit: usize, reverse: bool) -> Result<Page<Item>> {
-        let mut page = self.store.list_page_in(self.tenant, self.principal, self.private_only, ns, after, limit, reverse)?;
+        let mut page = self.store.list_page_in(self.tenant, self.principal, self.teams, self.private_only, ns, after, limit, reverse)?;
         for item in &mut page.items {
             self.render(&item.namespace, &mut item.value);
         }
@@ -571,7 +610,7 @@ fn matches(value: &Value, filter: &BTreeMap<String, Value>) -> bool {
 
 impl StateStore {
     pub fn open(dir: &str, keys: Arc<KeyStore>, embedder: Arc<dyn Embedder>, clock: Arc<dyn Clock>) -> Result<StateStore> {
-        let db = Db::open(OsVfs::arc(), dir, Options { sync: false, ..Options::default() }, clock.clone())?;
+        let db = Db::open(OsVfs::arc(), dir, Options { sync: false, ..Options::point_reads() }, clock.clone())?;
         StateStore::open_with_db(db, keys, embedder, clock, None)
     }
 
@@ -586,7 +625,9 @@ impl StateStore {
     ) -> Result<StateStore> {
         let mut db = db;
         db.set_change_journal_of(NATIVE_JOURNAL.to_vec(), NATIVE.to_vec());
+        let sync_pub = db.sync_pub();
         let s = StateStore {
+            sync_pub,
             db: TxDb::new(db),
             keys,
             embedder,
@@ -599,6 +640,17 @@ impl StateStore {
         };
         s.rebuild()?;
         Ok(s)
+    }
+
+    /// The write freeze of the state tree (native aggregates and agent state), if any: answered
+    /// at once, a tree a writer holds right now is not waited for.
+    /// How the transactions of the state tree have gone (attempts, pessimistic attempts).
+    pub fn tx_stats(&self) -> oliviadb_core::otx::TxStats {
+        self.db.tx_stats()
+    }
+
+    pub fn frozen(&self) -> Option<oliviadb_core::node::Freeze> {
+        self.db.try_read().and_then(|db| db.frozen())
     }
 
     /// Run `f` on the store's tree (replication: syncing, history, commit taps, limits).
@@ -638,17 +690,18 @@ impl StateStore {
     /// replicated (the tree's visible limit, set by replication), the principal's own
     /// items at once.
     fn read_ts(db: &Db, scope: &str) -> u64 {
-        if scope == TENANT_SCOPE { db.visible_ts() } else { u64::MAX }
+        if is_shared_scope(scope) { db.visible_ts() } else { u64::MAX }
     }
 
     /// Wait until every commit so far is synced (group commit) and, with replication, on
     /// the standby.
     /// It runs after the caller's commit: a failure is [`StateError::Unconfirmed`].
     fn durable(&self) -> Result<()> {
-        let ts = self.db.lock().unwrap_or_else(|e| e.into_inner()).last_ts();
+        let ts = self.sync_pub.appended();
         let unconfirmed = |reason: String| StateError::Unconfirmed { version: ts, reason };
-        self.group.wait_on(|| self.db.lock().unwrap_or_else(|e| e.into_inner())).map_err(|e| unconfirmed(e.to_string()))?;
+        self.group.wait_pub(&self.sync_pub, || self.db.lock().unwrap_or_else(|e| e.into_inner()).sync_log()).map_err(|e| unconfirmed(e.to_string()))?;
         if let Some(g) = &self.gate {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Replication);
             g.wait_state_replicated(ts).map_err(unconfirmed)?;
         }
         Ok(())
@@ -671,10 +724,15 @@ impl StateStore {
     pub fn validate_identity(tenant: &str, principal: &str) -> Result<()> {
         check_part(tenant, "tenant")?;
         check_part(principal, "principal")?;
-        if principal == TENANT_SCOPE {
-            return Err(StateError::Invalid("principal is reserved for tenant state".into()));
+        if principal == TENANT_SCOPE || principal.starts_with('\u{2}') {
+            return Err(StateError::Invalid("principal is reserved for tenant or team state".into()));
         }
         Ok(())
+    }
+
+    /// A team name that may name a scope.
+    pub fn validate_team(team: &str) -> Result<()> {
+        check_part(team, "team")
     }
 
     pub(crate) fn view<'a>(
@@ -683,11 +741,12 @@ impl StateStore {
         principal: &'a str,
         policy: &'a Policy,
         masker: Option<&'a dyn TextMasker>,
+        teams: &'a [String],
         private_only: bool,
     ) -> Result<StateView<'a>> {
         let projection =
             if policy.mask_personal_data || !policy.masks.is_empty() { Some(Projection { policy, masker, key: self.tenant_key(tenant)? }) } else { None };
-        Ok(StateView { store: self, tenant, principal, private_only, projection })
+        Ok(StateView { store: self, tenant, principal, teams, private_only, projection })
     }
 
     fn seal(&self, tenant: &str, k: &[u8], r: &Rec) -> Result<Vec<u8>> {
@@ -816,6 +875,7 @@ impl StateStore {
     /// The embedder's vector of `text`; an embedder that fails (a service) refuses as
     /// unavailable, retry.
     fn embed_text(&self, text: &str) -> Result<Vec<f32>> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
         let e = &self.embedder;
         if text.trim().is_empty() {
             return Ok(vec![0.0; e.dims()]);
@@ -828,26 +888,51 @@ impl StateStore {
     }
 
     fn index_with(&self, tenant: &str, scope: &str, k: &[u8], r: &Rec, vector: Option<Vec<f32>>) {
+        // The work that needs no lock (splitting the text into terms, the embedding, the unit
+        // vector) is done before the space's write lock is taken: every write of a tenant
+        // and scope passes through it, and a hot counter's writers queued behind each
+        // other's embedding.
+        let prepared = if r.index.as_ref().is_some_and(|f| f.is_empty()) {
+            None
+        } else {
+            let text = text_of(&r.value, &r.index);
+            let terms = crate::text::terms(&text);
+            let mut v = vector.unwrap_or_else(|| {
+                let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
+                self.embedder.embed(&text)
+            });
+            unit(&mut v);
+            Some((terms, v))
+        };
         let mut sp = self.spaces.write().unwrap();
         let s = sp.entry((tenant.to_string(), scope.to_string())).or_default();
         if let Some(id) = s.ids.remove(k) {
-            s.keys.remove(&id);
-            s.bm25.remove(id);
-            s.vecs.remove(id);
+            Self::remove_index(s, id);
         }
-        if r.index.as_ref().is_some_and(|f| f.is_empty()) {
-            return;
-        }
+        let Some((terms, v)) = prepared else { return };
         let mut n = self.next.lock().unwrap();
         *n += 1;
         let id = *n;
-        let text = text_of(&r.value, &r.index);
-        s.bm25.add(id, &text);
-        let mut v = vector.unwrap_or_else(|| self.embedder.embed(&text));
-        unit(&mut v);
-        s.vecs.add(id, v);
+        {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Bm25Index);
+            s.bm25.add_terms(id, terms);
+        }
+        {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::VectorIndex);
+            s.vecs.add(id, v);
+        }
         s.ids.insert(k.to_vec(), id);
         s.keys.insert(id, k.to_vec());
+    }
+
+    fn remove_index(s: &mut Space, id: u64) {
+        s.keys.remove(&id);
+        {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Bm25Index);
+            s.bm25.remove(id);
+        }
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::VectorIndex);
+        s.vecs.remove(id);
     }
 
     fn unindex(&self, tenant: &str, scope: &str, k: &[u8]) {
@@ -855,9 +940,7 @@ impl StateStore {
         if let Some(s) = sp.get_mut(&(tenant.to_string(), scope.to_string()))
             && let Some(id) = s.ids.remove(k)
         {
-            s.keys.remove(&id);
-            s.bm25.remove(id);
-            s.vecs.remove(id);
+            Self::remove_index(s, id);
         }
     }
 
@@ -883,7 +966,13 @@ impl StateStore {
             created_ms: r.created,
             updated_ms: r.updated,
             expires_ms: r.exp,
-            visibility: if scope == TENANT_SCOPE { "tenant" } else { "private" },
+            visibility: if scope == TENANT_SCOPE {
+                "tenant"
+            } else if scope.starts_with(TEAM_SCOPE_PREFIX) {
+                "team"
+            } else {
+                "private"
+            },
             score: None,
         })
     }
@@ -906,6 +995,9 @@ impl StateStore {
         check_part(tenant, "tenant")?;
         // The vector before any lock (an embedder that is a service answers in its time).
         let emb = self.emb_for(&value, opt)?;
+        if opt.team.is_some() {
+            return Err(StateError::Invalid("a team item is written in a transaction of a caller with teams (transact_as)".into()));
+        }
         let scope = if opt.tenant_visible { TENANT_SCOPE } else { principal };
         let k = item_key(tenant, scope, ns, key);
         let mut vk = b"v".to_vec();
@@ -947,7 +1039,7 @@ impl StateStore {
     /// its owner, and the writer must be allowed to change it ([`may_change`]); its owner
     /// may change whether it is shared.
     fn owner_of(old: Option<&Rec>, opt: &Put, principal: &str, ns: &[String], key: &str) -> Result<(Option<String>, bool)> {
-        if !opt.tenant_visible {
+        if !(opt.tenant_visible || opt.team.is_some()) {
             return Ok((None, false));
         }
         match old {
@@ -972,12 +1064,26 @@ impl StateStore {
 
     fn append_in(&self, tenant: &str, principal: &str, ns: &[String], value: Value, opt: &Put, private_only: bool) -> Result<(String, u64)> {
         let scopes = Self::scopes(principal);
-        let last = self.list_n(tenant, &scopes[..if private_only { 1 } else { 2 }], ns, None, 1, true)?;
-        let floor = last.first().and_then(|i| i.key.parse::<u64>().ok()).map_or(0, |n| n + 1);
-        let n = floor.max(self.now() * 1000);
-        let key = format!("{n:020}");
-        let v = self.put(tenant, principal, ns, &key, value, &Put { expected_version: Some(0), ..opt.clone() })?;
-        Ok((key, v))
+        // The server picks the key, so two appends that pick the same one are not a
+        // conflict the caller can do anything about: the loser looks again at the end of
+        // the namespace and takes the next key. Appends commute (agent-state.md).
+        let mut attempts = 0u32;
+        loop {
+            let last = self.list_n(tenant, &scopes[..if private_only { 1 } else { 2 }], ns, None, 1, true)?;
+            let floor = last.first().and_then(|i| i.key.parse::<u64>().ok()).map_or(0, |n| n + 1);
+            let n = floor.max(self.now() * 1000);
+            let key = format!("{n:020}");
+            match self.put(tenant, principal, ns, &key, value.clone(), &Put { expected_version: Some(0), ..opt.clone() }) {
+                Ok(v) => return Ok((key, v)),
+                Err(StateError::Conflict { expected: 0, .. }) if attempts < 1000 => {
+                    attempts += 1;
+                    if attempts > 8 {
+                        std::thread::yield_now();
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Read an item (own first, then the tenant's).
@@ -1012,13 +1118,28 @@ impl StateStore {
     /// commits atomically once nothing it read has changed; after `policy.optimistic`
     /// restarts it locks what it touched. A lock timeout is [`StateError::Unavailable`]
     /// (retryable). Returns the body's result and how the transaction went.
-    pub fn transact<R>(&self, tenant: &str, principal: &str, policy: TxPolicy, mut body: impl FnMut(&mut StateTx) -> Result<R>) -> Result<(R, TxReport)> {
+    pub fn transact<R>(&self, tenant: &str, principal: &str, policy: TxPolicy, body: impl FnMut(&mut StateTx) -> Result<R>) -> Result<(R, TxReport)> {
+        self.transact_as(tenant, principal, &[], policy, body)
+    }
+
+    /// [`StateStore::transact`] for a caller that is a member of `teams`: it reads its
+    /// teams' items too (after its own, before the tenant's) and may write them
+    /// ([`Put::team`], [`StateTx::get_in`]).
+    pub fn transact_as<R>(
+        &self,
+        tenant: &str,
+        principal: &str,
+        teams: &[String],
+        policy: TxPolicy,
+        mut body: impl FnMut(&mut StateTx) -> Result<R>,
+    ) -> Result<(R, TxReport)> {
         self.admit()?;
+        teams.iter().try_for_each(|t| Self::validate_team(t))?;
         check_part(tenant, "tenant")?;
         let mut failed: Option<StateError> = None;
         let mut effects: Vec<(String, Vec<u8>, Option<Rec>)> = vec![];
         let r = self.db.transact(policy, |otx| {
-            let mut st = StateTx { store: self, tx: otx, tenant, principal, now: self.now(), effects: vec![] };
+            let mut st = StateTx { store: self, tx: otx, tenant, principal, teams, now: self.now(), effects: vec![], seen: Default::default() };
             match body(&mut st) {
                 Ok(r) => {
                     effects = std::mem::take(&mut st.effects);
@@ -1065,7 +1186,7 @@ impl StateStore {
             if let Some(raw) = db.get(&k, u64::MAX)? {
                 let rec = self.unseal(tenant, &k, &raw);
                 let expired = rec.as_ref().is_some_and(|r| r.exp.is_some_and(|e| e <= self.now()));
-                if scope == TENANT_SCOPE
+                if is_shared_scope(scope)
                     && !expired
                     && let Some(r) = &rec
                 {
@@ -1139,6 +1260,122 @@ impl StateStore {
         Ok((n - expired, expired))
     }
 
+    /// The tenant's stored items that are about `subject`, of every principal (admin
+    /// operations only: export and erasure of a data subject, spec privacy):
+    ///
+    /// * Mem0-facade memories (namespace `mem0/memories`) whose `user_id` is the subject,
+    ///   with their history documents and the add events that report them;
+    /// * any other document whose top-level `subject` field is the subject (a string, or an
+    ///   array that holds it).
+    ///
+    /// Names compare as words, ignoring case and punctuation (`text::normalize`), as the
+    /// memory's entity names do. A document that only mentions the person in its text is
+    /// not found: that is not knowable from the store (docs/agent-memory.md, "Erasing a
+    /// person"). Returns (scope, stored key, item); expired items are included.
+    pub fn subject_items(&self, tenant: &str, subject: &str) -> Result<Vec<(String, Vec<u8>, Item)>> {
+        check_part(tenant, "tenant")?;
+        let want = crate::text::normalize(subject);
+        if want.is_empty() {
+            return Ok(vec![]);
+        }
+        let is = |v: &Value| v.as_str().is_some_and(|x| crate::text::normalize(x) == want);
+        let mut p = b"s".to_vec();
+        p.extend_from_slice(tenant.as_bytes());
+        p.push(SEP);
+        let all: Vec<(Vec<u8>, Vec<u8>)> = {
+            let db = self.db.lock().unwrap();
+            let mut it = db.iter(u64::MAX);
+            it.seek(&p)?;
+            let mut v = vec![];
+            while it.valid() && it.key().starts_with(&p) {
+                v.push((it.key().to_vec(), it.value().to_vec()));
+                it.next()?;
+            }
+            v
+        };
+        let mut recs = vec![];
+        for (k, raw) in all {
+            let Some((_, scope, n)) = Self::owner(&k) else { continue };
+            let Some((namespace, key)) = split_rest(&k[n..]) else { continue };
+            let Some(r) = self.unseal(tenant, &k, &raw) else { continue };
+            recs.push((scope, k, namespace, key, r));
+        }
+        let mem0 = |ns: &[String]| ns.len() >= 2 && ns[0] == MEM0_MEMORIES[0] && ns[1] == MEM0_MEMORIES[1];
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut out = vec![];
+        let mut rest = vec![];
+        for (scope, k, namespace, key, r) in recs {
+            let about = if mem0(&namespace) {
+                // The memory (`mem0/memories/<id>`) and its history (`.../~history/<id>/..`).
+                is(&r.value["user_id"]) || (namespace.len() == 2 && is(&r.value["subject"]))
+            } else {
+                match &r.value["subject"] {
+                    Value::Array(a) => a.iter().any(is),
+                    v => is(v),
+                }
+            };
+            if about {
+                if mem0(&namespace) {
+                    if namespace.len() == 2 {
+                        ids.insert(key.clone());
+                    } else if namespace.len() == 4 && namespace[2] == MEM0_HISTORY {
+                        ids.insert(namespace[3].clone());
+                    }
+                }
+                out.push((scope, k, namespace, key, r));
+            } else {
+                rest.push((scope, k, namespace, key, r));
+            }
+        }
+        // The add events of those memories (`mem0/memories/~events/<id>`) hold their text.
+        for (scope, k, namespace, key, r) in rest {
+            let event = mem0(&namespace)
+                && namespace.len() == 3
+                && namespace[2] == MEM0_EVENTS
+                && r.value["results"].as_array().is_some_and(|a| a.iter().any(|x| x["id"].as_str().is_some_and(|i| ids.contains(i))));
+            // A history document of a memory whose own record is gone but whose id is known.
+            let history = mem0(&namespace) && namespace.len() == 4 && namespace[2] == MEM0_HISTORY && ids.contains(&namespace[3]);
+            if event || history {
+                out.push((scope, k, namespace, key, r));
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|(scope, k, namespace, key, r)| {
+                let visibility = if scope == TENANT_SCOPE { "tenant" } else { "private" };
+                let item = Item {
+                    namespace,
+                    key,
+                    value: r.value,
+                    version: 0,
+                    created_ms: r.created,
+                    updated_ms: r.updated,
+                    expires_ms: r.exp,
+                    visibility,
+                    score: None,
+                };
+                (scope, k, item)
+            })
+            .collect())
+    }
+
+    /// Delete the items [`StateStore::subject_items`] finds; how many.
+    pub fn erase_subject_items(&self, tenant: &str, subject: &str) -> Result<usize> {
+        self.admit()?;
+        let found = self.subject_items(tenant, subject)?;
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<&[u8]> = found.iter().map(|f| f.1.as_slice()).collect();
+        let ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = found.iter().map(|f| (f.1.clone(), None)).collect();
+        self.db.lock_for_write(&refs, WRITE_LOCK_WAIT)?.commit(&ops)?;
+        for (scope, k, _) in &found {
+            self.unindex(tenant, scope, k);
+        }
+        self.durable()?;
+        Ok(found.len())
+    }
+
     /// A tenant-visible item as this node holds it, newer than what replication lets
     /// readers see included (replication checks: is it here at all?).
     pub fn get_held(&self, tenant: &str, ns: &[String], key: &str) -> Result<Option<Item>> {
@@ -1163,7 +1400,7 @@ impl StateStore {
     /// A page of [`StateStore::list`] and its cursor. `after` is a cursor of an earlier page
     /// of the same listing, or (not starting with [`CURSOR_PREFIX`]) a key.
     pub fn list_page(&self, tenant: &str, principal: &str, ns: &[String], after: Option<&str>, limit: usize, reverse: bool) -> Result<Page<Item>> {
-        self.list_page_in(tenant, principal, false, ns, after, limit, reverse)
+        self.list_page_in(tenant, principal, &[], false, ns, after, limit, reverse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1171,6 +1408,7 @@ impl StateStore {
         &self,
         tenant: &str,
         principal: &str,
+        teams: &[String],
         private_only: bool,
         ns: &[String],
         after: Option<&str>,
@@ -1182,14 +1420,18 @@ impl StateStore {
         if private_only {
             request["private_only"] = json!(true);
         }
+        if !teams.is_empty() && !private_only {
+            request["teams"] = json!(teams);
+        }
         let key = match after {
             Some(c) if c.starts_with(CURSOR_PREFIX) => {
                 Some(self.open_cursor(tenant, principal, "list", &request, c)?["k"].as_str().ok_or_else(bad_cursor)?.to_string())
             }
             a => a.map(String::from),
         };
-        let scopes = Self::scopes(principal);
-        let mut items = self.list_n(tenant, &scopes[..if private_only { 1 } else { 2 }], ns, key.as_deref(), limit + 1, reverse)?;
+        let scopes = read_scopes(principal, teams, private_only);
+        let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let mut items = self.list_n(tenant, &scopes, ns, key.as_deref(), limit + 1, reverse)?;
         let next = if items.len() > limit {
             items.truncate(limit);
             Some(self.seal_cursor(tenant, principal, "list", &request, &json!({"k": items[limit - 1].key}))?)
@@ -1269,7 +1511,7 @@ impl StateStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Vec<String>>> {
-        Ok(self.namespaces_page(tenant, principal, prefix, suffix, max_depth, limit, offset, None)?.items)
+        Ok(self.namespaces_page_as(tenant, principal, &[], prefix, suffix, max_depth, limit, offset, None)?.items)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1286,11 +1528,31 @@ impl StateStore {
         offset: usize,
         after: Option<&str>,
     ) -> Result<Page<Vec<String>>> {
+        self.namespaces_page_as(tenant, principal, &[], prefix, suffix, max_depth, limit, offset, after)
+    }
+
+    /// [`StateStore::namespaces_page`] for a caller that is a member of `teams`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn namespaces_page_as(
+        &self,
+        tenant: &str,
+        principal: &str,
+        teams: &[String],
+        prefix: &[String],
+        suffix: &[String],
+        max_depth: Option<usize>,
+        limit: usize,
+        offset: usize,
+        after: Option<&str>,
+    ) -> Result<Page<Vec<String>>> {
         page(limit, offset)?;
         if after.is_some() && offset > 0 {
             return Err(StateError::Invalid("offset must be 0 with a cursor (after)".into()));
         }
-        let request = json!({"prefix": prefix, "suffix": suffix, "max_depth": max_depth});
+        let mut request = json!({"prefix": prefix, "suffix": suffix, "max_depth": max_depth});
+        if !teams.is_empty() {
+            request["teams"] = json!(teams);
+        }
         let last: Option<Vec<String>> = match after {
             Some(c) => Some(serde_json::from_value(self.open_cursor(tenant, principal, "namespaces", &request, c)?["ns"].clone()).map_err(|_| bad_cursor())?),
             None => None,
@@ -1301,7 +1563,7 @@ impl StateStore {
         let want = offset + limit + 1;
         let db = self.db.lock().unwrap();
         let mut out = std::collections::BTreeSet::new();
-        for scope in Self::scopes(principal) {
+        for scope in &read_scopes(principal, teams, false) {
             let sp = scope_prefix(tenant, scope);
             let mut p = sp.clone();
             p.extend(ns_bytes(prefix));
@@ -1364,7 +1626,7 @@ impl StateStore {
     /// score then stored key, the cursor holding the last score and key: an item whose
     /// score changes between pages (the index changed) may move across the cursor.
     pub fn search_page(&self, tenant: &str, principal: &str, s: &Search, after: Option<&str>) -> Result<Page<Item>> {
-        self.search_in(&StateView { store: self, tenant, principal, private_only: false, projection: None }, s, after)
+        self.search_in(&StateView { store: self, tenant, principal, teams: &[], private_only: false, projection: None }, s, after)
     }
 
     /// The raw index is not safe for a masked caller: even a score or order can reveal
@@ -1378,7 +1640,7 @@ impl StateStore {
         };
         unit(&mut query_vec);
         let mut out = vec![];
-        for scope in view.scopes() {
+        for scope in &view.scopes() {
             let records = {
                 let mut records = vec![];
                 let db = self.db.lock().unwrap();
@@ -1468,6 +1730,9 @@ impl StateStore {
         if view.private_only {
             request["private_only"] = json!(true);
         }
+        if !view.teams.is_empty() && !view.private_only {
+            request["teams"] = json!(view.teams);
+        }
         if let Some(p) = &view.projection {
             request["masks"] = json!([p.policy.masks, p.policy.mask_personal_data, p.masker.map(TextMasker::masker_id)]);
         }
@@ -1507,7 +1772,7 @@ impl StateStore {
             };
             {
                 let sp = self.spaces.read().unwrap();
-                for scope in view.scopes() {
+                for scope in &view.scopes() {
                     let Some(space) = sp.get(&(tenant.to_string(), scope.to_string())) else { continue };
                     let spre = scope_prefix(tenant, scope);
                     let inside = |id: u64| space.keys.get(&id).is_some_and(|k| k[spre.len()..].starts_with(&prefix));
@@ -1582,7 +1847,7 @@ impl StateStore {
         } else {
             // In key order per scope, reading only as far as the page needs.
             let db = self.db.lock().unwrap();
-            'scopes: for (si, scope) in view.scopes().enumerate() {
+            'scopes: for (si, scope) in view.scopes().iter().enumerate() {
                 let si = si as u32;
                 let mut p = scope_prefix(tenant, scope);
                 p.extend_from_slice(&prefix);
@@ -1629,8 +1894,13 @@ pub struct StateTx<'s, 'a, 'b> {
     tx: &'b mut OTx<'a>,
     tenant: &'s str,
     principal: &'s str,
+    teams: &'s [String],
     now: u64,
     effects: Vec<(String, Vec<u8>, Option<Rec>)>,
+    /// What [`StateTx::get`] read of a key in this attempt (its live record, its version), so
+    /// that a [`StateTx::put`] of the same key (the read-modify-write of an update) does not
+    /// read and open it again. An entry goes when the attempt writes or deletes its key.
+    seen: std::collections::BTreeMap<Vec<u8>, (Option<Rec>, u64)>,
 }
 
 impl StateTx<'_, '_, '_> {
@@ -1645,13 +1915,38 @@ impl StateTx<'_, '_, '_> {
         Ok(self.tx.get(k)?.and_then(|v| self.store.unseal(self.tenant, k, &v)).filter(|r| r.exp.is_none_or(|e| e > now)))
     }
 
-    /// An item (the principal's own first, else the tenant's).
+    /// An item (the principal's own first, then its teams', else the tenant's).
     pub fn get(&mut self, ns: &[String], key: &str) -> Result<Option<Item>> {
-        for scope in StateStore::scopes(self.principal) {
+        let scopes = read_scopes(self.principal, self.teams, false);
+        self.get_scopes(&scopes, ns, key)
+    }
+
+    /// An item of exactly one scope: the tenant's (`team` none) or a team's the caller is a
+    /// member of (a team it is not a member of is a refusal, never "not found").
+    pub fn get_in(&mut self, team: Option<&str>, ns: &[String], key: &str) -> Result<Option<Item>> {
+        let scope = match team {
+            None => TENANT_SCOPE.to_string(),
+            Some(t) => self.member_scope(t)?,
+        };
+        self.get_scopes(&[scope], ns, key)
+    }
+
+    fn member_scope(&self, team: &str) -> Result<String> {
+        if !self.teams.iter().any(|t| t == team) {
+            return Err(StateError::Forbidden(format!("the caller is not a member of team {team}")));
+        }
+        Ok(team_scope(team))
+    }
+
+    fn get_scopes(&mut self, scopes: &[String], ns: &[String], key: &str) -> Result<Option<Item>> {
+        for scope in scopes {
             let k = item_key(self.tenant, scope, ns, key);
             if let Some(raw) = self.tx.get(&k)? {
                 let ver = self.version(&k)?;
-                if let Some(i) = self.store.item(self.tenant, &k, &raw, ver, self.now) {
+                let rec = self.store.unseal(self.tenant, &k, &raw);
+                let now = self.now;
+                self.seen.insert(k.clone(), (rec.clone().filter(|r| r.exp.is_none_or(|e| e > now)), ver));
+                if let Some(i) = rec.and_then(|r| StateStore::item_from_rec(&k, r, ver, now)) {
                     return Ok(Some(i));
                 }
             }
@@ -1663,10 +1958,17 @@ impl StateTx<'_, '_, '_> {
     pub fn put(&mut self, ns: &[String], key: &str, value: Value, opt: &Put) -> Result<u64> {
         ns.iter().try_for_each(|c| check_part(c, "namespace component"))?;
         check_part(key, "key")?;
-        let scope = if opt.tenant_visible { TENANT_SCOPE.to_string() } else { self.principal.to_string() };
+        let scope = match (&opt.team, opt.tenant_visible) {
+            (Some(_), true) => return Err(StateError::Invalid("an item is visible to the tenant or to a team, not both".into())),
+            (Some(t), false) => self.member_scope(t)?,
+            (None, true) => TENANT_SCOPE.to_string(),
+            (None, false) => self.principal.to_string(),
+        };
         let k = item_key(self.tenant, &scope, ns, key);
-        let old = self.live(&k)?;
-        let last = self.version(&k)?;
+        let (old, last) = match self.seen.remove(&k) {
+            Some(read) => read,
+            None => (self.live(&k)?, self.version(&k)?),
+        };
         let cur = if old.is_some() { last } else { 0 };
         if let Some(exp) = opt.expected_version
             && exp != cur
@@ -1697,15 +1999,16 @@ impl StateTx<'_, '_, '_> {
 
     /// Delete an item (own first, else the tenant's); whether there was one.
     pub fn delete(&mut self, ns: &[String], key: &str) -> Result<bool> {
-        for scope in StateStore::scopes(self.principal) {
+        for scope in &read_scopes(self.principal, self.teams, false) {
             let k = item_key(self.tenant, scope, ns, key);
             if let Some(raw) = self.tx.get(&k)? {
-                if scope == TENANT_SCOPE
+                if is_shared_scope(scope)
                     && let Some(r) = self.store.unseal(self.tenant, &k, &raw)
                 {
                     may_change(&r, self.principal, None, true, &format!("{}/{key}", ns.join("/")))?;
                 }
                 self.tx.delete(&k);
+                self.seen.remove(&k);
                 self.effects.push((scope.to_string(), k, None));
                 return Ok(true);
             }

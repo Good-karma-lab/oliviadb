@@ -83,7 +83,7 @@ impl Native {
         let mut type_json = b",\"type\":".to_vec();
         write_str(&mut type_json, &t.name);
         let items = match codec.fields_at() {
-            Some(at) if !Self::has_rows(v, t) => {
+            Some(at) if !Self::has_rows(v, t) && !(t.codec.id != codec.id && t.codec.backfills_over(&codec)) => {
                 let shown = |k: &str| !(d.fields.as_ref().is_some_and(|f| !f.iter().any(|x| x == k)) || d.except.iter().any(|x| x == k));
                 // In the order the general path's map has them: by name, a later field of
                 // the same name (a default) replacing an earlier one.
@@ -298,7 +298,7 @@ profile some for service "some" {
         let native = app.native.clone().unwrap();
         let agg = &native.aggs["Doc"];
         let grants = [
-            Decision { allowed: true, observed: false, reason: String::new(), fields: None, except: vec![], status: 200, limit: None },
+            Decision { allowed: true, observed: false, reason: String::new(), fields: None, except: vec![], status: 200, limit: None, txn: None },
             Decision {
                 allowed: true,
                 observed: false,
@@ -307,6 +307,7 @@ profile some for service "some" {
                 except: vec![],
                 status: 200,
                 limit: None,
+                txn: None,
             },
             Decision {
                 allowed: true,
@@ -316,6 +317,7 @@ profile some for service "some" {
                 except: vec!["f".into(), "text".into(), "when".into()],
                 status: 200,
                 limit: None,
+                txn: None,
             },
         ];
         let mut compared = 0;
@@ -387,7 +389,7 @@ profile some for service "some" {
         for p in ["all", "masked", "some"] {
             let c = caller(p);
             let v = native.view(app, &c).unwrap();
-            let d = Decision { allowed: true, observed: false, reason: String::new(), fields: None, except: vec![], status: 200, limit: None };
+            let d = Decision { allowed: true, observed: false, reason: String::new(), fields: None, except: vec![], status: 200, limit: None, txn: None };
             mem.state.native_read(|db, vis| {
                 for root in ["D0", "D1", "D2"] {
                     let mut src = super::keys::ReadView::Tree(Snap { db, txn: Txn::new(vis) });

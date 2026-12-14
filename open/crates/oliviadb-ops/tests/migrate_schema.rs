@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Schema steps (`NAME.olv`) inside `oliviadb migrate` (docs/migrations.md), offline: planned against
+//! the store's deployed schema, applied to the store, recorded in the same commit, interleaved with
+//! data steps that need the server. Expected outcomes follow from spec/schema.md 4.5 (what `plan`
+//! refuses and allows, the version rule) and from the rules of the command: steps run in the order of
+//! their names, a recorded step is not run again, a changed step is refused, a run stops (exit 4) at
+//! a step for the other kind of run.
+
+use oliviadb_backfill::{Api, ApiError, Options};
+use oliviadb_ops::cli::run;
+use oliviadb_ops::migrate_cmd::{Config, End, read_items, run_items};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("oliviadb-ops-migrate-schema-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("store")).unwrap();
+    std::fs::create_dir_all(d.join("migrations")).unwrap();
+    d
+}
+
+const V1: &str = "schema bank version 1\naggregate Account {\n  key id: string(6)\n  1 balance: decimal(9,2)\n}\n";
+const V2: &str = "schema bank version 2\naggregate Account {\n  key id: string(6)\n  1 balance: decimal(9,2)\n  2 balance_v2: decimal(9,4)\n}\n";
+const V3: &str =
+    "schema bank version 3\naggregate Account {\n  key id: string(6)\n  1 balance: decimal(9,2)\n  2 balance_v2: decimal(9,4)\n  3 owner: string(20)\n}\n";
+// The key's length changes: breaking (spec/schema.md 4.5, a key part's type).
+const BREAK: &str = "schema bank version 2\naggregate Account {\n  key id: string(8)\n  1 balance: decimal(9,2)\n}\n";
+const COPY: &str = "for Account set balance_v2 = balance where balance_v2 = default\n";
+
+fn put(d: &Path, name: &str, text: &str) {
+    std::fs::write(d.join("migrations").join(name), text).unwrap();
+}
+
+fn deployed_version(d: &Path) -> Option<i64> {
+    let sys = oliviadb_dli::System::open(oliviadb_core::vfs::OsVfs::arc(), d.join("store").to_str().unwrap(), oliviadb_core::Options::default()).unwrap();
+    sys.deployed_schema(u64::MAX).unwrap().map(|j| oliviadb_schema::canon::parse_json(&j).unwrap().version)
+}
+
+/// A server that holds nothing: empty listings and the agent state of the step records.
+#[derive(Default)]
+struct Mock {
+    state: HashMap<String, Value>,
+}
+
+impl Api for Mock {
+    fn call(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+        match (method, path) {
+            ("POST", "/v1/state/get") => {
+                let k = body.unwrap()["key"].as_str().unwrap().to_string();
+                self.state.get(&k).map(|v| json!({"value": v, "version": 1})).ok_or_else(|| ApiError::new(404, "no such document"))
+            }
+            ("POST", "/v1/state/put") => {
+                let b = body.unwrap();
+                self.state.insert(b["key"].as_str().unwrap().to_string(), b["value"].clone());
+                Ok(json!({"version": 2}))
+            }
+            ("GET", p) if p.starts_with("/v1/aggregates/") => Ok(json!({"nodes": []})),
+            _ => Err(ApiError::new(500, format!("unexpected {method} {path}"))),
+        }
+    }
+}
+
+fn step(d: &Path, api: Option<&mut Mock>, allow: bool, dry: bool) -> Result<(Vec<(String, String)>, End), String> {
+    let items = read_items(&d.join("migrations"))?;
+    let store = d.join("store");
+    let cfg = Config { store: Some(&store), api: api.map(|a| a as &mut dyn Api), opts: Options { dry_run: dry, ..Options::default() }, allow_breaking: allow };
+    let (lines, end) = run_items(&items, cfg, &mut |_| {}, None)?;
+    Ok((lines.into_iter().map(|l| (l.step, l.status)).collect(), end))
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+#[test]
+fn schema_and_data_steps_interleave_in_two_kinds_of_run() {
+    let d = tmp("interleave");
+    put(&d, "V001_bank.olv", V1);
+    put(&d, "V002_copy.step", COPY);
+    put(&d, "V003_more.olv", V2);
+    put(&d, "V004_copy.step", COPY);
+    // Offline run: the first schema step is applied, the run stops at the data step.
+    let (l, end) = step(&d, None, false, false).unwrap();
+    assert_eq!(l, pairs(&[("V001_bank", "applied")]));
+    assert!(matches!(&end, End::Paused(m) if m.starts_with("V002_copy is a data step")), "{end:?}");
+    assert_eq!(deployed_version(&d), Some(1));
+    // With the server: V001 is known as applied, the data step runs, the run stops at the schema step.
+    let mut m = Mock::default();
+    let (l, end) = step(&d, Some(&mut m), false, false).unwrap();
+    assert_eq!(l, pairs(&[("V001_bank", "already applied"), ("V002_copy", "applied")]));
+    assert!(matches!(&end, End::Paused(m) if m.starts_with("V003_more is a schema step")), "{end:?}");
+    assert_eq!(deployed_version(&d), Some(1), "the server's run does not touch the store");
+    // Offline again: the data step done is passed, the next schema step applied.
+    let (l, end) = step(&d, None, false, false).unwrap();
+    assert_eq!(l, pairs(&[("V001_bank", "already applied"), ("V002_copy", "already applied"), ("V003_more", "applied")]));
+    assert!(matches!(end, End::Paused(_)));
+    assert_eq!(deployed_version(&d), Some(2));
+    let (l, end) = step(&d, Some(&mut m), false, false).unwrap();
+    assert_eq!(l.last().unwrap(), &("V004_copy".to_string(), "applied".to_string()));
+    assert!(matches!(end, End::Done));
+}
+
+#[test]
+fn a_crash_between_schema_steps_goes_on_after_the_last_recorded_step() {
+    let d = tmp("crash");
+    put(&d, "V001.olv", V1);
+    put(&d, "V002.olv", V2);
+    put(&d, "V003.olv", V3);
+    let items = read_items(&d.join("migrations")).unwrap();
+    let store = d.join("store");
+    let cfg = Config { store: Some(&store), api: None, opts: Options::default(), allow_breaking: false };
+    let mut kill = |n: &str| if n == "V001" { Err("killed".to_string()) } else { Ok(()) };
+    let r = run_items(&items, cfg, &mut |_| {}, Some(&mut kill));
+    assert_eq!(r.err().as_deref(), Some("killed"));
+    assert_eq!(deployed_version(&d), Some(1));
+    // The mirror may be lost with the crash; the registry's record is what counts.
+    let _ = std::fs::remove_file(store.join("migrations.json"));
+    let (l, end) = step(&d, None, false, false).unwrap();
+    assert_eq!(l, pairs(&[("V001", "already applied"), ("V002", "applied"), ("V003", "applied")]));
+    assert!(matches!(end, End::Done));
+    assert_eq!(deployed_version(&d), Some(3));
+    // The mirror is back, so a run with the server can check the order.
+    let mut m = Mock::default();
+    let (l, _) = step(&d, Some(&mut m), false, false).unwrap();
+    assert!(l.iter().all(|(_, s)| s == "already applied"), "{l:?}");
+}
+
+#[test]
+fn a_breaking_schema_is_refused_unless_allowed_and_nothing_is_recorded() {
+    let d = tmp("breaking");
+    put(&d, "V001.olv", V1);
+    put(&d, "V002.olv", BREAK);
+    let (l, end) = step(&d, None, false, false).unwrap();
+    assert_eq!(l, pairs(&[("V001", "applied")]));
+    let End::Refused(m) = end else { panic!("{end:?}") };
+    assert!(m.contains("REFUSED") && m.contains("plan refused: breaking changes"), "{m}");
+    assert_eq!(deployed_version(&d), Some(1));
+    // Refused again, not recorded as done: the same answer.
+    assert!(matches!(step(&d, None, false, false).unwrap().1, End::Refused(_)));
+    let (l, end) = step(&d, None, true, false).unwrap();
+    assert_eq!(l, pairs(&[("V001", "already applied"), ("V002", "applied")]));
+    assert!(matches!(end, End::Done));
+    assert_eq!(deployed_version(&d), Some(2));
+}
+
+#[test]
+fn a_dry_run_plans_the_first_pending_schema_step_and_applies_nothing() {
+    let d = tmp("dry");
+    put(&d, "V001.olv", V1);
+    put(&d, "V002.olv", V2);
+    let (l, end) = step(&d, None, false, true).unwrap();
+    assert_eq!(l.len(), 1);
+    assert!(l[0].1.starts_with("dry run: ") && l[0].1.contains("added"), "{l:?}");
+    assert!(matches!(end, End::Paused(_)));
+    assert_eq!(deployed_version(&d), None);
+    assert!(!d.join("store/migrations.json").exists());
+}
+
+#[test]
+fn a_changed_schema_step_is_refused_and_so_is_a_bad_one() {
+    let d = tmp("changed");
+    put(&d, "V001.olv", V1);
+    step(&d, None, false, false).unwrap();
+    put(&d, "V001.olv", V2);
+    let e = step(&d, None, false, false).err().unwrap();
+    assert!(e.contains("V001: the step was changed after it was recorded"), "{e}");
+    put(&d, "V001.olv", V1);
+    put(&d, "V002.olv", "schema bank version 2\naggregate Account {\n  key id string(6)\n}\n");
+    let e = step(&d, None, false, false).err().unwrap();
+    assert!(e.starts_with("V002.olv:"), "{e}");
+    assert_eq!(deployed_version(&d), Some(1));
+    // Two files, one name.
+    put(&d, "V002.olv", V2);
+    put(&d, "V002.step", COPY);
+    assert_eq!(read_items(&d.join("migrations")).err().as_deref(), Some("two steps are named V002"));
+}
+
+#[test]
+fn the_command_exits_4_at_a_step_for_the_other_kind_of_run() {
+    let d = tmp("cli");
+    put(&d, "V001.olv", V1);
+    put(&d, "V002.step", COPY);
+    let (dir, store) = (d.join("migrations"), d.join("store"));
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["migrate", "--dir", dir.to_str().unwrap(), "--store", store.to_str().unwrap()].iter().chain(extra).map(|s| s.to_string()).collect()
+    };
+    let mut out = vec![];
+    assert_eq!(run(&args(&[]), &mut out), 4);
+    assert_eq!(String::from_utf8(out).unwrap(), "V001: applied (schema)\n");
+    let mut out = vec![];
+    assert_eq!(run(&args(&["--json"]), &mut out), 4);
+    assert_eq!(String::from_utf8(out).unwrap(), "[{\"step\":\"V001\",\"kind\":\"schema\",\"status\":\"already applied\"}]\n");
+    // A schema step needs a store; a directory with one and no --store is refused.
+    let mut out = vec![];
+    assert_eq!(run(&["migrate".into(), "--dir".into(), dir.to_str().unwrap().into(), "--server".into(), "http://127.0.0.1:1".into()], &mut out), 3);
+}

@@ -51,6 +51,9 @@ fn a_ref_that_is_not_in_the_pack_is_not_credited() {
     let p = recall(&alice);
     let r = ok(&alice, "memory_feedback", json!({"pack": p["pack"], "used_refs": ["m999999"], "outcome": "success"}));
     assert_eq!(r["credited"], 0, "{r}");
+    // The answer says which refs were not items of the pack (#165).
+    assert_eq!(r["ignored_refs"], json!(["m999999"]), "{r}");
+    assert!(r["text"].as_str().unwrap().contains("m999999"), "{r}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -61,10 +64,14 @@ fn the_feedback_of_one_pack_counts_once() {
     let p = recall(&alice);
     let other = ref_of(&p, "other");
     let fb = || ok(&alice, "memory_feedback", json!({"pack": p["pack"], "used_refs": [other], "outcome": "success"}));
-    assert_eq!(fb()["credited"], 1);
+    let first = fb();
+    assert_eq!(first["credited"], 1);
+    assert_eq!(first["already_applied"], false, "{first}");
     let after_one = texts(&recall(&bob));
     for _ in 0..5 {
-        assert_eq!(fb()["credited"], 1, "a repeat answers as the first call did");
+        let again = fb();
+        assert_eq!(again["credited"], 1, "a repeat answers as the first call did");
+        assert_eq!(again["already_applied"], true, "a repeat says that nothing changed: {again}");
     }
     assert_eq!(texts(&recall(&bob)), after_one, "repeated feedback must not move the ranking further");
     let _ = std::fs::remove_dir_all(&d);
@@ -77,5 +84,22 @@ fn another_principal_cannot_give_feedback_on_a_pack() {
     let p = recall(&alice);
     let r = bob.call_tool("memory_feedback", &json!({"pack": p["pack"], "used_refs": [ref_of(&p, "other")], "outcome": "success"}));
     assert!(r.is_err(), "{r:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #98: the items' `tokens` are what their lines add to the prompt, so they add up to the pack's
+/// `tokens` (to the rounding of each line), whatever the budget.
+#[test]
+fn item_tokens_add_up_to_the_pack_tokens() {
+    let (core, d) = setup("tokens");
+    let alice = who(&core, "alice");
+    for budget in [40, 80, 200] {
+        let r = ok(&alice, "memory_recall", json!({"query": "widget port other", "budget": budget}));
+        let items = r["items"].as_array().unwrap();
+        let sum: u64 = items.iter().map(|i| i["tokens"].as_u64().unwrap()).sum();
+        let pack = r["tokens"].as_u64().unwrap();
+        assert!(pack <= budget, "{r}");
+        assert!(sum >= pack.saturating_sub(items.len() as u64 * 2) && sum <= pack + items.len() as u64, "budget {budget}: items {sum}, pack {pack}: {r}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

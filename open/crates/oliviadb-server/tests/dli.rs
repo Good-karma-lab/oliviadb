@@ -233,6 +233,8 @@ fn layout(seg: &str, fields: &[(&str, &str)]) -> String {
             number: i as u32 + 1,
             name: n.to_string(),
             ty: oliviadb_schema::canon::parse_type_text(t).unwrap(),
+            optional: false,
+            backfill: None,
             pii: None,
             label: None,
             description: None,
@@ -452,6 +454,45 @@ fn nothing_hidden_or_masked_leaks() {
 
 /// The server holds the stores: a DL/I program cannot open them while it runs, and a second
 /// server does not start on them; once it is gone, a program opens them again.
+#[test]
+fn reorg_includes_mapped_dli_storage_and_preserves_a_view() {
+    use oliviadb_mcp::HostTools;
+
+    let d = tmp("reorg-mapped");
+    load(&d, &sample());
+    let mut cfg = config(&d);
+    // Two names for the same store must not rewrite it twice. The second name
+    // has no view and thus the server would not otherwise open it eagerly.
+    cfg.databases.push(("OTHER".into(), d.join("PARTDB")));
+    let dli = Dli::open(&cfg).unwrap();
+    dli.engine().with_system(|sys| sys.db_mut(1).flush().unwrap());
+    let app = app(&d, dli);
+    let read = caller("full", &[]);
+    let before = http(&app, &read, "PARTDB/PART/P001", &[("tree", "true")]).unwrap();
+    let mut admin = caller("operator", &[]);
+    admin.identity.profiles = vec![Profile::Admin];
+    let tools = oliviadb_server::mcp::DataTools::new(&app, &admin).unwrap();
+    let job = tools.call("admin_reorg_start", &json!({})).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let report = loop {
+        let v = tools.call("admin_reorg_status", &json!({"id": job["id"]})).unwrap().unwrap();
+        if v["state"] != "running" {
+            break v;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(report["state"], "complete", "{report}");
+    let rows = report["trees"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4]["tree"], "dli/1");
+    assert!(rows[4]["before_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(http(&app, &read, "PARTDB/PART/P001", &[("tree", "true")]).unwrap(), before);
+    drop(tools);
+    drop(app);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn the_server_holds_its_stores() {
     let d = tmp("held");

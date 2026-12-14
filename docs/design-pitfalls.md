@@ -29,8 +29,9 @@ page, and the HTTP ones use the shelf of [HTTP examples](http-examples.md).
 
 ## Unbounded children and tree reads
 
-A tree read (`?tree=true`) returns a record with its subtree and is refused with 422 above
-**1000 nodes** in the whole subtree, not per listing. Children that grow with time (entries of
+A tree read (`?tree=true`) returns a record with its subtree, at most
+**1000 nodes** in the whole subtree, not per listing; a bigger tree is cut at 1000 and its
+`next` member names each listing that was stopped, with the position to continue from. Children that grow with time (entries of
 an account, notes of a customer) pass that limit in production although every test passed.
 Design for it:
 
@@ -43,7 +44,7 @@ Design for it:
   the live record stays small.
 
 `profile check` warns of a `get Type/{id}/**` grant that covers a child type the same profile
-pages through. The ledger of this page:
+pages through or inserts into. The ledger of this page:
 
 <!-- test: schema-pitfalls/ledger.olv -->
 ```text
@@ -82,7 +83,7 @@ oliviadb profile check ledger.olv
 <!-- test: schema-pitfalls/01-check.out -->
 ```text
 ok   teller: get Account/{id}/** -> key prefix (subtree)
-warn teller: get Account/{id}/** includes Entry, which this profile also reads in pages (list or range), so it can grow without a bound: a tree read of a record with more than 1000 nodes is refused; read it with each=N or list it
+warn teller: get Account/{id}/** includes Entry, which this profile also lists, ranges over or inserts into, so it can grow without a bound: a tree read of a record with more than 1000 nodes is cut at 1000; read it with each=N or list it
 ok   teller: list Account/{id}/Entry limit 100 -> key prefix
 ok   teller: insert Account -> key (insert at the root)
 ok   teller: insert Account/{id}/Entry -> key (insert under a named parent)
@@ -90,8 +91,8 @@ ok   teller: update Account/{id} fields(balance, next_seq, status) -> key
 5 paths, all with a cheap plan, a search grant or a declared scan
 ```
 
-The check only knows what the profile does: a child type no profile pages through is not
-warned about, and the schema cannot declare a bound (see [Designs considered](considered.md)).
+The check only knows what the profile does: a child type no profile pages through or inserts
+into is not warned about, and the schema cannot declare a bound (see [Designs considered](considered.md)).
 
 A tree read cut by `each` says which listings it cut and where each goes on. With the shelf
 of the HTTP examples, whose `Book` children are more than one:
@@ -154,16 +155,56 @@ A `ref` field holds the target's levels **below where the reference starts** (`r
 holds the merchant's key, `ref ../Account` the account's key under the same customer), not a
 path. A write checks that the target exists (422 otherwise).
 
+## N+1 across aggregates
+
+Inside one aggregate there is no N+1: a tree read returns the record with its subtree in one call.
+Across aggregates there is. A `ref` field names a node of another aggregate, and a page of 100
+accounts that each show their customer's name is one listing and 100 reads, 101 round trips, each
+read at its own version. Read the targets together:
+`POST /v1/aggregates:batchGet` takes up to 100 node paths (10 with `tree`) and answers one item per
+path, all at one version. The profile is checked per path, so a customer the caller may not read
+is that item's 403 or 404 and the other items are answered. With the shelf of the HTTP examples:
+
+<!-- test: http/13-pitfalls-batch.sh -->
+```sh
+curl -fsS "$OLIVIADB_URL/v1/aggregates:batchGet" \
+  -H "Authorization: Token $OLIVIADB_KEY" -H 'Content-Type: application/json' \
+  -d '{"paths":["Shelf/s1","Shelf/nothing-here","Shelf/s1"]}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d["results"]; assert [x["status"] for x in r] == [200, 404, 200] and r[0]["node"]["path"] == "Shelf/s1" and "version" in d, d'
+```
+
+The typed clients have it as `get_many` / `getMany` (Rust, Python, TypeScript): it takes the paths
+and answers one outcome per path, in order. The paths of a page's targets are built from the
+`ref` values the page holds (a ref holds the target's key below where the reference starts), and
+`get` on the target type must be in the profile. Reading the page's targets at the page's own
+version needs `as_of allowed`: give the page's `version` as `as_of`. Adding the targets to the
+listing call itself (`include`) is not built yet.
+
+!!! agent "Ask your agent"
+    ```text
+    Using the oliviadb-schema skill, find every loop in our service that reads a record by
+    a `ref` value taken from a listing, and replace it with one batchGet (or the typed client's
+    getMany / include). Show the request count before and after.
+    ```
+
 ## Limits of one call
 
 | What | Limit |
 |---|---|
 | a listing (`limit`) | 1 to 1000, default 100, and within the grant's `limit`: a request above the grant is refused (403) |
-| a tree read | 1000 nodes in all; `each` 1 to 1000 |
+| a tree read | 1000 nodes in all, a bigger tree is cut and its `next` names the cut listings; `each` 1 to 1000 |
 | a change-stream batch (`limit`) | 1 to 1000, default 100; a value outside is refused (422) |
 | a text search | at most 100 000 nodes of the aggregate; 501 beyond |
 
 Nothing is cut silently: a page that stops short says so with its `next`.
+
+## Copying values into a new field (a backfill)
+
+A field cannot change its type in place: `oliviadb schema plan` refuses it and says to add a new field
+with a new number and copy the values. Do not write the copy loop yourself: `oliviadb migrate` pages
+through the nodes, copies with a `check` on the old value (a concurrent writer is not overwritten),
+records its position in the database and resumes after a kill. The steps, including the period in
+which your code writes both fields, are on [Data migrations](migrations.md).
 
 ## Compatible changes: reads, and writes
 
@@ -217,6 +258,94 @@ warn    field Account.limit_amount: added (number 4; older versions read without
 plan accepted
 ```
 
+
+## Copying values into a new field (a backfill)
+
+A type change is refused, so the change is four steps, each deployed before the next:
+
+1. **Add** the field with a new number (`4 title: string(60)` beside `1 label: string(40)`) and
+   plan and apply the schema ([above](#compatible-changes-reads-and-writes)). Old nodes read it
+   as the type's default.
+2. **Dual write.** Deploy the writers that set both fields (the old one stays the truth). From
+   now on a node written holds both; a node nobody writes is the backfill's job.
+3. **Backfill** the nodes that were written before step 2, as below.
+4. **Switch** the readers to the new field, then stop writing the old one, and in a later
+   schema version remove it (its number is never reused).
+
+The backfill must be safe to stop and start, and safe with the writers of step 2:
+
+* **Paged.** A listing with `limit` and `after` (the page's `next`), never a read of everything.
+* **Guarded.** The copy is one transaction of a `check` on the old field's value that was read
+  and the update of the new one. A writer that changed the old value in between makes the check
+  fail with 412; the backfill reads the node again. No lost update, no lock.
+* **Resumable.** A checkpoint in agent state (namespace `migrations`) after each page; a run after
+  a crash goes on after the last page that finished. The same document says `finished` at
+  the end, so the step does not run twice and a new environment's run is a no-op as soon as
+  its data have been through it once.
+* **Idempotent.** A node whose new field already equals the old one is skipped, so a page
+  that is run again changes nothing.
+* **Dry run.** Run the loop without the transaction and count the nodes it would copy.
+
+The Python client's `examples/backfill.py` (tested against a server in the SDK's
+`tests/test_testing.py`) does this for a `Shelf` whose `label` is copied to `title`:
+
+```python
+from __future__ import annotations
+
+from urllib.parse import urlencode
+
+from oliviadb import OliviaDbClient, PreconditionFailedError
+
+NAME = "2026-12-title-from-label"  # the migration's name: its checkpoint and its mark
+PAGE = 100
+
+
+def backfill(db: OliviaDbClient) -> int:
+    """Run the step; returns the nodes copied. Run it again after a crash: it goes on from
+    the checkpoint, and after it finished it does nothing."""
+    done = db.state_get(["migrations"], NAME)
+    if done and done["value"].get("finished"):
+        return 0
+    after = (done or {"value": {}})["value"].get("after")  # the last key of the last full page
+    copied = 0
+    while True:
+        params = {"limit": str(PAGE), **({"after": after} if after else {})}
+        page = db.request("GET", "/v1/aggregates/Shelf?" + urlencode(params), None)
+        for node in page["nodes"]:
+            old = node["fields"]["label"]
+            if node["fields"].get("title") == old:
+                continue  # copied already (an earlier run, a dual writer)
+            while True:
+                try:
+                    # Only if label is still what was read: a writer that changed it meanwhile
+                    # makes the check fail (412) and the node is read again.
+                    db.request(
+                        "POST",
+                        "/v1/txn",
+                        {
+                            "ops": [
+                                {"op": "check", "path": node["path"], "where": {"label": old}},
+                                {"op": "update", "path": node["path"], "fields": {"title": old}},
+                            ]
+                        },
+                    )
+                    copied += 1
+                    break
+                except PreconditionFailedError:
+                    node = db.request("GET", "/v1/aggregates/" + node["path"], None)
+                    old = node["fields"]["label"]
+        after = page.get("next")
+        # The checkpoint after each page: a restart goes on after the last page that finished.
+        db.state_put(["migrations"], NAME, {"after": after, "finished": after is None})
+        if after is None:
+            return copied
+```
+
+Other languages: the same calls over the typed DSL or HTTP; the listing is
+`GET /v1/aggregates/<type>?limit=N&after=<next>`, the copy `POST /v1/txn` with a `check` and an
+`update` operation ([Network API](network-api.md)). Throttle by pausing between pages, and
+back off on 429 and 503 (the clients retry them). A migration runner of the CLI
+(`oliviadb migrate`) with a history kept in the database is not there yet.
 
 ## Transaction scope
 

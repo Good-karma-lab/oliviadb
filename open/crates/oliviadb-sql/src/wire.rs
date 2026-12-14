@@ -63,7 +63,10 @@ impl Out {
     }
 
     pub fn complete(&mut self, tag: &str) {
-        self.msg(b'C', &cstr(tag));
+        self.buf.push(b'C');
+        self.buf.extend_from_slice(&((tag.len() + 5) as i32).to_be_bytes());
+        self.buf.extend_from_slice(tag.as_bytes());
+        self.buf.push(0);
     }
 
     /// ErrorResponse (or NoticeResponse with `notice`): severity, SQLSTATE, message.
@@ -116,6 +119,28 @@ pub const PRE_AUTH_MESSAGE: usize = 10_000;
 /// One message after startup: its type byte and body.
 pub fn read_msg(s: &mut dyn Stream) -> std::io::Result<(u8, Vec<u8>)> {
     read_msg_max(s, MAX_MESSAGE)
+}
+
+/// One message after startup read into `buf` (reusing its capacity): returns the message type byte.
+pub fn read_msg_into(s: &mut dyn Stream, buf: &mut Vec<u8>) -> std::io::Result<u8> {
+    let mut h = [0u8; 5];
+    s.read_exact(&mut h)?;
+    let len = i32::from_be_bytes([h[1], h[2], h[3], h[4]]);
+    if len < 4 || len as usize > MAX_MESSAGE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("message length {len} (at most {MAX_MESSAGE} here)")));
+    }
+    let n = len as usize - 4;
+    buf.clear();
+    if n <= 64 << 10 {
+        buf.resize(n, 0);
+        s.read_exact(buf)?;
+    } else {
+        s.take(n as u64).read_to_end(buf)?;
+        if buf.len() != n {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{} of {n} bytes", buf.len())));
+        }
+    }
+    Ok(h[0])
 }
 
 /// One message of at most `max` bytes (its length field included).

@@ -31,6 +31,7 @@ pub mod local;
 #[path = "local_none.rs"]
 pub mod local;
 pub mod remote;
+pub mod window;
 
 /// The directory of this crate's sources (its header `include/oliviadb_dli.h` and the C test
 /// programs in `tests/c`), for the tests of libraries built on it.
@@ -82,15 +83,86 @@ pub struct OliviaDbProgram {
     /// Client mode: results the server ran ahead of the program's last GN or GNP
     /// (spec/dli-programs.md 3.6), given while its calls stay the same.
     r_ahead: Option<Ahead>,
-    /// Client mode: how many calls to ask the server to run ahead next (it doubles while
-    /// the program takes every result, halves when it leaves some).
-    r_window: u16,
+    /// Client mode: GHN/GHNP calls since the last call that was neither a GHN nor a REPL (the
+    /// program's last sync point or keyed GU), and the same count of the cycle before it: the
+    /// read-ahead of a hold walk is not run past the length the last cycle had.
+    r_cyc_cur: u32,
+    r_cyc_prev: u32,
+    /// Client mode: how many calls to ask the server to run ahead next, by PCB and kind of
+    /// walk ([`window`]): it grows while the program takes every result and shrinks to what it
+    /// took when it leaves some.
+    r_win: window::Windows,
     /// Client mode: read-aheads that gave results so far (the server numbers them the same).
     r_batches: u32,
+    /// Client mode: the PCB of the last call when it was a GU (no read-ahead given for it).
+    r_last_gu: Option<usize>,
+    /// Client mode: the PCB and function of the last call when it was a GN, GNP, GHN or GHNP
+    /// (the walk the next such call goes on with).
+    r_last_walk: Option<(usize, Vec<u8>)>,
+    /// Client mode: the call patterns learned, by PCB, and the occurrence being observed
+    /// (spec/dli-programs.md 3.6, "Patterns").
+    r_pat: PatState,
+    /// Client mode, `defer_repl` on: a REPL the program made whose request is not sent yet
+    /// (it answered blank), and the PCB of the last call when it was a successful GHU, GHN or
+    /// GHNP (a REPL after it is deferred).
+    r_defer: Option<Deferred>,
+    r_hold: Option<usize>,
+}
+
+/// A REPL held back by `defer_repl` ([`flush_deferred`]).
+struct Deferred {
+    pcb: usize,
+    func: Vec<u8>,
+    io: Vec<u8>,
+    mask: Vec<u8>,
+}
+
+/// The call patterns a program's client learned.
+#[derive(Default)]
+struct PatState {
+    /// Patterns are not used on this connection (the switch is off or the server does not
+    /// take them): nothing is learned.
+    off: Cell<bool>,
+    /// The PCB the occurrence in progress is on.
+    pcb: usize,
+    learner: oliviadb_dli::pattern::Learner,
+    /// The pattern learned for each PCB.
+    learned: std::collections::HashMap<usize, Learned>,
+}
+
+/// A pattern learned for a PCB, with the window of calls asked for it.
+struct Learned {
+    pattern: std::sync::Arc<oliviadb_dli::pattern::Pattern>,
+    bytes: Vec<u8>,
+    win: window::Window,
+    /// The most calls a read-ahead of the pattern asks for: a few occurrences, so a walk that
+    /// ends leaves little behind (a walk of unknown length is not run far ahead).
+    cap: u16,
+    /// Sent to the server already (it counts a pattern when it first arrives).
+    announced: bool,
+    /// Read-aheads of the pattern in a row that the program was given none of.
+    misses: u8,
+}
+
+/// The pattern a read-ahead was run for, and where its next result belongs in it.
+struct PatAhead {
+    pattern: std::sync::Arc<oliviadb_dli::pattern::Pattern>,
+    cursor: Option<oliviadb_dli::pattern::Pos>,
+    /// The calls asked for.
+    asked: u16,
 }
 
 /// Results run ahead of a program by the server, and the call they are results of.
 struct Ahead {
+    /// Run for a call pattern: each result belongs to the call the pattern says.
+    pat: Option<PatAhead>,
+    /// Run ahead of a GU: the results are those of the unqualified GNPs that follow it.
+    after_gu: bool,
+    /// How many results the server ran ahead, and whether the last one ended the data (GB or
+    /// GE, Messages and Codes, Volume 4, GC19-4243-03, "GB" and "GE"): the window grows only
+    /// for a read-ahead the server stopped by its own limits.
+    got: u16,
+    natural_end: bool,
     pcb: usize,
     func: Vec<u8>,
     ssas: Vec<Vec<u8>>,
@@ -150,7 +222,7 @@ pub unsafe extern "C" fn oliviadb_open(dir: *const c_char, sync: c_int) -> *mut 
         return connect_remote(set);
     }
     let dir = unsafe { CStr::from_ptr(dir) }.to_string_lossy().into_owned();
-    let opts = Options { sync: sync != 0, ..Options::default() };
+    let opts = Options { sync: sync != 0, ..oliviadb_dli::store_options(None) };
     match System::open(OsVfs::arc(), &dir, opts) {
         Ok(mut sys) => {
             if let Some(x) = ext::get() {
@@ -339,8 +411,15 @@ unsafe fn schedule_with(
         r_layouts: Default::default(),
         r_pending: None,
         r_ahead: None,
-        r_window: 4,
+        r_cyc_cur: 0,
+        r_cyc_prev: 0,
+        r_win: Default::default(),
         r_batches: 0,
+        r_last_gu: None,
+        r_last_walk: None,
+        r_pat: Default::default(),
+        r_defer: None,
+        r_hold: None,
     }))
 }
 
@@ -382,6 +461,13 @@ pub unsafe extern "C" fn oliviadb_terminate(prog: *mut OliviaDbProgram) -> c_int
     });
     let mut p = p;
     ahead_end(&mut p);
+    if let Err(c) = flush_deferred(&mut p, None) {
+        // The REPL the program was told went well did not: the program ends backed out.
+        if let Some((r, n)) = remote_of(&p) {
+            let _ = r.lock().unwrap().end(n, 1);
+        }
+        return c;
+    }
     if let Some((r, n)) = remote_of(&p) {
         return match r.lock().unwrap().end(n, 0) {
             Ok(()) => 0,
@@ -938,6 +1024,9 @@ unsafe fn aib_inqy(p: &mut OliviaDbProgram, aib_ptr: *mut u8, v: &[*mut c_void])
         _ => None,
     };
     ahead_end(p);
+    if let Err(c) = flush_deferred(p, None) {
+        return c;
+    }
     let (rc, error) = if let Some((r, n)) = remote_of(p) {
         let mut areas: Vec<&[u8]> = vec![&aib[..]];
         if let Some(i) = &io {
@@ -1105,23 +1194,207 @@ fn io_used_of(p: &OliviaDbProgram) -> usize {
 /// it; the mask comes back into `mem`. `Err` is the entry's return value (-1, LOST), the
 /// reason in `oliviadb_last_error`.
 fn remote_call(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], args: &mut [&mut [u8]]) -> Result<Status, c_int> {
+    if !remote_of(p).is_some_and(|(r, _)| r.lock().unwrap().set.defer_repl) {
+        return remote_call_now(p, pi, func, mem, args);
+    }
+    let fd = p.prog.rt.charset.decode(&func[..func.len().min(4)]);
+    // A REPL right after a successful hold call answers blank at once and goes with the
+    // program's next call (`defer_repl`: docs/integration.md); a second REPL, or any other
+    // call, sends it first.
+    if p.r_defer.is_none()
+        && matches!(&fd[..], b"REPL")
+        && pi > 0
+        && func.len() >= 4
+        && args.len() == 1
+        && p.r_hold == Some(pi)
+        && p.r_pending.is_none()
+        && mem.len() >= 12
+    {
+        ahead_end(p);
+        let blank = p.prog.rt.charset.encode(b"  ");
+        mem[10..12].copy_from_slice(&blank);
+        p.r_defer = Some(Deferred { pcb: pi, func: func[..4].to_vec(), io: args[0].to_vec(), mask: mem.to_vec() });
+        p.r_hold = None;
+        p.r_used = 0;
+        p.r_updates.clear();
+        return Ok(Status::OK);
+    }
+    let st = match flush_deferred(p, Some((pi, func, &mut *mem, &mut *args)))? {
+        Some(st) => st,
+        None => remote_call_now(p, pi, func, mem, args)?,
+    };
+    let fd = p.prog.rt.charset.decode(&func[..func.len().min(4)]);
+    p.r_hold = (pi > 0 && matches!(&fd[..], b"GHU " | b"GHN " | b"GHNP") && matches!(&st.0, b"  " | b"GA" | b"GK")).then_some(pi);
+    Ok(st)
+}
+
+/// Send the REPL `defer_repl` held back. With `next`, a GHU, GHN or GHNP on the same PCB goes in
+/// the same request as a group (spec/dli-programs.md 3.7: a REPL followed by a hold call); the
+/// call's status is then the group's: when the REPL did not answer blank, the REPL's status is
+/// the call's and the call did not run. Without `next`, or for any other call, the REPL goes
+/// alone and the call runs after it. `Ok(Some(status))`: the call is answered; `Ok(None)`: the
+/// REPL went and answered blank, the call is still to make.
+type NextCall<'a, 'b> = (usize, &'a [u8], &'a mut [u8], &'a mut [&'b mut [u8]]);
+
+fn flush_deferred(p: &mut OliviaDbProgram, next: Option<NextCall<'_, '_>>) -> Result<Option<Status>, c_int> {
+    let Some(d) = p.r_defer.take() else { return Ok(None) };
+    let Some((r, n)) = remote_of(p) else { return Ok(None) };
+    let (r, n) = (r as *const std::sync::Mutex<remote::Remote>, n);
+    // SAFETY: the remote is kept by `p.sys`, alive as long as `p`; the pointer only avoids
+    // borrowing `p` while the results are applied to it.
+    let r = unsafe { &*r };
+    let hold_call = |f: &[u8]| matches!(&p.prog.rt.charset.decode(&f[..f.len().min(4)])[..], b"GHU " | b"GHN " | b"GHNP");
+    if let Some((pi, func, mem, args)) = next
+        && pi == d.pcb
+        && func.len() >= 4
+        && !args.is_empty()
+        && hold_call(func)
+        && p.r_pending.is_none()
+    {
+        let calls = vec![
+            GroupCall { func: d.func[..4].try_into().expect("4 bytes"), areas: vec![d.io.clone()] },
+            GroupCall { func: func[..4].try_into().expect("4 bytes"), areas: args.iter().map(|a| a.to_vec()).collect() },
+        ];
+        let results = r.lock().unwrap().call_group(n, pi as u16, mem, &calls).map_err(|e| {
+            set_error(format!("deferred REPL: {}", e.text()));
+            e.code()
+        })?;
+        let mut it = results.into_iter();
+        let first = it.next().expect("a group answers its first member");
+        if first.rc != 0 || it.len() == 0 {
+            if first.rc < 0 {
+                set_error(first.error);
+                return Err(first.rc);
+            }
+            return Ok(Some(remote_apply(p, first, mem, &mut [])));
+        }
+        let second = it.next().expect("the second member");
+        if second.rc == -1 {
+            set_error(second.error);
+            return Err(-1);
+        }
+        return Ok(Some(remote_apply(p, second, mem, args)));
+    }
+    let x = r.lock().unwrap().call(n, d.pcb as u16, &d.func, 0, &d.mask, &[&d.io]).map_err(|e| {
+        set_error(format!("deferred REPL: {}", e.text()));
+        e.code()
+    })?;
+    if x.rc != 0 {
+        let st = if x.rc > 0 { String::from_utf8_lossy(&[(x.rc >> 8) as u8, x.rc as u8]).to_string() } else { x.error.clone() };
+        set_error(format!("the deferred REPL (defer_repl) ended with status {st:?}; its call answered blank"));
+        return Err(if x.rc < 0 { x.rc } else { -1 });
+    }
+    let mut empty: [&mut [u8]; 0] = [];
+    let mut scratch = d.mask.clone();
+    remote_apply(p, x, &mut scratch, &mut empty);
+    Ok(None)
+}
+
+fn remote_call_now(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], args: &mut [&mut [u8]]) -> Result<Status, c_int> {
     // The next result run ahead, when this call is the same call again with the mask and
     // I/O area the last result left (spec/dli-programs.md 3.6); any other call ends the
     // read-ahead, and the server is told how many results the program was given.
+    // A REPL of the segment the last result gave, while the read-ahead is of a hold walk: the
+    // server carries the read-ahead on across it (spec/dli-programs.md 3.6).
+    if let Some(a) = p.r_ahead.as_ref()
+        && pi > 0
+        && a.pcb == pi
+        && !a.after_gu
+        && args.len() == 1
+        && p.r_pending.is_none()
+        && matches!(&p.prog.rt.charset.decode(&func[..func.len().min(4)])[..], b"REPL")
+        && matches!(&p.prog.rt.charset.decode(&a.func[..a.func.len().min(4)])[..], b"GHN " | b"GHNP")
+        && !remote::ahead_closed(&a.state)
+        && let Some((r, n)) = remote_of(p)
+    {
+        let given = remote::ahead_given(&a.state);
+        let got = r.lock().unwrap().call_keep(n, pi as u16, func, mem, &[&args[0][..]], given);
+        let (x, kept) = match got {
+            Ok(x) => x,
+            Err(e) => {
+                set_error(format!("REPL: {}", e.text()));
+                return Err(e.code());
+            }
+        };
+        let st = remote_apply(p, x, mem, args);
+        let blank = &st.0 == b"  ";
+        if kept && blank && p.r_ahead.as_ref().is_some_and(|a| !remote::ahead_closed(&a.state)) {
+            if let Some(a) = p.r_ahead.as_mut() {
+                a.mask = mem.to_vec();
+            }
+        } else {
+            ahead_end(p);
+        }
+        return Ok(st);
+    }
+    let is_ghn = matches!(&p.prog.rt.charset.decode(&func[..func.len().min(4)])[..], b"GHN " | b"GHNP");
     if let Some(a) = p.r_ahead.as_mut() {
+        // The call the next result is the result of: the same call again (a walk), or the next
+        // step of the call pattern the read-ahead was run for.
         let same = a.pcb == pi
-            && a.func[..] == func[..func.len().min(4)]
-            && args.len() == a.ssas.len() + 1
-            && args[1..].iter().zip(&a.ssas).all(|(x, y)| x[..] == y[..])
-            && args[0].len() == a.io_len
-            && mem[..] == a.mask[..];
+            && mem[..] == a.mask[..]
+            && match &a.pat {
+                None => {
+                    a.func[..] == func[..func.len().min(4)]
+                        && args.len() == a.ssas.len() + 1
+                        && args[1..].iter().zip(&a.ssas).all(|(x, y)| x[..] == y[..])
+                        && args[0].len() == a.io_len
+                }
+                Some(pa) => pa.cursor.is_some_and(|j| {
+                    let c = &pa.pattern.steps[j.step].call;
+                    c.func[..] == func[..func.len().min(4)]
+                        && args.len() == c.ssas.len() + 1
+                        && args[1..].iter().zip(&c.ssas).all(|(x, y)| x[..] == y[..])
+                        && args[0].len() == c.io_len as usize
+                }),
+            };
         if same && !a.items.is_empty() && remote::ahead_give(&a.state) {
             let x = a.items.pop_front().expect("a result");
+            if is_ghn {
+                p.r_cyc_cur += 1;
+            }
             let done = a.items.is_empty();
+            let after_gu = a.after_gu;
+            let (a_got, a_natural) = (a.got, a.natural_end);
+            let walk_call = !a.after_gu && a.pat.is_none();
+            if walk_call {
+                p.r_win.pcb(pi).run += 1;
+                p.r_last_walk = Some((pi, func[..func.len().min(4)].to_vec()));
+            } else {
+                p.r_last_walk = None;
+            }
             let st = remote_apply(p, x, mem, args);
-            if done {
+            pat_note(p, pi, func, args, st.0);
+            if let Some(pa) = p.r_ahead.as_mut().and_then(|a| a.pat.as_mut()) {
+                pa.cursor = pa.cursor.and_then(|j| pa.pattern.advance(j, oliviadb_dli::pattern::Outcome::of(st.0)));
+            }
+            if done && p.r_ahead.as_ref().is_some_and(|a| a.pat.is_some()) {
+                // A pattern's read-ahead given in full: its window grows when the server stopped
+                // at the window, not where the pattern ended.
+                let a = p.r_ahead.take().expect("the read-ahead");
+                if let (Some(pa), Some(l)) = (a.pat, p.r_pat.learned.get_mut(&pi)) {
+                    l.misses = 0;
+                    if a_got >= pa.asked {
+                        l.win.used_in_full(l.cap);
+                    } else {
+                        l.win.ended_with_data(a_got);
+                    }
+                }
+            } else if done {
+                let (pi, got, natural) = (pi, a_got, a_natural);
                 p.r_ahead = None;
-                p.r_window = p.r_window.saturating_mul(2).min(4096);
+                let w = p.r_win.pcb(pi);
+                let k = if after_gu { &mut w.record } else { &mut w.walk };
+                if natural {
+                    k.ended_with_data(got);
+                } else {
+                    k.used_in_full(window::WINDOW_MAX);
+                    if after_gu {
+                        // The record goes on past the results run ahead: its GNPs walk on.
+                        let n = w.record.ask();
+                        w.walk.raise_to(n);
+                    }
+                }
             } else if let Some(a) = p.r_ahead.as_mut() {
                 a.mask = mem.to_vec();
             }
@@ -1129,7 +1402,37 @@ fn remote_call(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], 
         }
         ahead_end(p);
     }
+    let fd = p.prog.rt.charset.decode(&func[..func.len().min(4)]);
+    let is_gu = matches!(&fd[..], b"GU  ");
+    // The walk a GN, GNP, GHN or GHNP goes on with: the call right after one of the same
+    // function on the same PCB.
+    let prev_walk = p.r_last_walk.take();
+    if pi > 0 && matches!(&fd[..], b"GN  " | b"GNP " | b"GHN " | b"GHNP") {
+        let same = prev_walk.is_some_and(|(q, g)| q == pi && g[..] == func[..func.len().min(4)]);
+        let w = p.r_win.pcb(pi);
+        w.run = if same { w.run + 1 } else { 1 };
+        p.r_last_walk = Some((pi, func[..func.len().min(4)].to_vec()));
+    }
+    // A GU followed at once by an unqualified GNP on the same PCB is a program reading a
+    // parent's dependents: the next GUs ask the server for them ahead (spec 3.6).
+    if matches!(&fd[..], b"GNP ") && args.len() == 1 && p.r_last_gu == Some(pi) {
+        p.r_win.pcb(pi).gu_gnp = true;
+    }
+    p.r_last_gu = (is_gu && pi > 0).then_some(pi);
+    let gu_gnp = pi > 0 && p.r_win.peek(pi).is_some_and(|w| w.gu_gnp);
     let pending = p.r_pending.take();
+    if pi > 0 && !is_ghn && !matches!(&fd[..], b"REPL") {
+        cycle_break(p);
+    }
+    // A hold walk's read-ahead stops where the last cycle (the GHNs between two sync points or
+    // keyed GUs) ended: the results past that are run, and read from the database, for nothing.
+    let cyc_cap = if is_ghn && pi > 0 {
+        let cap = (p.r_cyc_prev > 0 && p.r_cyc_cur < p.r_cyc_prev).then(|| (p.r_cyc_prev - p.r_cyc_cur - 1).min(u32::from(u16::MAX)) as u16);
+        p.r_cyc_cur += 1;
+        cap
+    } else {
+        None
+    };
     let Some((r, n)) = remote_of(p) else { return Err(-1) };
     let mut r = r.lock().unwrap();
     // A commit point takes the session's next sequence number (spec/dli-programs.md 3.4).
@@ -1146,9 +1449,36 @@ fn remote_call(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], 
     }
     let areas: Vec<&[u8]> = args.iter().map(|a| &a[..]).collect();
     let limit = r.read_ahead();
-    let ahead = if limit > 0 && pi > 0 && seq == 0 && matches!(&f[..], b"GN  " | b"GNP ") { p.r_window.min(limit) } else { 0 };
-    let got =
-        if limit > 0 { r.call_ahead(n, pi as u16, func, seq, mem, &areas, ahead) } else { r.call(n, pi as u16, func, seq, mem, &areas).map(|x| (x, vec![])) };
+    let gu_ahead = is_gu && gu_gnp && args.len() >= 2 && !args[0].is_empty();
+    let prefetch = r.set.record_prefetch.unwrap_or(true);
+    // A call pattern learned for the PCB whose first step this call is: the server runs the
+    // steps that follow it (spec/dli-programs.md 3.6, "Patterns").
+    let pat_ok = r.pattern();
+    p.r_pat.off.set(!pat_ok);
+    let pat_send = if pat_ok && limit > 0 && pi > 0 && seq == 0 && matches!(&f[..], b"GU  " | b"GN  " | b"GNP ") && !args.is_empty() {
+        p.r_pat
+            .learned
+            .get(&pi)
+            .filter(|l| l.pattern.steps[0].call.shape_eq(&call_of(func, args)))
+            .map(|l| (l.pattern.clone(), !l.announced, l.bytes.clone(), l.win.ask().min(limit)))
+    } else {
+        None
+    };
+    let ahead = if let Some((_, _, _, ask)) = &pat_send {
+        *ask
+    } else if limit > 0 && pi > 0 && seq == 0 && matches!(&f[..], b"GN  " | b"GNP " | b"GHN " | b"GHNP") {
+        p.r_win.walk_ask(pi).min(limit)
+    } else if limit > 0 && pi > 0 && seq == 0 && gu_ahead && prefetch {
+        p.r_win.record_ask(pi).min(limit)
+    } else {
+        0
+    };
+    let ahead = ahead.min(cyc_cap.unwrap_or(u16::MAX));
+    let got = if limit > 0 {
+        r.call_ahead(n, pi as u16, func, seq, mem, &areas, ahead, pat_send.as_ref().map(|(_, new, b, _)| (*new, &b[..])))
+    } else {
+        r.call(n, pi as u16, func, seq, mem, &areas).map(|x| (x, vec![]))
+    };
     let (x, more) = match got {
         Ok(x) => x,
         Err(e) => {
@@ -1162,14 +1492,31 @@ fn remote_call(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], 
     };
     drop(r);
     let st = remote_apply(p, x, mem, args);
+    pat_note(p, pi, func, args, st.0);
+    if pat_send.is_some()
+        && let Some(l) = p.r_pat.learned.get_mut(&pi)
+    {
+        l.announced = true;
+    }
     if !more.is_empty() {
         p.r_batches += 1;
         let state = r_state(p);
         if remote::ahead_begin(&state, p.r_batches) {
+            let natural_end = x_last_ends(&more);
+            let is_pat = pat_send.is_some();
+            let pat = pat_send.map(|(pattern, _, _, asked)| PatAhead {
+                cursor: pattern.advance(pattern.first(), oliviadb_dli::pattern::Outcome::of(st.0)),
+                pattern,
+                asked,
+            });
             p.r_ahead = Some(Ahead {
+                pat,
+                after_gu: is_gu && !is_pat,
+                got: more.len().min(usize::from(u16::MAX)) as u16,
+                natural_end,
                 pcb: pi,
-                func: func[..func.len().min(4)].to_vec(),
-                ssas: args[1..].iter().map(|a| a.to_vec()).collect(),
+                func: if is_gu { p.prog.rt.charset.encode(b"GNP ") } else { func[..func.len().min(4)].to_vec() },
+                ssas: if is_gu { vec![] } else { args[1..].iter().map(|a| a.to_vec()).collect() },
                 mask: mem.to_vec(),
                 io_len: args[0].len(),
                 items: more.into(),
@@ -1183,6 +1530,14 @@ fn remote_call(p: &mut OliviaDbProgram, pi: usize, func: &[u8], mem: &mut [u8], 
     Ok(st)
 }
 
+/// Whether the last of the results run ahead is the end of the data (GB or GE; Messages and
+/// Codes, Volume 4, GC19-4243-03, "GB" and "GE").
+fn x_last_ends(more: &[remote::Result_]) -> bool {
+    const GB: i32 = (b'G' as i32) << 8 | b'B' as i32;
+    const GE: i32 = (b'G' as i32) << 8 | b'E' as i32;
+    more.last().is_some_and(|x| x.rc == GB || x.rc == GE)
+}
+
 fn r_state(p: &OliviaDbProgram) -> remote::AheadState {
     match remote_of(p) {
         Some((r, n)) => r.lock().unwrap().ahead_state(n),
@@ -1190,14 +1545,122 @@ fn r_state(p: &OliviaDbProgram) -> remote::AheadState {
     }
 }
 
+/// A call that is not part of the hold walk ends its cycle: the number of GHNs it had is what
+/// the next cycle's read-ahead is bounded by.
+fn cycle_break(p: &mut OliviaDbProgram) {
+    if p.r_cyc_cur > 0 {
+        p.r_cyc_prev = p.r_cyc_cur;
+        p.r_cyc_cur = 0;
+    }
+}
+
 /// End the program's read-ahead, if it has one with results not given: the server is told
 /// with the program's next request how many it was given (spec/dli-programs.md 3.6).
 fn ahead_end(p: &mut OliviaDbProgram) {
+    cycle_break(p);
     let Some(a) = p.r_ahead.take() else { return };
     let given = remote::ahead_close(&a.state);
-    p.r_window = (p.r_window / 2).max(1);
+    if let Some(pa) = &a.pat {
+        // A call pattern's read-ahead the program left: the window is what it took, and a
+        // pattern the program takes nothing of three times in a row is forgotten (it is
+        // learned again from the program's next occurrence).
+        let gone = p.r_pat.learned.get_mut(&a.pcb).is_some_and(|l| {
+            l.win.stopped_early(u32::from(given) + 1);
+            l.misses = if given == 0 { l.misses + 1 } else { 0 };
+            l.misses >= 3
+        });
+        if gone {
+            p.r_pat.learned.remove(&a.pcb);
+        }
+        let _ = pa;
+        if let Some((r, n)) = remote_of(p) {
+            r.lock().unwrap().served(n, given);
+        }
+        return;
+    }
+    let w = p.r_win.pcb(a.pcb);
+    if a.after_gu {
+        // The GU's dependents were not read: stop asking for them until a GU is followed
+        // by a GNP again; else the window is what the program took.
+        if given == 0 {
+            w.gu_gnp = false;
+        }
+        w.record.stopped_early(u32::from(given) + 1);
+    } else {
+        w.walk.stopped_early(w.run);
+        w.run = 0;
+    }
     if let Some((r, n)) = remote_of(p) {
         r.lock().unwrap().served(n, given);
+    }
+}
+
+/// The call a program made, as a pattern remembers it.
+fn call_of(func: &[u8], args: &[&mut [u8]]) -> oliviadb_dli::pattern::Call {
+    let mut f = [b' '; 4];
+    let k = func.len().min(4);
+    f[..k].copy_from_slice(&func[..k]);
+    oliviadb_dli::pattern::Call { func: f, io_len: args.first().map_or(0, |a| a.len() as u32), ssas: args.iter().skip(1).map(|a| a.to_vec()).collect() }
+}
+
+/// The most calls a pattern's read-ahead asks for: 32, or four occurrences when one is longer.
+fn pattern_cap(calls: u32) -> u16 {
+    calls.saturating_mul(4).clamp(32, u32::from(window::WINDOW_MAX)) as u16
+}
+
+/// The program made a call: learn from it (a retrieval call on a database PCB goes to the
+/// PCB's pattern learner; any other call ends the occurrence in progress).
+fn pat_note(p: &mut OliviaDbProgram, pi: usize, func: &[u8], args: &[&mut [u8]], status: [u8; 2]) {
+    use oliviadb_dli::pattern::Pattern;
+    if p.r_pat.off.get() {
+        return;
+    }
+    let retrieval = pi > 0 && func.len() >= 4 && !args.is_empty() && matches!(&p.prog.rt.charset.decode(&func[..4])[..], b"GU  " | b"GN  " | b"GNP ");
+    if !retrieval || p.r_pat.pcb != pi {
+        p.r_pat.learner.reset();
+        p.r_pat.pcb = pi;
+        if !retrieval {
+            return;
+        }
+    }
+    let Some((pattern, calls)) = p.r_pat.learner.observe(call_of(func, args), status) else { return };
+    match p.r_pat.learned.get_mut(&pi) {
+        Some(l)
+            if l.pattern.cycle == pattern.cycle
+                && l.pattern.steps.len() == pattern.steps.len()
+                && l.pattern.steps.iter().zip(&pattern.steps).all(|(a, b)| a.call == b.call) =>
+        {
+            // The same calls again: a step that was a run in either occurrence stays one, and the
+            // window covers the longest occurrence seen.
+            l.win.raise_to((calls.saturating_mul(2)).clamp(4, u32::from(window::WINDOW_MAX)) as u16);
+            l.cap = l.cap.max(pattern_cap(calls));
+            // The longest run seen bounds each run: a program that walks further than before
+            // widens it, and the pattern is sent again.
+            let eff = |s: &oliviadb_dli::pattern::Step| match (s.repeat, s.times) {
+                (false, _) => 1,
+                (true, 0) => u32::MAX,
+                (true, t) => t,
+            };
+            if l.pattern.steps.iter().zip(&pattern.steps).any(|(a, b)| eff(b) > eff(a)) {
+                let mut merged: Pattern = (*l.pattern).clone();
+                for (a, b) in merged.steps.iter_mut().zip(&pattern.steps) {
+                    let n = eff(a).max(eff(b));
+                    a.repeat = n > 1;
+                    a.times = if n > 1 && n != u32::MAX { n } else { 0 };
+                }
+                l.bytes = merged.encode();
+                l.pattern = std::sync::Arc::new(merged);
+                l.announced = false;
+            }
+        }
+        _ => {
+            let start = (calls.saturating_mul(2)).clamp(4, u32::from(window::WINDOW_MAX)) as u16;
+            let bytes = pattern.encode();
+            p.r_pat.learned.insert(
+                pi,
+                Learned { pattern: std::sync::Arc::new(pattern), bytes, win: window::Window::new(start), cap: pattern_cap(calls), announced: false, misses: 0 },
+            );
+        }
     }
 }
 
@@ -1222,6 +1685,140 @@ fn remote_apply(p: &mut OliviaDbProgram, x: remote::Result_, mem: &mut [u8], arg
         set_error(x.error);
     }
     if x.rc > 0 { Status([(x.rc >> 8) as u8, x.rc as u8]) } else { Status::OK }
+}
+
+/// One member of a remote group, with owned argument areas for use by language bindings.
+pub struct GroupCall {
+    pub func: [u8; 4],
+    pub areas: Vec<Vec<u8>>,
+}
+
+/// One member of independent reads (C ABI 19): a GU, GN or GNP through its own database PCB.
+pub struct ReadCall {
+    pub pcb: usize,
+    pub func: [u8; 4],
+    /// The PCB's mask as the program holds it; updated in place.
+    pub mask: Vec<u8>,
+    pub areas: Vec<Vec<u8>>,
+}
+
+/// The return code and database PCB mask after one attempted group member.
+pub struct GroupResult {
+    pub rc: c_int,
+    pub mask: Vec<u8>,
+}
+
+/// Run a group on a remote program. The mask and each executed call's I/O area are
+/// updated in place. Refuse before sending if a call-site layout is pending.
+pub fn call_group(p: &mut OliviaDbProgram, pi: usize, mem: &mut [u8], calls: &mut [GroupCall]) -> Result<Vec<GroupResult>, c_int> {
+    group_impl(p, pi, mem, calls, false).map(|(r, _)| r)
+}
+
+/// Independent retrievals through distinct database PCBs in one request (C ABI 19,
+/// spec/dli-programs.md 3.8): the results in member order, each member's mask and I/O area
+/// updated. Fewer results than members when the program ended abnormally or a member was
+/// refused (the last one says which). Never repeated after an error.
+pub fn call_reads(p: &mut OliviaDbProgram, calls: &mut [ReadCall]) -> Result<Vec<GroupResult>, c_int> {
+    let who = "oliviadb_call_reads";
+    let mut seen = std::collections::BTreeSet::new();
+    if !(2..=64).contains(&calls.len())
+        || calls.iter().any(|c| {
+            !(1..=usize::from(u16::MAX)).contains(&c.pcb)
+                || c.pcb >= p.pcbs.len()
+                || c.mask.len() < p.pcbs[c.pcb].len()
+                || c.areas.len() > 64
+                || !seen.insert(c.pcb)
+        })
+    {
+        set_error(format!("{who}: 2 to 64 members, each a database PCB of the PSB, once, with its mask"));
+        return Err(-1);
+    }
+    if p.r_pending.is_some() {
+        set_error(format!("{who}: call-site layout pending; use oliviadb_call"));
+        return Err(-1);
+    }
+    if p.remote.is_none() {
+        set_error(format!("{who}: requires a DL/I server"));
+        return Err(-1);
+    }
+    ahead_end(p);
+    flush_deferred(p, None)?;
+    let (r, n) = remote_of(p).expect("remote program");
+    let results = r.lock().unwrap().call_reads(n, calls).map_err(|e| {
+        set_error(format!("{who}: {}", e.text()));
+        e.code()
+    })?;
+    Ok(results
+        .into_iter()
+        .zip(calls)
+        .map(|(x, call)| {
+            let rc = x.rc;
+            if rc == -1 {
+                set_error(x.error);
+            } else {
+                let mut args: Vec<&mut [u8]> = call.areas.iter_mut().map(Vec::as_mut_slice).collect();
+                remote_apply(p, x, &mut call.mask, &mut args);
+            }
+            GroupResult { rc, mask: call.mask.clone() }
+        })
+        .collect())
+}
+
+/// A group closed by a commit point (C ABI 18, spec/dli-programs.md 3.7): [`call_group`], and
+/// when every member returned blank the commit point `oliviadb_sync` makes, in the same
+/// request. The results and whether the commit point was made. A loss (`-5`) is a commit
+/// point's: `oliviadb_outcome` says whether it committed; the group is never repeated.
+pub fn call_group_sync(p: &mut OliviaDbProgram, pi: usize, mem: &mut [u8], calls: &mut [GroupCall]) -> Result<(Vec<GroupResult>, bool), c_int> {
+    group_impl(p, pi, mem, calls, true)
+}
+
+fn group_impl(p: &mut OliviaDbProgram, pi: usize, mem: &mut [u8], calls: &mut [GroupCall], sync: bool) -> Result<(Vec<GroupResult>, bool), c_int> {
+    let who = if sync { "oliviadb_call_group_sync" } else { "oliviadb_call_group" };
+    if !(1..=usize::from(u16::MAX)).contains(&pi)
+        || pi >= p.pcbs.len()
+        || mem.len() < p.pcbs[pi].len()
+        || calls.is_empty()
+        || calls.len() > oliviadb_dli::program::MAX_CALL_GROUP
+        || calls.iter().any(|c| !(1..=64).contains(&c.areas.len()))
+    {
+        set_error(format!("{who}: bad PCB, mask or argument count"));
+        return Err(-1);
+    }
+    if p.r_pending.is_some() {
+        set_error(format!("{who}: call-site layout pending; use oliviadb_call"));
+        return Err(-1);
+    }
+    if p.remote.is_none() {
+        set_error(format!("{who}: requires a DL/I server"));
+        return Err(-1);
+    }
+    ahead_end(p);
+    flush_deferred(p, None)?;
+    p.r_hold = None;
+    let (r, n) = remote_of(p).expect("remote program");
+    let results = {
+        let mut r = r.lock().unwrap();
+        if sync { r.call_group_sync(n, pi as u16, mem, calls) } else { r.call_group(n, pi as u16, mem, calls).map(|x| (x, false)) }
+    };
+    let (results, committed) = results.map_err(|e| {
+        set_error(format!("{who}: {}", e.text()));
+        e.code()
+    })?;
+    let out = results
+        .into_iter()
+        .zip(calls)
+        .map(|(x, call)| {
+            let rc = x.rc;
+            if rc == -1 {
+                set_error(x.error);
+            } else {
+                let mut args: Vec<&mut [u8]> = call.areas.iter_mut().map(Vec::as_mut_slice).collect();
+                remote_apply(p, x, mem, &mut args);
+            }
+            GroupResult { rc, mask: mem.to_vec() }
+        })
+        .collect();
+    Ok((out, committed))
 }
 
 /// C ABI 14: a system bound to the DL/I server at `address` (`host:port`, TLS; or
@@ -1350,8 +1947,10 @@ pub extern "C" fn oliviadb_abi_version() -> c_int {
     // 15: oliviadb_set_bmp, oliviadb_register_partition_selector2 (the exit's partition order),
     // oliviadb_register_olvhash1.
     // 16: oliviadb_call_layout (a call site's layout with its copybook text, also in client
-    // mode).
-    16
+    // mode). 17: oliviadb_call_group (ordered database calls through a DL/I server).
+    // 18: oliviadb_call_group_sync (such a group closed by a commit point, one request).
+    // 19: oliviadb_call_reads (independent GU/GN/GNP through distinct database PCBs, one request).
+    19
 }
 
 /// ABI 8. The extensions this library has, as bits: 1 Fast Path (DEDB, MSDB), 2 HALDB,
@@ -1511,6 +2110,160 @@ pub unsafe extern "C" fn oliviadb_call(
         let mem = unsafe { std::slice::from_raw_parts_mut(mask as *mut u8, mask_len) };
         unsafe { call_on(p, pi, func, mem, &args, false) }
     }
+}
+
+/// A group member with explicit argument lengths (C ABI 17).
+#[repr(C)]
+pub struct OliviaDbGroupCall {
+    pub func: [u8; 4],
+    pub args: *const OliviaDbArg,
+    pub nargs: usize,
+    pub result_mask: *mut c_void,
+    pub status: c_int,
+}
+
+/// C ABI 17: an ordered database-call group (see oliviadb_dli.h for the contract).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oliviadb_call_group(
+    prog: *mut OliviaDbProgram,
+    pcb: c_int,
+    mask: *mut c_void,
+    mask_len: usize,
+    calls: *mut OliviaDbGroupCall,
+    count: usize,
+) -> c_int {
+    unsafe { group_c(prog, pcb, mask, mask_len, calls, count, None) }
+}
+
+/// C ABI 18: an ordered group closed by a commit point (see oliviadb_dli.h for the contract).
+/// `*committed` is 1 when the commit point was made, 0 when a member stopped the group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oliviadb_call_group_sync(
+    prog: *mut OliviaDbProgram,
+    pcb: c_int,
+    mask: *mut c_void,
+    mask_len: usize,
+    calls: *mut OliviaDbGroupCall,
+    count: usize,
+    committed: *mut c_int,
+) -> c_int {
+    if committed.is_null() {
+        set_error("oliviadb_call_group_sync: no place for the commit flag");
+        return -1;
+    }
+    unsafe { group_c(prog, pcb, mask, mask_len, calls, count, Some(&mut *committed)) }
+}
+
+/// A member of independent reads with explicit argument lengths (C ABI 19).
+#[repr(C)]
+pub struct OliviaDbReadCall {
+    pub pcb: c_int,
+    pub func: [u8; 4],
+    /// The PCB's mask, `mask_len` bytes, updated in place.
+    pub mask: *mut c_void,
+    pub mask_len: usize,
+    pub args: *const OliviaDbArg,
+    pub nargs: usize,
+    pub status: c_int,
+}
+
+/// C ABI 19: independent retrievals through distinct database PCBs in one request (see
+/// oliviadb_dli.h for the contract).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oliviadb_call_reads(prog: *mut OliviaDbProgram, calls: *mut OliviaDbReadCall, count: usize) -> c_int {
+    let Some(p) = (unsafe { prog.as_mut() }) else { return -1 };
+    if !(2..=64).contains(&count) || calls.is_null() {
+        set_error("oliviadb_call_reads: 2 to 64 members");
+        return -1;
+    }
+    let calls = unsafe { std::slice::from_raw_parts_mut(calls, count) };
+    let mut reads = Vec::with_capacity(count);
+    let mut io_out = Vec::with_capacity(count);
+    for c in calls.iter() {
+        if c.mask.is_null() || slice_len(c.mask_len, 1).is_none() || c.pcb < 1 || (c.nargs > 0 && c.args.is_null()) || c.nargs > 64 {
+            set_error("oliviadb_call_reads: bad mask, PCB or area count");
+            return -1;
+        }
+        let args = if c.nargs == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(c.args, c.nargs) } };
+        if args.iter().any(|a| a.ptr.is_null() || slice_len(a.len, 1).is_none()) {
+            set_error("oliviadb_call_reads: bad argument area");
+            return -1;
+        }
+        io_out.push(args.first().copied());
+        reads.push(ReadCall {
+            pcb: c.pcb as usize,
+            func: c.func,
+            mask: unsafe { std::slice::from_raw_parts(c.mask.cast::<u8>(), c.mask_len) }.to_vec(),
+            areas: args.iter().map(|a| unsafe { std::slice::from_raw_parts(a.ptr.cast::<u8>(), a.len) }.to_vec()).collect(),
+        });
+    }
+    let results = match call_reads(p, &mut reads) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let n = results.len() as c_int;
+    for (((c, result), read), out) in calls.iter_mut().zip(results).zip(reads).zip(io_out) {
+        c.status = result.rc;
+        unsafe { std::ptr::copy_nonoverlapping(read.mask.as_ptr(), c.mask.cast::<u8>(), c.mask_len) };
+        if let Some(out) = out {
+            unsafe { std::ptr::copy_nonoverlapping(read.areas[0].as_ptr(), out.ptr.cast::<u8>(), out.len) };
+        }
+    }
+    n
+}
+
+unsafe fn group_c(
+    prog: *mut OliviaDbProgram,
+    pcb: c_int,
+    mask: *mut c_void,
+    mask_len: usize,
+    calls: *mut OliviaDbGroupCall,
+    count: usize,
+    committed: Option<&mut c_int>,
+) -> c_int {
+    let who = if committed.is_some() { "oliviadb_call_group_sync" } else { "oliviadb_call_group" };
+    let Some(p) = (unsafe { prog.as_mut() }) else { return -1 };
+    if !(1..=oliviadb_dli::program::MAX_CALL_GROUP).contains(&count) || calls.is_null() || mask.is_null() || slice_len(mask_len, 1).is_none() {
+        set_error(format!("{who}: missing mask or bad call count"));
+        return -1;
+    }
+    let calls = unsafe { std::slice::from_raw_parts_mut(calls, count) };
+    let mut group = Vec::with_capacity(count);
+    let mut io_out = Vec::with_capacity(count);
+    for c in calls.iter() {
+        if c.args.is_null() || !(1..=64).contains(&c.nargs) {
+            set_error(format!("{who}: bad area count"));
+            return -1;
+        }
+        let args = unsafe { std::slice::from_raw_parts(c.args, c.nargs) };
+        if args.iter().any(|a| a.ptr.is_null() || slice_len(a.len, 1).is_none()) {
+            set_error(format!("{who}: bad argument area"));
+            return -1;
+        }
+        io_out.push(args[0]);
+        group.push(GroupCall { func: c.func, areas: args.iter().map(|a| unsafe { std::slice::from_raw_parts(a.ptr.cast::<u8>(), a.len) }.to_vec()).collect() });
+    }
+    let mem = unsafe { std::slice::from_raw_parts_mut(mask.cast::<u8>(), mask_len) };
+    let done = match &committed {
+        Some(_) => call_group_sync(p, pcb as usize, mem, &mut group),
+        None => call_group(p, pcb as usize, mem, &mut group).map(|r| (r, false)),
+    };
+    let (results, did) = match done {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if let Some(flag) = committed {
+        *flag = did as c_int;
+    }
+    let n = results.len() as c_int;
+    for (((c, result), call), out) in calls.iter_mut().zip(results).zip(group).zip(io_out) {
+        c.status = result.rc;
+        if !c.result_mask.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(result.mask.as_ptr(), c.result_mask.cast::<u8>(), mask_len) };
+        }
+        unsafe { std::ptr::copy_nonoverlapping(call.areas[0].as_ptr(), out.ptr.cast::<u8>(), out.len) };
+    }
+    n
 }
 
 struct CtxPtr(*mut c_void);
@@ -1919,6 +2672,10 @@ pub unsafe extern "C" fn oliviadb_dataset_read_v(sys: *mut OliviaDbSystem, name:
 pub unsafe extern "C" fn oliviadb_sync(prog: *mut OliviaDbProgram) -> c_int {
     let Some(p) = (unsafe { prog.as_mut() }) else { return -1 };
     ahead_end(p);
+    if let Err(c) = flush_deferred(p, None) {
+        return c;
+    }
+    p.r_hold = None;
     if let Some((r, n)) = remote_of(p) {
         return match r.lock().unwrap().end(n, 2) {
             Ok(()) => 0,
@@ -1943,6 +2700,9 @@ pub unsafe extern "C" fn oliviadb_sync(prog: *mut OliviaDbProgram) -> c_int {
 pub unsafe extern "C" fn oliviadb_backout(prog: *mut OliviaDbProgram) -> c_int {
     let Some(p) = (unsafe { prog.as_mut() }) else { return -1 };
     ahead_end(p);
+    // A REPL not sent is backed out with the rest of the unit of work.
+    p.r_defer = None;
+    p.r_hold = None;
     if let Some((r, n)) = remote_of(p) {
         return match r.lock().unwrap().end(n, 3) {
             Ok(()) => 0,
@@ -2154,6 +2914,9 @@ pub unsafe extern "C" fn oliviadb_call_layout(prog: *mut OliviaDbProgram, pcb: c
     let variant = variant.max(-1);
     let sys = p.sys.clone();
     ahead_end(p);
+    if let Err(c) = flush_deferred(p, None) {
+        return i64::from(c);
+    }
     if let (Some(r), Some(n)) = (sys.remote.as_ref(), p.remote) {
         let k = (pcb as u16, variant, j.to_string());
         if let Some(&num) = p.r_layouts.get(&k) {

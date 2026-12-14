@@ -41,7 +41,7 @@ a difference masked by its own profile; approval is one transaction, everything 
    it sees that the operation exists and nothing of its values, nor of its path; the keys of the
    records a proposal touches are listed only where the approver's profile grants `get`. A field
    the approver sees masked is listed as changed whatever value was proposed, so the
-   difference never tells whether a guess equals the stored value. The answer also says whether
+   difference never tells whether a guess equals the stored value. A field the approver's grant does not show at all is not named, but an operation that changes such fields says how many (`hidden_changes`), so it never looks like one that changes nothing; if the approver should judge those fields, give its profile `get` on them. A twin the agent named by position (`@0`) is stored by its ordinal when the proposal is submitted, so the difference and the approval name the same node. The answer also says whether
    the proposal would apply now.
 4. **Decide.** *Approve* applies the operations in one transaction under the author's propose
    grants, after checking that every node it updates or deletes is exactly as the proposal read
@@ -185,11 +185,11 @@ curl -sS -X POST "$OLIVIADB_URL/v1/proposals/$ID/reject"  -H "Authorization: Bea
 
 | Route | Who | Does |
 |---|---|---|
-| `POST /v1/proposals` | a profile with propose grants (scope `oliviadb.memory`) | submit `{"reason", "ops", "expires_in"?}`; `ops` are `insert`, `update`, `delete` as in `POST /v1/txn` (not `put`, not `unchanged`); answers 201 with the pending proposal |
+| `POST /v1/proposals` | a profile with propose grants (scope `oliviadb.memory`) | submit `{"reason", "ops", "expires_in"?}` (`expires_in`: a number is seconds, `3600`; a string is a duration, `"12h"` or `"2d"`; at most `30d`); `ops` are `insert`, `update`, `delete` as in `POST /v1/txn` (not `put`, not `unchanged`); answers 201 with the pending proposal |
 | `GET /v1/proposals` | the author and the approvers (scope `oliviadb.read`) | `status` (`pending` by default, `approved`, `rejected`, `stale`, `expired`, `withdrawn`, `erased`, `all`), `limit` (1 to 1000, 100), `after`; oldest first; `{"proposals", "next"}`, pass `next` as `after` |
-| `GET /v1/proposals/{id}` | the same | the proposal, each operation as a difference (`before`, `after`, or per field `changes: {f: {from, to}}`; `hidden` when the viewer's profile does not grant `get`), and `applies` while pending |
+| `GET /v1/proposals/{id}` | the same | the proposal, each operation as a difference (`before`, `after`, or per field `changes: {f: {from, to}}`; `hidden_changes: N` when N changed fields are not shown by the viewer's `fields` or `except`; `hidden` when the viewer's profile does not grant `get`), and `applies` while pending |
 | `POST /v1/proposals/{id}/approve` | a profile that approves the author's profile | applies it; `{"reason"}` is a note for the audit log |
-| `POST /v1/proposals/{id}/reject` | the same | `{"reason"}` is required |
+| `POST /v1/proposals/{id}/reject` | the same | `{"reason"}` is required (without a body, or without the reason: 422) |
 | `POST /v1/proposals/{id}/withdraw` | the author | takes a pending proposal back |
 
 A caller who is neither the author nor an approver of the author's profile gets 404 for a
@@ -220,7 +220,9 @@ principal and profile that acted, the proposal's id, its author and the author's
 reason and the records: `proposal.submit`, `proposal.approve` (with the commit `version` and
 the approver's note), `proposal.reject`, `proposal.withdraw`, `proposal.stale`,
 `proposal.erase`. The transaction of an approval that wrote several records has its usual
-`txn` line too. Field values are never written to the audit log.
+`txn` line too, with the `proposal` it applies, `approved_by` (the approver) and `approval_reason`
+(the approver's note); `principal` and `profile` there are the author's, whose grants the write
+ran under. Field values are never written to the audit log.
 
 ### Personal data and erasure
 

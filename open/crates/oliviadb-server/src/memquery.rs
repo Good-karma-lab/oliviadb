@@ -43,6 +43,7 @@ fn explain(e: String) -> String {
 impl MemorySql for SqlEngine {
     fn query(&self, mem: &Arc<Memory>, viewer: &Viewer, policy: &Policy, user: &HashMap<String, String>, q: &MemoryQuery) -> Result<Value, String> {
         let mut s = memsql::session(mem.clone(), viewer.clone(), policy.clone(), user.clone(), q.known_at, q.valid_at, self.limits.clone());
+        s.can_profile = q.can_profile;
         let (rs, more) = memsql::run(&mut s, q.sql, q.max_rows).map_err(explain)?;
         let columns: Vec<Value> = rs.cols.iter().map(|(n, t)| json!({"name": n, "type": t.typname()})).collect();
         let rows: Vec<Value> = rs.rows.iter().map(|r| Value::Array(r.iter().map(json_of).collect())).collect();

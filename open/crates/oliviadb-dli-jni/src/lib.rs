@@ -11,7 +11,7 @@
 //! for the calls in progress on that handle, so none of them runs on freed memory.
 
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JByteArray, JClass, JObjectArray, JString};
+use jni::objects::{IntoAuto as _, JByteArray, JClass, JIntArray, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned};
 use oliviadb_dli_ffi::*;
@@ -393,6 +393,196 @@ pub extern "system" fn Java_com_oliviadb_dli_jni_Native_call<'l>(
             }
         }
         rc
+    })
+}
+
+/// One remote group. Validate output buffer sizes before attempting any call.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_oliviadb_dli_jni_Native_callGroup<'l>(
+    mut e: EnvUnowned<'l>,
+    _c: JClass<'l>,
+    prog: jlong,
+    pcb: jint,
+    funcs: JByteArray<'l>,
+    mask: JByteArray<'l>,
+    args: JObjectArray<'l, JObjectArray<'l, JByteArray<'l>>>,
+    statuses: JIntArray<'l>,
+    masks: JObjectArray<'l, JByteArray<'l>>,
+) -> jint {
+    group(&mut e, prog, pcb, funcs, mask, args, statuses, masks, None)
+}
+
+/// One remote group closed by a commit point in the same request (C ABI 18,
+/// spec/dli-programs.md 3.7). `committed` has one element: 1 when the commit point was made.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_oliviadb_dli_jni_Native_callGroupSync<'l>(
+    mut e: EnvUnowned<'l>,
+    _c: JClass<'l>,
+    prog: jlong,
+    pcb: jint,
+    funcs: JByteArray<'l>,
+    mask: JByteArray<'l>,
+    args: JObjectArray<'l, JObjectArray<'l, JByteArray<'l>>>,
+    statuses: JIntArray<'l>,
+    masks: JObjectArray<'l, JByteArray<'l>>,
+    committed: JIntArray<'l>,
+) -> jint {
+    group(&mut e, prog, pcb, funcs, mask, args, statuses, masks, Some(committed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn group<'l>(
+    e: &mut EnvUnowned<'l>,
+    prog: jlong,
+    pcb: jint,
+    funcs: JByteArray<'l>,
+    mask: JByteArray<'l>,
+    args: JObjectArray<'l, JObjectArray<'l, JByteArray<'l>>>,
+    statuses: JIntArray<'l>,
+    masks: JObjectArray<'l, JByteArray<'l>>,
+    committed: Option<JIntArray<'l>>,
+) -> jint {
+    let Some(guard) = handles::get(prog, Kind::Program) else { return -1 };
+    with(e, |env| {
+        let (Ok(n), Some(f), Some(mut m)) = (args.len(env), bytes(env, &funcs), bytes(env, &mask)) else { return -1 };
+        let n_call = n;
+        if !(1..=4096).contains(&n_call)
+            || f.len() != 4 * n_call
+            || statuses.len(env).ok() != Some(n)
+            || masks.len(env).ok() != Some(n)
+            || committed.as_ref().is_some_and(|c| c.len(env).ok() != Some(1))
+        {
+            set_last_error("callGroup: bad array length");
+            return -1;
+        }
+        let mut calls = Vec::with_capacity(n_call);
+        for (i, &code) in f.as_chunks::<4>().0.iter().enumerate() {
+            let Ok(a) = args.get_element(env, i) else { return -1 };
+            let a = a.auto();
+            let Ok(out) = masks.get_element(env, i) else { return -1 };
+            let out = out.auto();
+            let Ok(k) = a.len(env) else { return -1 };
+            if !(1..=64).contains(&k) || out.len(env).ok() != Some(m.len()) {
+                set_last_error("callGroup: bad area count or result mask size");
+                return -1;
+            }
+            let mut areas = Vec::with_capacity(k);
+            for j in 0..k {
+                let Ok(area) = a.get_element(env, j) else { return -1 };
+                let area = area.auto();
+                let Some(b) = bytes(env, &area) else { return -1 };
+                areas.push(b);
+            }
+            calls.push(GroupCall { func: code, areas });
+        }
+        let p = unsafe { &mut *(guard.ptr() as *mut OliviaDbProgram) };
+        let (results, done) = if committed.is_some() {
+            match call_group_sync(p, pcb as usize, &mut m, &mut calls) {
+                Ok(r) => r,
+                Err(code) => return code,
+            }
+        } else {
+            match call_group(p, pcb as usize, &mut m, &mut calls) {
+                Ok(r) => (r, false),
+                Err(code) => return code,
+            }
+        };
+        let codes: Vec<_> = results.iter().map(|r| r.rc).collect();
+        if !put(env, &mask, &m) || statuses.set_region(env, 0, &codes).is_err() {
+            return -1;
+        }
+        if let Some(c) = &committed
+            && c.set_region(env, 0, &[i32::from(done)]).is_err()
+        {
+            return -1;
+        }
+        for (i, (res, call)) in results.iter().zip(calls).enumerate() {
+            let Ok(a) = args.get_element(env, i) else { return -1 };
+            let a = a.auto();
+            let Ok(io) = a.get_element(env, 0) else { return -1 };
+            let io = io.auto();
+            let Ok(out) = masks.get_element(env, i) else { return -1 };
+            let out = out.auto();
+            if !put(env, &io, &call.areas[0]) || !put(env, &out, &res.mask) {
+                return -1;
+            }
+        }
+        results.len() as jint
+    })
+}
+
+/// Independent reads through distinct database PCBs in one request (C ABI 19,
+/// spec/dli-programs.md 3.8). `pcbs[i]`, `funcs[4i..4i+4]`, `masks[i]` (the PCB's mask, updated
+/// in place) and `args[i]` (the call's areas, the first the I/O area, updated in place) describe
+/// member i; `statuses[i]` gets its return code. Returns the number of members answered (fewer
+/// than sent when the request stopped early) or a negative code.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_oliviadb_dli_jni_Native_callReads<'l>(
+    mut e: EnvUnowned<'l>,
+    _c: JClass<'l>,
+    prog: jlong,
+    pcbs: JIntArray<'l>,
+    funcs: JByteArray<'l>,
+    masks: JObjectArray<'l, JByteArray<'l>>,
+    args: JObjectArray<'l, JObjectArray<'l, JByteArray<'l>>>,
+    statuses: JIntArray<'l>,
+) -> jint {
+    let Some(guard) = handles::get(prog, Kind::Program) else { return -1 };
+    with(&mut e, |env| {
+        let (Ok(n), Some(f)) = (pcbs.len(env), bytes(env, &funcs)) else { return -1 };
+        if !(2..=64).contains(&n) || f.len() != 4 * n || masks.len(env).ok() != Some(n) || args.len(env).ok() != Some(n) || statuses.len(env).ok() != Some(n) {
+            set_last_error("callReads: bad array length");
+            return -1;
+        }
+        let mut ids = vec![0i32; n];
+        if pcbs.get_region(env, 0, &mut ids).is_err() {
+            return -1;
+        }
+        let mut calls = Vec::with_capacity(n);
+        for (i, &code) in f.as_chunks::<4>().0.iter().enumerate() {
+            let Ok(m) = masks.get_element(env, i) else { return -1 };
+            let m = m.auto();
+            let Some(mask) = bytes(env, &m) else { return -1 };
+            let Ok(a) = args.get_element(env, i) else { return -1 };
+            let a = a.auto();
+            let Ok(k) = a.len(env) else { return -1 };
+            if !(1..=64).contains(&k) || ids[i] < 1 {
+                set_last_error("callReads: bad area count or PCB number");
+                return -1;
+            }
+            let mut areas = Vec::with_capacity(k);
+            for j in 0..k {
+                let Ok(area) = a.get_element(env, j) else { return -1 };
+                let area = area.auto();
+                let Some(b) = bytes(env, &area) else { return -1 };
+                areas.push(b);
+            }
+            calls.push(ReadCall { pcb: ids[i] as usize, func: code, mask, areas });
+        }
+        let p = unsafe { &mut *(guard.ptr() as *mut OliviaDbProgram) };
+        let results = match call_reads(p, &mut calls) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+        let codes: Vec<_> = results.iter().map(|r| r.rc).collect();
+        if statuses.set_region(env, 0, &codes).is_err() {
+            return -1;
+        }
+        for (i, call) in calls.iter().enumerate().take(results.len()) {
+            let Ok(m) = masks.get_element(env, i) else { return -1 };
+            let m = m.auto();
+            let Ok(a) = args.get_element(env, i) else { return -1 };
+            let a = a.auto();
+            let Ok(io) = a.get_element(env, 0) else { return -1 };
+            let io = io.auto();
+            if !put(env, &m, &call.mask) || !put(env, &io, &call.areas[0]) {
+                return -1;
+            }
+        }
+        results.len() as jint
     })
 }
 

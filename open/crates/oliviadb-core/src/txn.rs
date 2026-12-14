@@ -161,6 +161,13 @@ impl<'a> TxnIter<'a> {
         self.upper = upper;
     }
 
+    /// Read only some groups of a grouped namespace ([`crate::DbIter::restrict_groups`]); takes
+    /// effect at the next seek. The transaction's own writes are returned whatever the
+    /// groups.
+    pub fn restrict_groups(&mut self, mask: Option<u64>) {
+        self.base.restrict_groups(mask);
+    }
+
     pub fn seek(&mut self, key: &[u8]) -> Result<()> {
         self.base.seek(key)?;
         let mut it = self.writes.range::<[u8], _>((Bound::Included(key), Bound::Unbounded));

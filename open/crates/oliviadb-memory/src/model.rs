@@ -181,6 +181,10 @@ pub struct RememberResult {
     pub decisions: Vec<Decision>,
     /// The call repeated an earlier step id.
     pub replayed: bool,
+    /// The injection guard flagged the episode's text: recall withholds it (its pack item says
+    /// so) until a reader expands it on purpose. Set by the call that wrote the episode; a
+    /// replay of the step does not repeat it (false).
+    pub flagged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -255,6 +259,10 @@ pub struct PackItem {
     pub score: f32,
     /// Rank of the node in each channel that found it (for feedback credit).
     pub channels: Vec<(String, usize)>,
+    /// An episode the injection guard flagged: its text is not in the pack. Such items come
+    /// after all others, whatever their score.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,7 +311,21 @@ pub struct EraseReport {
     pub restricted_until: Option<u64>,
     /// Claims about other entities whose evidence was erased: to be reviewed.
     pub needs_review: Vec<u64>,
+    /// Agent-state documents deleted because they are about the subject: Mem0-facade
+    /// memories of the subject's `user_id` (with their history and add events) and
+    /// documents with the subject in a top-level `subject` field, of every principal.
+    #[serde(default)]
+    pub state_items_deleted: usize,
+    /// What erasure cannot reach, said every time (docs/agent-memory.md, "Erasing a person").
+    #[serde(default)]
+    pub not_reached: Vec<String>,
 }
+
+/// What an erasure does not reach, in the answer of every erasure.
+pub const ERASE_NOT_REACHED: [&str; 2] = [
+    "agent-state documents that name the person only in their text: state is found by the top-level `subject` field or, for the Mem0 facade, by `user_id`",
+    "copies outside the store: exports and backups already taken, and the audit log and change stream, which hold the keys of what was deleted",
+];
 
 /// Who reads: tenant, principal and teams (visibility), for navigation calls.
 #[derive(Debug, Clone)]

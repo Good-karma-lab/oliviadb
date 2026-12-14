@@ -37,8 +37,11 @@ use crate::native::keys::{Src, Step, internal};
 use crate::native::{Agg, IdxSrc, Native, Opened, TypeInfo, View};
 use oliviadb_core::Txn;
 use oliviadb_core::json::Json;
+use oliviadb_core::meta::Meta;
+use oliviadb_core::typedkey::{Collation, KeyValue, PartType};
 use oliviadb_mcp::Identity;
 use oliviadb_memory::text::TextMasker;
+use oliviadb_schema::codec::{Codec, FieldAt};
 use oliviadb_schema::guard::{Access, Decision};
 use oliviadb_schema::ir::Type;
 use oliviadb_sql::data::{Data, Provider};
@@ -48,8 +51,23 @@ use oliviadb_sql::scan::{Budget, Fixed, Hint};
 use oliviadb_sql::sql::AsOf;
 use oliviadb_sql::value::{Dec, SqlType, Val};
 use oliviadb_sql::wire::Verifier;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DIRECT_ROW_DECODES: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: rows are decoded by the general path (through the `Json` tree) even where a
+/// [`SqlRowPlan`] could decode them directly (a test compares the two answers).
+#[doc(hidden)]
+pub static DIRECT_DECODE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rows decoded directly from stored node bytes into SQL values via [`SqlRowPlan`]
+/// without building intermediate [`Json`] trees, since process start.
+pub fn direct_row_decodes() -> u64 {
+    DIRECT_ROW_DECODES.load(Ordering::Relaxed)
+}
 
 /// A user of the projection: a principal of a tenant, with its attributes and limits.
 #[derive(Clone)]
@@ -59,6 +77,7 @@ pub struct SqlUser {
     pub principal: String,
     pub attrs: HashMap<String, String>,
     pub limits: Limits,
+    pub profile: bool,
 }
 
 /// The `sql` section of the server's configuration:
@@ -92,6 +111,10 @@ pub struct SqlConfig {
     /// PROCOPTs refused).
     pub writes: bool,
     pub conn: oliviadb_sql::server::ConnLimits,
+    /// `"require_tls"`: refuse plaintext connections. Unset: required when the server has
+    /// a TLS certificate, and not otherwise; `true` without a certificate is refused at
+    /// start, `false` admits plaintext beside TLS.
+    pub require_tls: Option<bool>,
 }
 
 impl SqlConfig {
@@ -137,7 +160,8 @@ impl SqlConfig {
                 scan_rows: lim("scan_rows", oliviadb_sql::server::DEFAULT_SCAN_ROWS)?,
                 timeout_ms: lim("timeout_ms", oliviadb_sql::server::DEFAULT_TIMEOUT_MS)?,
             };
-            users.insert(name.clone(), SqlUser { verifier, tenant: s("tenant")?, principal: s("principal")?, attrs, limits });
+            let profile = oliviadb_sql::server::profile_grant(u)?;
+            users.insert(name.clone(), SqlUser { verifier, tenant: s("tenant")?, principal: s("principal")?, attrs, limits, profile });
         }
         let mut conn = oliviadb_sql::server::ConnLimits::default();
         let n = |k: &str| v[k].as_u64();
@@ -170,7 +194,12 @@ impl SqlConfig {
         if writes && dli_users.is_empty() {
             return Err("sql.writes: writes are DL/I calls of users with a psb, and there is none".into());
         }
-        Ok(SqlConfig { listen, users, dli_users, key, writes, conn })
+        let require_tls = match &v["require_tls"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::Bool(b) => Some(*b),
+            _ => return Err("sql.require_tls: true or false".into()),
+        };
+        Ok(SqlConfig { listen, users, dli_users, key, writes, conn, require_tls })
     }
 }
 
@@ -198,6 +227,10 @@ impl NativeProvider {
 }
 
 impl Provider for NativeProvider {
+    fn can_profile(&self, name: &str) -> bool {
+        self.users.get(name).is_some_and(|u| u.profile)
+    }
+
     fn user(&self, name: &str) -> Option<(Verifier, Limits)> {
         self.users.get(name).map(|u| (u.verifier.clone(), u.limits.clone()))
     }
@@ -209,12 +242,13 @@ impl Provider for NativeProvider {
             return Err("SQL over alternate native storage is not supported".into());
         }
         let caller = Self::caller(u);
-        let (tables, reads) = {
+        let (tables, reads, guard, tkey) = {
             let v = n.view(&self.app, &caller).map_err(|p| p.detail)?;
-            tables(&n, &v)?
+            let (tables, reads) = tables(&n, &v)?;
+            (tables, reads, v.guard, v.tkey)
         };
         let reads = tables.iter().map(|t| t.oid).zip(reads).collect();
-        Ok((tables, Box::new(NativeData { app: self.app.clone(), native: n, caller, reads })))
+        Ok((tables, Box::new(NativeData { app: self.app.clone(), native: n, caller, guard, tkey, reads, plans: RefCell::new(HashMap::new()) })))
     }
 }
 
@@ -225,6 +259,10 @@ pub struct SqlProvider {
 }
 
 impl Provider for SqlProvider {
+    fn can_profile(&self, name: &str) -> bool {
+        self.native.as_ref().is_some_and(|p| p.can_profile(name)) || self.dli.as_ref().is_some_and(|p| p.can_profile(name))
+    }
+
     fn user(&self, name: &str) -> Option<(Verifier, Limits)> {
         self.native.as_ref().and_then(|p| p.user(name)).or_else(|| self.dli.as_ref().and_then(|p| p.user(name)))
     }
@@ -242,6 +280,8 @@ impl Provider for SqlProvider {
 struct Read {
     decision: Decision,
     listable: bool,
+    has_row_rule: bool,
+    ancestors_have_row_rule: bool,
 }
 
 /// The type path of type `ty` as profiles check it, every level keyed but the last when
@@ -288,6 +328,25 @@ fn sql_type(t: &Type) -> SqlType {
     }
 }
 
+/// An enum value of the codec (the member's name) as the code the schema stores for it
+/// (`enum { open = "O" }`: `O`): what a database migrated from a relational one holds, and
+/// what its reports compare with (docs/sql.md, "Types"). Other types are unchanged.
+fn stored_code(ty: &Type, j: Json) -> Json {
+    match (ty, &j) {
+        (Type::Enum(vals), Json::Str(name)) => vals.iter().find(|v| v.name == *name).map_or(j.clone(), |v| Json::Str(v.value.clone())),
+        _ => j,
+    }
+}
+
+/// The member's name of a stored code of an enum type, for the key codec that takes names; a
+/// text that is no code stays as it is (and then matches nothing).
+fn member_name(ty: &Type, text: &str) -> String {
+    match ty {
+        Type::Enum(vals) => vals.iter().find(|v| v.value == text).map_or_else(|| text.to_string(), |v| v.name.clone()),
+        _ => text.to_string(),
+    }
+}
+
 /// A value of the codec (or a key part's JSON) as a value of the column's type.
 fn value(ty: SqlType, j: &Json) -> Val {
     let text = crate::native::text_of(j);
@@ -317,6 +376,13 @@ fn value(ty: SqlType, j: &Json) -> Val {
     }
 }
 
+/// The occurrence column of a node type's twins: `seq` (with the prefix of an ancestor's
+/// level), or `<type>_seq` when a key part of the type is itself called `seq`, which would
+/// otherwise be two columns of one name and a primary key that repeats a column (issue 141).
+fn twin_name(prefix: &str, ty: &TypeInfo) -> String {
+    if ty.key.iter().any(|k| sql_name(&k.name) == "seq") { format!("{prefix}{}_seq", sql_name(&ty.name)) } else { format!("{prefix}seq") }
+}
+
 /// The tables a session sees, and how it reads each (by table index).
 fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
     let mut out: Vec<(Table, Read)> = vec![];
@@ -327,9 +393,11 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
             let path = type_path(agg, ty);
             let list = v.guard.check(&guard_path(agg, &path, true), &Access::List { limit: Some(1) });
             let get = v.guard.check(&guard_path(agg, &path, false), &Access::Get);
+            let has_row_rule = path.iter().any(|&s| v.guard.profile.rows.iter().any(|r| r.on == agg.types[s].tpath));
+            let ancestors_have_row_rule = path[..path.len().saturating_sub(1)].iter().any(|&s| v.guard.profile.rows.iter().any(|r| r.on == agg.types[s].tpath));
             let read = match (list.allowed, get.allowed) {
-                (true, _) => Read { decision: list, listable: true },
-                (false, true) => Read { decision: get, listable: false },
+                (true, _) => Read { decision: list, listable: true, has_row_rule, ancestors_have_row_rule },
+                (false, true) => Read { decision: get, listable: false, has_row_rule, ancestors_have_row_rule },
                 _ => continue,
             };
             let t = &agg.types[ty];
@@ -368,11 +436,11 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
                 if twin {
                     if !own {
                         fk_cols.push(cols.len());
-                        fk_parent_cols.push(format!("{}seq", parent_prefix(lvl)));
+                        fk_parent_cols.push(twin_name(&parent_prefix(lvl), anc));
                     }
                     pk.push(cols.len());
                     cols.push(Column {
-                        name: format!("{prefix}seq"),
+                        name: twin_name(&prefix, anc),
                         ty: SqlType::Int4,
                         src: ColSrc::Seq(lvl),
                         attr: None,
@@ -400,7 +468,9 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
                     attr: Some(format!("{}.{}", t.tpath, f.name)),
                     mask,
                     pdata: false,
-                    not_null: false,
+                    // A required field of the type itself always has a value; an optional one
+                    // may be absent, and a field of a variant case is absent in the other cases.
+                    not_null: !f.optional && t.node.fields.iter().any(|x| x.number == f.number),
                 });
             }
             let tname = if names.iter().filter(|x| **x == t.name).count() > 1 { sql_name(&t.tpath) } else { sql_name(&t.name) };
@@ -441,13 +511,158 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
     Ok(out.into_iter().unzip())
 }
 
+/// How one SQL column is decoded straight from a stored node's bytes and key.
+enum ColPlan {
+    /// Single ascending binary-collation string key of a root table without twins or subject encryption.
+    RootStrKey,
+    KeyPart {
+        lvl: usize,
+        part: usize,
+        sql_ty: SqlType,
+        schema_ty: Type,
+    },
+    Seq(usize),
+    Field {
+        at: FieldAt,
+        sql_ty: SqlType,
+        mask: Option<oliviadb_memory::policy::MaskHow>,
+    },
+    Const(Val),
+    Null,
+}
+
+/// Precomputed per-(table, writer layout) direct byte-to-[`Val`] row decoder.
+struct SqlRowPlan {
+    codec: Arc<Codec>,
+    has_tail: bool,
+    root_str_key: bool,
+    cols: Vec<ColPlan>,
+}
+
+fn pg_timestamptz_from_micros(micros: i64) -> Val {
+    let text = oliviadb_schema::codec::timestamp_text(micros);
+    let t = text.trim_end_matches('Z').replacen('T', " ", 1);
+    let t = match t.split_once('.') {
+        Some((a, f)) => {
+            let f = f.trim_end_matches('0');
+            if f.is_empty() { a.to_string() } else { format!("{a}.{f}") }
+        }
+        None => t,
+    };
+    Val::Text(format!("{t}+00"))
+}
+
+fn key_val_to_sql(sql_ty: SqlType, schema_ty: &Type, kv: &KeyValue) -> Val {
+    match (schema_ty, sql_ty, kv) {
+        (Type::String { .. } | Type::Text | Type::Ref { .. } | Type::Enum(_), _, KeyValue::Str(s)) => Val::Text(s.clone()),
+        (Type::Bool, SqlType::Bool, KeyValue::Bool(b)) => Val::Bool(*b),
+        (Type::Float64, SqlType::Float8, KeyValue::Float(f)) => Val::Float(*f),
+        (Type::Bytes(_), SqlType::Bytea, KeyValue::Bytes(b)) => Val::Bytes(b.clone()),
+        (Type::Date, SqlType::Date, KeyValue::Int(d)) => Val::Text(oliviadb_schema::codec::date_text(*d as i64)),
+        (Type::Timestamp, SqlType::Timestamptz, KeyValue::Int(us)) => pg_timestamptz_from_micros(*us as i64),
+        (Type::Decimal { scale, .. }, SqlType::Numeric(..), KeyValue::Int(i)) => Val::Num(Dec { m: *i, s: *scale as u32 }),
+        (Type::Int { .. }, SqlType::Int2 | SqlType::Int4 | SqlType::Int8, KeyValue::Int(i)) => Val::Int(*i as i64),
+        (Type::Int { .. }, SqlType::Int2 | SqlType::Int4 | SqlType::Int8, KeyValue::Uint(u)) => Val::Int(*u as i64),
+        (Type::Int { .. }, SqlType::Numeric(..), KeyValue::Int(i)) => Val::Num(Dec { m: *i, s: 0 }),
+        (Type::Int { .. }, SqlType::Numeric(..), KeyValue::Uint(u)) => Val::Num(Dec { m: *u as i128, s: 0 }),
+        _ => value(sql_ty, &stored_code(schema_ty, oliviadb_schema::codec::key_json(schema_ty, kv))),
+    }
+}
+
+fn decode_field_direct(
+    codec: &Codec,
+    at: &FieldAt,
+    sql_ty: SqlType,
+    mask: Option<&oliviadb_memory::policy::MaskHow>,
+    data: &[u8],
+    tails: &[&[u8]],
+    tkey: &[u8; 32],
+) -> Result<Val, String> {
+    if let Some(h) = mask {
+        // An absent value is masked as the empty text, as on the general path
+        // (`native::text_of`; spec/schema.md 3): a mask must not tell whether the field has one.
+        let j = codec.decode_at(at, data, tails).map_err(|e| sqlstate(internal(e)))?;
+        return Ok(Val::Text(oliviadb_memory::policy::mask_value(h, &crate::native::text_of(&j), tkey)));
+    }
+    if !at.is_present(data) {
+        return Ok(Val::Null);
+    }
+    match at {
+        FieldAt::Tail(i, _) => {
+            let s = std::str::from_utf8(tails[*i]).map_err(|_| sqlstate(internal("a text field that is not UTF-8")))?;
+            Ok(Val::Text(s.to_owned()))
+        }
+        FieldAt::Fixed { offset, length, scale, ty, .. } => {
+            let b = data.get(*offset..*offset + *length).ok_or_else(|| sqlstate(internal("truncated fixed field")))?;
+            Ok(match ty {
+                Type::String { .. } => {
+                    let s = std::str::from_utf8(b).map_err(|_| sqlstate(internal("not UTF-8")))?.trim_end_matches(' ');
+                    Val::Text(s.to_owned())
+                }
+                Type::Enum(vals) => {
+                    let stored = std::str::from_utf8(b).map_err(|_| sqlstate(internal("not UTF-8")))?.trim_end_matches(' ');
+                    if !vals.iter().any(|v| v.value == stored) {
+                        return Err(sqlstate(internal(format!("stored value {stored:?} is no member of the enum"))));
+                    }
+                    Val::Text(stored.to_owned())
+                }
+                Type::Int { signed, .. } => {
+                    let v = oliviadb_schema::codec::be_int(b, *signed);
+                    if matches!(sql_ty, SqlType::Numeric(..)) { Val::Num(Dec { m: v, s: 0 }) } else { Val::Int(v as i64) }
+                }
+                Type::Decimal { .. } => {
+                    let m = oliviadb_schema::codec::packed_decode(b).map_err(|e| sqlstate(internal(e)))?;
+                    Val::Num(Dec { m, s: *scale })
+                }
+                Type::Bool => match b {
+                    [0] => Val::Bool(false),
+                    [1] => Val::Bool(true),
+                    _ => return Err(sqlstate(internal(format!("bool byte {:02X}", b[0])))),
+                },
+                Type::Float64 => {
+                    let arr: [u8; 8] = b.try_into().map_err(|_| sqlstate(internal("float64 length")))?;
+                    let f = f64::from_be_bytes(arr);
+                    if !f.is_finite() {
+                        return Err(sqlstate(internal("a float64 that is not finite")));
+                    }
+                    Val::Float(f)
+                }
+                Type::Bytes(_) => Val::Bytes(b.to_vec()),
+                Type::Date => Val::Text(oliviadb_schema::codec::date_text(oliviadb_schema::codec::be_int(b, true) as i64)),
+                Type::Timestamp => pg_timestamptz_from_micros(oliviadb_schema::codec::be_int(b, true) as i64),
+                Type::Text | Type::Ref { .. } => return Err(sqlstate(internal("not a fixed field"))),
+            })
+        }
+    }
+}
+
+/// Fast single-component root string key decode without allocating `Vec<Comp>` or `Vec<Step>`.
+fn decode_root_str_key(agg: &Agg, seg: usize, body: &[u8]) -> Result<String, String> {
+    let code = agg.core.types[seg].code.to_be_bytes();
+    if body.len() >= 4 && body[0] == code[0] && body[1] == code[1] && body[body.len() - 2] == 0 && body[body.len() - 1] == 1 {
+        let raw = &body[2..body.len() - 2];
+        if !raw.contains(&0) {
+            return std::str::from_utf8(raw).map(str::to_owned).map_err(|_| sqlstate(internal("root key is not UTF-8")));
+        }
+    }
+    let st = agg.steps_of(body).map_err(sqlstate)?;
+    match st.first().and_then(|s| s.key.first()) {
+        Some(KeyValue::Str(s)) => Ok(s.clone()),
+        _ => Err(sqlstate(internal("unexpected root key component"))),
+    }
+}
+
 /// One session's reads of native aggregates.
 pub struct NativeData {
     app: Arc<App>,
     native: Arc<Native>,
     caller: Caller,
+    guard: Arc<oliviadb_schema::guard::Guard>,
+    tkey: [u8; 32],
     /// Per table (by object id), how it is read.
     reads: HashMap<u32, Read>,
+    /// Per-(table oid, writer layout) fast byte-to-Val decoders (`None`: use general path).
+    plans: RefCell<HashMap<(u32, u32), Option<SqlRowPlan>>>,
 }
 
 fn sqlstate(p: crate::Problem) -> String {
@@ -465,8 +680,199 @@ impl NativeData {
         self.reads.get(&t.oid).ok_or_else(|| format!("XX000:table {} has no read plan", t.qualified()))
     }
 
+    fn view(&self) -> View<'_> {
+        View { guard: self.guard.clone(), caller: &self.caller, tkey: self.tkey, via: None }
+    }
+
     fn mem(&self) -> &Arc<oliviadb_memory::Memory> {
         self.app.core.memory()
+    }
+
+    fn build_plan(&self, src: &mut dyn Src, agg: &Agg, t: &Table, v: &View<'_>, layout: u32) -> Result<Option<SqlRowPlan>, String> {
+        let codec = self.native.codec(src, layout).map_err(sqlstate)?;
+        let ti = &agg.types[t.seg];
+        if Native::has_rows(v, ti) || (ti.codec.id != codec.id && ti.codec.backfills_over(&codec)) {
+            return Ok(None);
+        }
+        let Some(at_list) = codec.fields_at() else {
+            return Ok(None);
+        };
+        let mut by_name: HashMap<String, FieldAt> = at_list.into_iter().collect();
+        let mut defaults: HashMap<String, Json> = HashMap::new();
+        if ti.codec.id != codec.id {
+            for (k, x) in ti.codec.defaults_since(&codec) {
+                defaults.insert(k, x);
+            }
+        }
+        let field_types: HashMap<&str, &Type> = ti.node.all_fields().map(|f| (f.name.as_str(), &f.ty)).collect();
+        let root_str_key = t.path.len() == 1
+            && !agg.twin(t.seg)
+            && !agg.subject
+            && agg.core.types[t.seg].bucket_len == 0
+            && matches!(
+                agg.core.types[t.seg].parts.as_slice(),
+                [p] if !p.desc && matches!(p.ty, PartType::String(Collation::Binary))
+            )
+            && matches!(ti.key.as_slice(), [kp] if matches!(kp.ty, Type::String { .. } | Type::Text));
+        let mut has_tail = false;
+        let mut cols = Vec::with_capacity(t.columns.len());
+        for c in &t.columns {
+            match &c.src {
+                ColSrc::KeyPart(l, p) => {
+                    if root_str_key && *l == 0 && *p == 0 {
+                        cols.push(ColPlan::RootStrKey);
+                    } else {
+                        let kti = &agg.types[t.path[*l]];
+                        cols.push(ColPlan::KeyPart { lvl: *l, part: *p, sql_ty: c.ty, schema_ty: kti.key[*p].ty.clone() });
+                    }
+                }
+                ColSrc::Seq(l) => cols.push(ColPlan::Seq(*l)),
+                ColSrc::Field(name) => {
+                    if let Some(at) = by_name.remove(name) {
+                        if matches!(at, FieldAt::Tail(..)) {
+                            has_tail = true;
+                        }
+                        cols.push(ColPlan::Field { at, sql_ty: c.ty, mask: c.mask.clone() });
+                    } else if let Some(def) = defaults.get(name) {
+                        let val = match &c.mask {
+                            Some(h) => Val::Text(oliviadb_memory::policy::mask_value(h, &crate::native::text_of(def), &v.tkey)),
+                            None => match field_types.get(name.as_str()) {
+                                Some(ft) => value(c.ty, &stored_code(ft, def.clone())),
+                                None => value(c.ty, def),
+                            },
+                        };
+                        cols.push(ColPlan::Const(val));
+                    } else {
+                        cols.push(ColPlan::Null);
+                    }
+                }
+                ColSrc::Key(_) => cols.push(ColPlan::Null),
+            }
+        }
+        Ok(Some(SqlRowPlan { codec, has_tail, root_str_key, cols }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_row(
+        &self,
+        src: &mut crate::native::keys::Snap<'_>,
+        agg: &Agg,
+        t: &Table,
+        v: &View<'_>,
+        read: &Read,
+        tenant: &str,
+        key: &[u8],
+        body: &[u8],
+        st: Option<&[Step]>,
+        stored: &[u8],
+        counters: &[Option<(Vec<u8>, u32)>],
+    ) -> Result<Option<Vec<Val>>, String> {
+        let (m, n) = Meta::decode(stored).ok_or_else(|| sqlstate(internal("a native node without a version header")))?;
+        if m.layout == 0 {
+            return Err(sqlstate(internal("a native node without a writer layout")));
+        }
+        let plan_key = (t.oid, m.layout);
+        if !self.plans.borrow().contains_key(&plan_key) {
+            let p = self.build_plan(src, agg, t, v, m.layout)?;
+            self.plans.borrow_mut().insert(plan_key, p);
+        }
+        let plans = self.plans.borrow();
+        if let Some(Some(plan)) = plans.get(&plan_key).filter(|_| !DIRECT_DECODE_OFF.load(Ordering::Relaxed)) {
+            let depth = t.path.len();
+            let decoded_st;
+            let st_ref: Option<&[Step]> = if plan.root_str_key && !read.ancestors_have_row_rule {
+                None
+            } else {
+                match st {
+                    Some(s) => Some(s),
+                    None => {
+                        decoded_st = agg.steps_of(body).map_err(sqlstate)?;
+                        Some(&decoded_st)
+                    }
+                }
+            };
+            if read.ancestors_have_row_rule
+                && let Some(s) = st_ref
+                && !self.native.ancestors_visible(v, src, agg, s, depth - 1).map_err(sqlstate)?
+            {
+                return Ok(None);
+            }
+            let plain;
+            let data = if agg.subject {
+                let s = st_ref.ok_or_else(|| sqlstate(internal("missing steps for sealed subject")))?;
+                let id = Native::subject_kek(agg, tenant, &s[0]);
+                let Ok(k) = self.mem().keys.kek(&id, false) else { return Ok(None) };
+                plain = oliviadb_memory::crypto::open_raw(&k, &stored[n..], key).map_err(|e| sqlstate(internal(format!("sealed node: {e}"))))?;
+                &plain[..]
+            } else {
+                &stored[n..]
+            };
+            let mut tails = vec![];
+            if plan.has_tail {
+                plan.codec.tail_of(data, &mut tails).map_err(|e| sqlstate(internal(e)))?;
+            }
+            let mut row = Vec::with_capacity(plan.cols.len());
+            for cp in &plan.cols {
+                let val = match cp {
+                    ColPlan::RootStrKey => Val::Text(decode_root_str_key(agg, t.seg, body)?),
+                    ColPlan::KeyPart { lvl, part, sql_ty, schema_ty } => {
+                        let s = st_ref.ok_or_else(|| sqlstate(internal("missing steps")))?;
+                        key_val_to_sql(*sql_ty, schema_ty, &s[*lvl].key[*part])
+                    }
+                    ColPlan::Seq(l) => Val::Int(counters[*l].as_ref().map_or(1, |(_, c)| *c) as i64),
+                    ColPlan::Field { at, sql_ty, mask } => decode_field_direct(&plan.codec, at, *sql_ty, mask.as_ref(), data, &tails, &v.tkey)?,
+                    ColPlan::Const(val) => val.clone(),
+                    ColPlan::Null => Val::Null,
+                };
+                row.push(val);
+            }
+            DIRECT_ROW_DECODES.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(row));
+        }
+        drop(plans);
+        // General fallback (variants, conditional tail fields, row rules on this type, backfills).
+        let decoded_st;
+        let st_ref: &[Step] = match st {
+            Some(s) => s,
+            None => {
+                decoded_st = agg.steps_of(body).map_err(sqlstate)?;
+                &decoded_st
+            }
+        };
+        let depth = t.path.len();
+        let ty: &TypeInfo = &agg.types[t.seg];
+        let fields = match self.native.open_value_steps(src, agg, tenant, key, st_ref, stored, true).map_err(sqlstate)? {
+            Opened::Fields(f, _) => f,
+            Opened::Erased => return Ok(None),
+        };
+        if !self.native.admits(v, ty, &fields) || !self.native.ancestors_visible(v, src, agg, st_ref, depth - 1).map_err(sqlstate)? {
+            return Ok(None);
+        }
+        let field_types: HashMap<&str, &Type> = ty.node.all_fields().map(|f| (f.name.as_str(), &f.ty)).collect();
+        Ok(Some(
+            t.columns
+                .iter()
+                .map(|c| match &c.src {
+                    ColSrc::KeyPart(l, p) => {
+                        let ti = &agg.types[t.path[*l]];
+                        let kty = &ti.key[*p].ty;
+                        key_val_to_sql(c.ty, kty, &st_ref[*l].key[*p])
+                    }
+                    ColSrc::Seq(l) => Val::Int(counters[*l].as_ref().map_or(1, |(_, c)| *c) as i64),
+                    ColSrc::Field(name) => match fields.iter().find(|(k, _)| k == name) {
+                        None => Val::Null,
+                        Some((_, x)) => match &c.mask {
+                            Some(h) => Val::Text(oliviadb_memory::policy::mask_value(h, &crate::native::text_of(x), &v.tkey)),
+                            None => match field_types.get(name.as_str()) {
+                                Some(ft) => value(c.ty, &stored_code(ft, x.clone())),
+                                None => value(c.ty, x),
+                            },
+                        },
+                    },
+                    ColSrc::Key(_) => Val::Null,
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -519,8 +925,7 @@ impl Data for NativeData {
     }
 
     fn begin(&self, as_of: bool) -> Result<(), String> {
-        let v = self.native.view(&self.app, &self.caller).map_err(sqlstate)?;
-        for d in [v.guard.consistency(self.app.provider.freshness(), as_of), v.guard.quota(crate::native::now_ms())] {
+        for d in [self.guard.consistency(self.app.provider.freshness(), as_of), self.guard.quota(crate::native::now_ms())] {
             if !d.allowed {
                 return Err(sqlstate(crate::native::problem_of(&d)));
             }
@@ -529,13 +934,35 @@ impl Data for NativeData {
     }
 
     fn row_rule(&self, t: &Table) -> bool {
-        let Ok(v) = self.native.view(&self.app, &self.caller) else { return false };
-        let Ok(agg) = self.native.agg(&t.dbd) else { return false };
-        t.path.iter().any(|&s| v.guard.profile.rows.iter().any(|r| r.on == agg.types[s].tpath))
+        self.reads.get(&t.oid).is_some_and(|r| r.has_row_rule)
+    }
+
+    fn explain_index(&self, t: &Table, hint: &Hint) -> Option<String> {
+        if !self.read_of(t).ok()?.listable {
+            return None;
+        }
+        let agg = self.native.agg(&t.dbd).ok()?;
+        let view = self.view();
+        self.index_prefix(t, agg, &view, hint, false).map(|(name, _)| name)
     }
 
     fn key_ordered(&self) -> bool {
         true
+    }
+
+    fn key_ordered_table(&self, t: &Table) -> bool {
+        self.native.agg(&t.dbd).is_ok_and(|agg| {
+            t.path.iter().all(|&s| {
+                let ct = &agg.core.types[s];
+                ct.bucket_len == 0 && ct.parts.iter().all(|p| !p.desc && matches!(p.ty, PartType::String(Collation::Binary) | PartType::Int | PartType::Uint))
+            })
+        })
+    }
+
+    /// Read backwards unless a level of the path holds twins (their occurrence numbers
+    /// count forward from the first).
+    fn key_reverse(&self, t: &Table) -> bool {
+        self.native.agg(&t.dbd).is_ok_and(|agg| !t.path.iter().any(|&s| agg.twin(s)))
     }
 
     fn rows(&self, t: &Table, at: u64, fixed: &[Fixed], budget: &Budget, f: &mut dyn FnMut(&[Val]) -> Result<bool, String>) -> Result<(), String> {
@@ -551,7 +978,19 @@ impl Data for NativeData {
         budget: &Budget,
         f: &mut dyn FnMut(&[Val]) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let read = self.read_of(t)?.clone();
+        self.rows_hinted_owned(t, at, fixed, hint, budget, &mut |r| f(&r))
+    }
+
+    fn rows_hinted_owned(
+        &self,
+        t: &Table,
+        at: u64,
+        fixed: &[Fixed],
+        hint: &Hint,
+        budget: &Budget,
+        f: &mut dyn FnMut(Vec<Val>) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let read = self.read_of(t)?;
         let whole_key =
             fixed.len() == t.path.len() && fixed.iter().enumerate().all(|(l, x)| (t.key_parts[l] == 0 || x.key.is_some()) && (t.unique[l] || x.nth.is_some()));
         if !read.listable && !whole_key {
@@ -563,56 +1002,55 @@ impl Data for NativeData {
         }
         let n = &self.native;
         let agg = n.agg(&t.dbd).map_err(sqlstate)?;
-        let v = n.view(&self.app, &self.caller).map_err(sqlstate)?;
-        let tenant = self.caller.identity.tenant.clone();
+        let v = self.view();
+        let tenant = self.caller.identity.tenant.as_str();
         let depth = t.path.len();
-        let ns_len = agg.ns(&tenant).len();
-        // One entry of the walk (or one hit of an index) as a row of the table: None when
-        // the entry is not a row of it or the profile does not show it.
-        let make = |src: &mut crate::native::keys::Snap,
-                    st: &[Step],
-                    key: &[u8],
-                    stored: &[u8],
-                    counters: &[Option<(Vec<u8>, u32)>]|
-         -> Result<Option<Vec<Val>>, String> {
-            let ty: &TypeInfo = &agg.types[t.seg];
-            let fields = match n.open_value(src, agg, &tenant, key, stored, true).map_err(sqlstate)? {
-                Opened::Fields(f, _) => f,
-                Opened::Erased => return Ok(None),
-            };
-            if !n.admits(&v, ty, &fields) || !n.ancestors_visible(&v, src, agg, st, depth - 1).map_err(sqlstate)? {
-                return Ok(None);
-            }
-            Ok(Some(
-                t.columns
-                    .iter()
-                    .map(|c| match &c.src {
-                        ColSrc::KeyPart(l, p) => {
-                            let ti = &agg.types[t.path[*l]];
-                            value(c.ty, &oliviadb_schema::codec::key_json(&ti.key[*p].ty, &st[*l].key[*p]))
-                        }
-                        ColSrc::Seq(l) => Val::Int(counters[*l].as_ref().map_or(1, |(_, n)| *n) as i64),
-                        ColSrc::Field(name) => match fields.iter().find(|(k, _)| k == name) {
-                            None => Val::Null,
-                            Some((_, x)) => match &c.mask {
-                                Some(h) => Val::Text(oliviadb_memory::policy::mask_value(h, &crate::native::text_of(x), &v.tkey)),
-                                None => value(c.ty, x),
-                            },
-                        },
-                        ColSrc::Key(_) => Val::Null,
-                    })
-                    .collect(),
-            ))
-        };
+        let ns_bytes = agg.ns(tenant);
+        let ns_len = ns_bytes.len();
         let observe = || {
             if read.decision.observed {
                 Native::observe(&self.app, &v, &guard_path(agg, &t.path, read.listable), &read.decision);
             }
         };
+        let has_twins = t.path.iter().any(|&s| agg.twin(s));
+        // Direct point lookup when the whole key is fixed and no level holds twins.
+        if whole_key && !has_twins {
+            let mut steps = Vec::with_capacity(depth);
+            for (lvl, fx) in fixed.iter().enumerate().take(depth) {
+                let s = t.path[lvl];
+                let ti = &agg.types[s];
+                let mut key = Vec::with_capacity(ti.key.len());
+                if let Some(texts) = &fx.key {
+                    for (kp, x) in ti.key.iter().zip(texts) {
+                        match oliviadb_schema::codec::key_from_text(&kp.ty, &member_name(&kp.ty, x)) {
+                            Ok(k) => key.push(k),
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                }
+                steps.push(Step { ty: s, key, ord: None });
+            }
+            let key = agg.key(tenant, &steps).map_err(sqlstate)?;
+            let empty_counters: Vec<Option<(Vec<u8>, u32)>> = vec![None; depth];
+            let row = self.mem().state.native_read(|db, _| -> Result<Option<Vec<Val>>, String> {
+                budget.charge(true)?;
+                let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+                let Some(stored) = src.get(&key).map_err(sqlstate)? else { return Ok(None) };
+                self.decode_row(&mut src, agg, t, &v, read, tenant, &key, &key[ns_len..], Some(&steps), &stored, &empty_counters)
+            })?;
+            observe();
+            if let Some(r) = row {
+                budget.check()?;
+                let _ = f(r)?;
+            }
+            return Ok(());
+        }
         // Through a lookup index, when equalities give every part of one that is synchronous.
         if fixed.is_empty()
-            && let Some((name, prefix)) = self.index_prefix(t, agg, &v, hint)
+            && !hint.reverse
+            && let Some((name, prefix)) = self.index_prefix(t, agg, &v, hint, true)
         {
+            let empty_counters: Vec<Option<(Vec<u8>, u32)>> = vec![None; depth];
             let rows: Vec<Vec<Val>> = self.mem().state.native_read(|db, _| -> Result<Vec<Vec<Val>>, String> {
                 let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
                 let end = oliviadb_core::pathkey::prefix_successor(&prefix);
@@ -625,7 +1063,7 @@ impl Data for NativeData {
                     if st.len() != depth || st.iter().zip(&t.path).any(|(a, &b)| a.ty != b) {
                         continue;
                     }
-                    if let Some(row) = make(&mut src, &st, &node, &stored, &vec![None; depth])? {
+                    if let Some(row) = self.decode_row(&mut src, agg, t, &v, read, tenant, &node, body, Some(&st), &stored, &empty_counters)? {
                         out.push(row);
                     }
                 }
@@ -633,7 +1071,7 @@ impl Data for NativeData {
             })?;
             let _ = name;
             observe();
-            for r in &rows {
+            for r in rows {
                 budget.check()?;
                 if !f(r)? {
                     break;
@@ -641,11 +1079,15 @@ impl Data for NativeData {
             }
             return Ok(());
         }
+        type KeySpan = (Vec<u8>, Option<Vec<u8>>);
+        type RowBatch = (Vec<Vec<Val>>, Option<Vec<u8>>);
         // Where the walk starts and ends: the fixed levels, then a bound on the next key.
-        let span: Option<(Vec<u8>, Option<Vec<u8>>)> = self.mem().state.native_read(|db, _| -> Result<_, String> {
-            let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+        // Only needs a store read if a fixed level holds twins.
+        let needs_db_for_span = fixed.iter().enumerate().take(depth).any(|(lvl, fx)| fx.key.is_some() && fx.nth.is_some() && agg.twin(t.path[lvl]));
+        let build_span = |src: Option<&mut crate::native::keys::Snap<'_>>| -> Result<Option<KeySpan>, String> {
+            let mut src = src;
             let mut steps: Vec<Step> = vec![];
-            let mut start = agg.ns(&tenant);
+            let mut start = ns_bytes.clone();
             let mut open = false;
             for (lvl, fx) in fixed.iter().enumerate().take(depth) {
                 let s = t.path[lvl];
@@ -656,7 +1098,7 @@ impl Data for NativeData {
                 };
                 let mut key = vec![];
                 for (kp, x) in ti.key.iter().zip(texts) {
-                    match oliviadb_schema::codec::key_from_text(&kp.ty, x) {
+                    match oliviadb_schema::codec::key_from_text(&kp.ty, &member_name(&kp.ty, x)) {
                         Ok(k) => key.push(k),
                         // A value the key part cannot hold matches no row.
                         Err(_) => return Ok(None),
@@ -664,20 +1106,21 @@ impl Data for NativeData {
                 }
                 if agg.twin(s) {
                     let Some(nth) = fx.nth else {
-                        start = agg.level_prefix(&tenant, &steps, s, &key).map_err(sqlstate)?;
+                        start = agg.level_prefix(tenant, &steps, s, &key).map_err(sqlstate)?;
                         open = true;
                         break;
                     };
-                    let tw = agg.twins(&mut src, &tenant, &steps, s, &key).map_err(sqlstate)?;
+                    let src = src.as_deref_mut().ok_or_else(|| sqlstate(internal("twin resolution requires snapshot")))?;
+                    let tw = agg.twins(src, tenant, &steps, s, &key).map_err(sqlstate)?;
                     let Some((k, _)) = tw.get(nth as usize - 1) else { return Ok(None) };
                     let st = agg.steps_of(&k[ns_len..]).map_err(sqlstate)?.pop().ok_or_else(|| internal("a twin without a level")).map_err(sqlstate)?;
                     steps.push(st);
                 } else {
                     steps.push(Step { ty: s, key, ord: None });
                 }
-                start = agg.key(&tenant, &steps).map_err(sqlstate)?;
+                start = agg.key(tenant, &steps).map_err(sqlstate)?;
             }
-            let end = oliviadb_core::pathkey::prefix_successor(&start);
+            let mut end = oliviadb_core::pathkey::prefix_successor(&start);
             // The next level's first key part from the bound: its entries (and their
             // subtrees) from there on. Only a level whose key is one ascending text or integer.
             if !open
@@ -691,8 +1134,8 @@ impl Data for NativeData {
                     && !kp.desc
                     && matches!(kp.ty, Type::String { .. } | Type::Text | Type::Int { .. })
                     && t.columns[lo.col].src == ColSrc::KeyPart(fixed.len(), 0)
-                    && let Ok(kv) = oliviadb_schema::codec::key_from_text(&kp.ty, &lo.text)
-                    && let Ok(p) = agg.level_prefix(&tenant, &steps, s, &[kv])
+                    && let Ok(kv) = oliviadb_schema::codec::key_from_text(&kp.ty, &member_name(&kp.ty, &lo.text))
+                    && let Ok(p) = agg.level_prefix(tenant, &steps, s, &[kv])
                 {
                     let from = if lo.inclusive { Some(p) } else { oliviadb_core::pathkey::prefix_successor(&p) };
                     match from {
@@ -702,37 +1145,270 @@ impl Data for NativeData {
                     }
                 }
             }
+            // And an upper bound the same way: the entries below the key above it (or below
+            // it, when exclusive).
+            if !open
+                && steps.len() == fixed.len()
+                && fixed.len() < depth
+                && let Some(hi) = &hint.upper
+            {
+                let s = t.path[fixed.len()];
+                let ti = &agg.types[s];
+                if let [kp] = &ti.key[..]
+                    && !kp.desc
+                    && matches!(kp.ty, Type::String { .. } | Type::Text | Type::Int { .. })
+                    && t.columns[hi.col].src == ColSrc::KeyPart(fixed.len(), 0)
+                    && let Ok(kv) = oliviadb_schema::codec::key_from_text(&kp.ty, &member_name(&kp.ty, &hi.text))
+                    && let Ok(p) = agg.level_prefix(tenant, &steps, s, &[kv])
+                {
+                    let to = if hi.inclusive { oliviadb_core::pathkey::prefix_successor(&p) } else { Some(p) };
+                    match (to, &end) {
+                        (Some(to), Some(e)) if to < *e => end = Some(to),
+                        (Some(to), None) => end = Some(to),
+                        _ => {}
+                    }
+                }
+            }
             Ok(Some((start, end)))
-        })?;
+        };
+        let span = if needs_db_for_span {
+            self.mem().state.native_read(|db, _| {
+                let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+                build_span(Some(&mut src))
+            })?
+        } else {
+            build_span(None)?
+        };
         let Some((mut resume, end)) = span else { return Ok(()) };
         let keyed = fixed.first().is_some_and(|x| x.key.is_some());
+        let batch = hint.want.unwrap_or(256).clamp(1, 256);
+        let tinfo = &agg.types[t.seg];
+        // Use the type's listing index when it covers every field this table shows (and any
+        // row rules) and no level holds twins: entries of this type are contiguous in key order,
+        // avoiding subtree-skip seeks across child nodes.
+        let listing_candidate = !has_twins
+            && !crate::native::LISTING_INDEX_OFF.load(Ordering::Relaxed)
+            && tinfo.listing.as_ref().is_some_and(|l| !l.include.is_empty() && crate::native::listing_covers(&v, &read.decision, tinfo, l));
+        let empty_counters: Vec<Option<(Vec<u8>, u32)>> = vec![None; depth];
+        if listing_candidate {
+            if !resume.starts_with(&ns_bytes) {
+                return Ok(());
+            }
+            let lp = crate::native::index::listing_prefix(tenant, &agg.name, agg.core.types[t.seg].code);
+            let lp_start = [&lp[..], &resume[ns_len..]].concat();
+            let lp_end = match &end {
+                Some(e) if e.starts_with(&ns_bytes) => Some([&lp[..], &e[ns_len..]].concat()),
+                _ => oliviadb_core::pathkey::prefix_successor(&lp),
+            };
+            let mut used_listing = false;
+            if hint.reverse {
+                let mut bound = lp_end;
+                let mut first = true;
+                loop {
+                    let result: Option<RowBatch> = self.mem().state.native_read(|db, _| -> Result<_, String> {
+                        let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+                        if first {
+                            let l = tinfo.listing.as_ref().unwrap();
+                            if !n.listing_built(&mut src, agg, t.seg, l) {
+                                return Ok(None);
+                            }
+                            crate::native::record_listing_index_read();
+                        }
+                        let mut it = db.iter_rev(at);
+                        it.seek_before(bound.as_deref()).map_err(|e| e.to_string())?;
+                        let mut out = Vec::with_capacity(batch.min(64));
+                        let mut full_key = Vec::new();
+                        while it.valid() && it.key() >= lp_start.as_slice() && out.len() < batch {
+                            budget.charge(keyed)?;
+                            let body = &it.key()[lp.len()..];
+                            let stored = it.value();
+                            let key_slice: &[u8] = if agg.subject {
+                                full_key.clear();
+                                full_key.extend_from_slice(&ns_bytes);
+                                full_key.extend_from_slice(body);
+                                &full_key
+                            } else {
+                                &[]
+                            };
+                            if let Some(row) = self.decode_row(&mut src, agg, t, &v, read, tenant, key_slice, body, None, stored, &empty_counters)? {
+                                out.push(row);
+                            }
+                            it.next().map_err(|e| e.to_string())?;
+                        }
+                        let next = (it.valid() && it.key() >= lp_start.as_slice()).then(|| {
+                            let mut k = it.key().to_vec();
+                            k.push(0);
+                            k
+                        });
+                        Ok(Some((out, next)))
+                    })?;
+                    let Some((rows, next)) = result else { break };
+                    used_listing = true;
+                    if first {
+                        observe();
+                        first = false;
+                    }
+                    for r in rows {
+                        budget.check()?;
+                        if !f(r)? {
+                            return Ok(());
+                        }
+                    }
+                    match next {
+                        Some(k) => bound = Some(k),
+                        None => return Ok(()),
+                    }
+                }
+            } else {
+                let mut lresume = lp_start;
+                let mut first = true;
+                loop {
+                    let result: Option<RowBatch> = self.mem().state.native_read(|db, _| -> Result<_, String> {
+                        let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+                        if first {
+                            let l = tinfo.listing.as_ref().unwrap();
+                            if !n.listing_built(&mut src, agg, t.seg, l) {
+                                return Ok(None);
+                            }
+                            crate::native::record_listing_index_read();
+                        }
+                        let mut it = db.iter(at);
+                        it.set_upper_bound(lp_end.clone());
+                        it.seek(&lresume).map_err(|e| e.to_string())?;
+                        let mut out = Vec::with_capacity(batch.min(64));
+                        let mut full_key = Vec::new();
+                        while it.valid() && lp_end.as_deref().is_none_or(|e| it.key() < e) && out.len() < batch {
+                            budget.charge(keyed)?;
+                            let body = &it.key()[lp.len()..];
+                            let stored = it.value();
+                            let key_slice: &[u8] = if agg.subject {
+                                full_key.clear();
+                                full_key.extend_from_slice(&ns_bytes);
+                                full_key.extend_from_slice(body);
+                                &full_key
+                            } else {
+                                &[]
+                            };
+                            if let Some(row) = self.decode_row(&mut src, agg, t, &v, read, tenant, key_slice, body, None, stored, &empty_counters)? {
+                                out.push(row);
+                            }
+                            it.next().map_err(|e| e.to_string())?;
+                        }
+                        let next = (it.valid() && lp_end.as_deref().is_none_or(|e| it.key() < e)).then(|| it.key().to_vec());
+                        Ok(Some((out, next)))
+                    })?;
+                    let Some((rows, next)) = result else { break };
+                    used_listing = true;
+                    if first {
+                        observe();
+                        first = false;
+                    }
+                    for r in rows {
+                        budget.check()?;
+                        if !f(r)? {
+                            return Ok(());
+                        }
+                    }
+                    match next {
+                        Some(k) => lresume = k,
+                        None => return Ok(()),
+                    }
+                }
+            }
+            if used_listing {
+                return Ok(());
+            }
+        }
+        if hint.reverse {
+            // From the last key of the span backwards (`ORDER BY` the key `DESC` with a LIMIT):
+            // a row's subtree comes after the row in key order, so a deeper entry met first
+            // sends the walk to its ancestor at the table's depth. No level holds twins
+            // ([`Data::key_reverse`]).
+            let mut bound = end;
+            let mut first = true;
+            loop {
+                let (rows, next): (Vec<Vec<Val>>, Option<Vec<u8>>) = self.mem().state.native_read(|db, _| -> Result<_, String> {
+                    let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
+                    let mut it = db.iter_rev(at);
+                    it.seek_before(bound.as_deref()).map_err(|e| e.to_string())?;
+                    let mut out = Vec::with_capacity(batch.min(64));
+                    while it.valid() && it.key() >= resume.as_slice() && out.len() < batch {
+                        budget.charge(keyed)?;
+                        let key = it.key();
+                        let Ok(st) = agg.steps_of(&key[ns_len..]) else {
+                            it.next().map_err(|e| e.to_string())?;
+                            continue;
+                        };
+                        if st.len() < depth || st.iter().zip(&t.path).any(|(a, &b)| a.ty != b) {
+                            it.next().map_err(|e| e.to_string())?;
+                            continue;
+                        }
+                        if st.len() > depth {
+                            // Below a row of the table: to that row (or what lies before it).
+                            let mut row_key = agg.key(tenant, &st[..depth]).map_err(sqlstate)?;
+                            it.next().map_err(|e| e.to_string())?;
+                            if it.valid() && it.key() >= row_key.as_slice() {
+                                row_key.push(0);
+                                it.seek_before(Some(&row_key)).map_err(|e| e.to_string())?;
+                            }
+                            continue;
+                        }
+                        if let Some(row) = self.decode_row(&mut src, agg, t, &v, read, tenant, key, &key[ns_len..], Some(&st), it.value(), &empty_counters)? {
+                            out.push(row);
+                        }
+                        it.next().map_err(|e| e.to_string())?;
+                    }
+                    let next = (it.valid() && it.key() >= resume.as_slice()).then(|| {
+                        let mut k = it.key().to_vec();
+                        k.push(0);
+                        k
+                    });
+                    Ok((out, next))
+                })?;
+                if first {
+                    observe();
+                    first = false;
+                }
+                for r in rows {
+                    budget.check()?;
+                    if !f(r)? {
+                        return Ok(());
+                    }
+                }
+                match next {
+                    Some(k) => bound = Some(k),
+                    None => return Ok(()),
+                }
+            }
+        }
         // The rows come in batches, each read in one hold of the store's read lock and handed
         // out after it: a statement that wants a few rows reads about that many entries.
-        let batch = hint.want.unwrap_or(256).clamp(1, 256);
         // Occurrence numbers of twins per level: (the level's key without its ordinal, n).
         let mut counters: Vec<Option<(Vec<u8>, u32)>> = vec![None; depth];
         let mut first = true;
         loop {
             let (rows, next): (Vec<Vec<Val>>, Option<Vec<u8>>) = self.mem().state.native_read(|db, _| -> Result<_, String> {
                 let mut src = crate::native::keys::Snap { db, txn: Txn::new(at) };
-                let walk = Txn::new(at);
-                let mut it = walk.iter(db);
+                let mut it = db.iter(at);
                 it.set_upper_bound(end.clone());
                 it.seek(&resume).map_err(|e| e.to_string())?;
-                let mut out = vec![];
+                let mut out = Vec::with_capacity(batch.min(64));
+                let mut scratch_key = Vec::new();
                 while it.valid() && end.as_deref().is_none_or(|e| it.key() < e) && out.len() < batch {
                     budget.charge(keyed)?;
-                    let key = it.key().to_vec();
-                    let stored = it.value().to_vec();
-                    it.next().map_err(|e| e.to_string())?;
+                    let key = it.key();
                     let body = &key[ns_len..];
-                    let Ok(st) = agg.steps_of(body) else { continue };
+                    let Ok(st) = agg.steps_of(body) else {
+                        it.next().map_err(|e| e.to_string())?;
+                        continue;
+                    };
                     if st.len() > depth || st.iter().zip(&t.path).any(|(a, &b)| a.ty != b) {
+                        it.next().map_err(|e| e.to_string())?;
                         continue;
                     }
                     let lvl = st.len() - 1;
                     if agg.twin(st[lvl].ty) {
-                        let id = agg.level_prefix(&tenant, &st[..lvl], st[lvl].ty, &st[lvl].key).map_err(sqlstate)?;
+                        let id = agg.level_prefix(tenant, &st[..lvl], st[lvl].ty, &st[lvl].key).map_err(sqlstate)?;
                         let nth = match &counters[lvl] {
                             Some((prev, n)) if *prev == id => n + 1,
                             _ => 1,
@@ -743,17 +1419,21 @@ impl Data for NativeData {
                         }
                     }
                     if st.len() != depth {
+                        it.next().map_err(|e| e.to_string())?;
                         continue;
                     }
+                    if let Some(row) = self.decode_row(&mut src, agg, t, &v, read, tenant, key, body, Some(&st), it.value(), &counters)? {
+                        out.push(row);
+                    }
+                    scratch_key.clear();
+                    scratch_key.extend_from_slice(key);
+                    it.next().map_err(|e| e.to_string())?;
                     // This entry's subtree (its children's nodes) holds no row of the table.
                     if it.valid()
-                        && it.key().starts_with(&key)
-                        && let Some(s) = oliviadb_core::pathkey::prefix_successor(&key)
+                        && it.key().starts_with(&scratch_key)
+                        && let Some(s) = oliviadb_core::pathkey::prefix_successor(&scratch_key)
                     {
                         it.seek(&s).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(row) = make(&mut src, &st, &key, &stored, &counters)? {
-                        out.push(row);
                     }
                 }
                 let next = (it.valid() && end.as_deref().is_none_or(|e| it.key() < e)).then(|| it.key().to_vec());
@@ -763,7 +1443,7 @@ impl Data for NativeData {
                 observe();
                 first = false;
             }
-            for r in &rows {
+            for r in rows {
                 budget.check()?;
                 if !f(r)? {
                     return Ok(());
@@ -781,7 +1461,7 @@ impl NativeData {
     /// The prefix of the entries of a synchronous lookup index the statement's equalities
     /// give in full (every part of the index on this table's type, no twin level on the
     /// path), when the profile grants the lookup.
-    fn index_prefix(&self, t: &Table, agg: &Agg, v: &View, hint: &Hint) -> Option<(String, Vec<u8>)> {
+    fn index_prefix(&self, t: &Table, agg: &Agg, v: &View, hint: &Hint, audit: bool) -> Option<(String, Vec<u8>)> {
         let depth = t.path.len();
         if hint.eq.is_empty() || t.path.iter().any(|&s| agg.twin(s)) {
             return None;
@@ -801,7 +1481,7 @@ impl NativeData {
                 };
                 let kv = match ty {
                     Type::Ref { .. } => oliviadb_core::typedkey::KeyValue::Str(text.clone()),
-                    ty => match oliviadb_schema::codec::key_from_text(&ty, text) {
+                    ty => match oliviadb_schema::codec::key_from_text(&ty, &member_name(&ty, text)) {
                         Ok(k) => k,
                         Err(_) => continue 'ix,
                     },
@@ -814,7 +1494,7 @@ impl NativeData {
             if !d.allowed {
                 continue;
             }
-            if d.observed {
+            if audit && d.observed {
                 Native::observe(&self.app, v, &ix.name, &d);
             }
             return Some((ix.name.clone(), prefix));
@@ -823,22 +1503,91 @@ impl NativeData {
     }
 }
 
+/// The server's statements in work, for the shutdown's drain: a statement is in work until it ends
+/// (a write is waited for however long it takes), and once the server drains a new one is refused,
+/// not run (SQLSTATE 57P03, `docs/operations.md`, "Shutdown").
+pub fn drain_guard(app: &Arc<App>) -> oliviadb_sql::server::Guard {
+    let drain = app.drain.clone();
+    Arc::new(move |writes| {
+        drain
+            .enter_owned(writes)
+            .map(|h| Box::new(h) as Box<dyn std::any::Any + Send>)
+            .ok_or_else(|| "the server is shutting down: the statement was not run, try again".to_string())
+    })
+}
+
 /// Start the projection on its own threads (one per connection, as the DL/I projection's
 /// server runs): the listener's address. `tls`: the server's certificate and key (PEM).
 pub fn start(app: Arc<App>, cfg: &SqlConfig, tls: Option<(&[u8], &[u8])>) -> Result<std::net::SocketAddr, String> {
     let provider = Arc::new(provider(&app, cfg)?);
+    check_profiles(&app, cfg)?;
     let key = cfg.key.unwrap_or_else(oliviadb_memory::crypto::random);
     let mut srv = oliviadb_sql::server::Server::with_provider(provider, oliviadb_sql::server::single(), key);
     srv.conn = cfg.conn.clone();
+    srv.observe = app.observe.clone();
     srv.log = std::env::var_os("OLIVIADB_SQL_LOG").is_some();
+    srv.guard = Some(drain_guard(&app));
+    // Every login (a refused one too) and every statement is a line of the audit log.
+    if app.audit.is_some() {
+        let a = app.clone();
+        let users = cfg.users.clone();
+        srv.audit = Some(Arc::new(move |e: &oliviadb_sql::server::AuditEvent| {
+            let caller = users.get(&e.user).map(NativeProvider::caller);
+            let (method, path) =
+                if e.kind == "login" { ("SQL LOGIN".to_string(), e.user.clone()) } else { (format!("SQL {}", e.statement), e.tables.join(",")) };
+            let status = if e.status == "ok" {
+                200
+            } else if e.status == "28P01" {
+                401
+            } else {
+                400
+            };
+            crate::audit_line(
+                &a,
+                "sql",
+                caller.as_ref(),
+                &method,
+                &path,
+                status,
+                None,
+                serde_json::json!({"sql_user": e.user, "sqlstate": e.status, "tables": e.tables, "peer": e.peer}),
+            );
+        }));
+    }
     if let Some((c, k)) = tls {
         srv.tls = Some(oliviadb_sql::server::tls_config(c, k)?);
+    }
+    srv.require_tls = cfg.require_tls.unwrap_or(srv.tls.is_some());
+    if srv.require_tls && srv.tls.is_none() {
+        return Err("sql.require_tls: true, and the server has no TLS certificate (configure tls, or set require_tls to false)".into());
     }
     let l = std::net::TcpListener::bind(&cfg.listen).map_err(|e| format!("sql.listen {}: {e}", cfg.listen))?;
     let at = l.local_addr().map_err(|e| e.to_string())?;
     let srv = Arc::new(srv);
     std::thread::Builder::new().name("oliviadb-sql".into()).spawn(move || srv.serve(l)).map_err(|e| e.to_string())?;
     Ok(at)
+}
+
+/// A user of native aggregates whose principal matches no profile of the schema reads
+/// nothing and most likely is a typo in the configuration: refused at start (on a staging
+/// server, where such a caller is let through and recorded, it is only reported on standard
+/// error).
+pub fn check_profiles(app: &App, cfg: &SqlConfig) -> Result<(), String> {
+    let Some(ap) = app.access.as_ref() else { return Ok(()) };
+    let mut names: Vec<&String> = cfg.users.keys().collect();
+    names.sort();
+    for name in names {
+        let u = &cfg.users[name];
+        if ap.profiles.for_principal(&u.principal).is_none() {
+            let m = format!("sql user {name}: principal {:?} matches no profile of the schema", u.principal);
+            if ap.staging {
+                eprintln!("oliviadb-server: warning: {m}");
+            } else {
+                return Err(m);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The users of `cfg` over the server's data: users of native aggregates need a schema that

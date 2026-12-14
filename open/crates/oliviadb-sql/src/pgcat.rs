@@ -51,6 +51,17 @@ const TYPES: [SqlType; 12] = [
     SqlType::Numeric(0, 0),
 ];
 
+/// `pg_attribute.attstorage` of a type (PostgreSQL 16 documentation, 53.7 "pg_attribute":
+/// p plain, m main, x extended; the defaults of the types, Table 8.1 and `\d+`'s Storage
+/// column): variable-length types are extended, numeric main, fixed-width types plain.
+fn storage(ty: SqlType) -> &'static str {
+    match ty {
+        SqlType::Varchar(_) | SqlType::Bpchar(_) | SqlType::Text | SqlType::Bytea => "x",
+        SqlType::Numeric(..) => "m",
+        _ => "p",
+    }
+}
+
 /// A catalog table by (schema, name); `None` when there is no such catalog.
 pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Virtual> {
     const T: SqlType = SqlType::Text;
@@ -339,7 +350,9 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                         i(coll),
                         t(""),
                         t(""),
+                        t(storage(c.ty)),
                         t(""),
+                        i(-1),
                     ]);
                 }
                 if x.kind == TableKind::Base && !x.pk.is_empty() {
@@ -358,7 +371,9 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                             i(0),
                             t(""),
                             t(""),
+                            t(storage(col.ty)),
                             t(""),
+                            i(-1),
                         ]);
                     }
                 }
@@ -378,6 +393,8 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                     ("attidentity", T),
                     ("attgenerated", T),
                     ("attstorage", T),
+                    ("attcompression", T),
+                    ("attstattarget", I),
                 ]),
                 rows,
             ))
@@ -433,6 +450,12 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                         Val::Null,
                         i(0),
                         Val::Bool(true),
+                        // PostgreSQL 18, catalog pg_constraint (postgresql.org/docs/18/catalog-pg-constraint.html):
+                        // enforced; not a non-inheritable constraint; defined locally; no inheritance ancestors.
+                        Val::Bool(true),
+                        Val::Bool(false),
+                        Val::Bool(true),
+                        i(0),
                     ]);
                 }
                 if let Some(fk) = &x.fk
@@ -453,6 +476,12 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                         t(&arr(&pcols)),
                         i(0),
                         Val::Bool(true),
+                        // PostgreSQL 18, catalog pg_constraint (postgresql.org/docs/18/catalog-pg-constraint.html):
+                        // enforced; not a non-inheritable constraint; defined locally; no inheritance ancestors.
+                        Val::Bool(true),
+                        Val::Bool(false),
+                        Val::Bool(true),
+                        i(0),
                     ]);
                 }
             }
@@ -471,11 +500,15 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                     ("confkey", T),
                     ("conparentid", O),
                     ("convalidated", B),
+                    ("conenforced", B),
+                    ("connoinherit", B),
+                    ("conislocal", B),
+                    ("coninhcount", I),
                 ]),
                 rows,
             ))
         }
-        (Some("pg_catalog") | None, "pg_inherits") => Some((cols(&[("inhrelid", O), ("inhparent", O), ("inhseqno", I)]), vec![])),
+        (Some("pg_catalog") | None, "pg_inherits") => Some((cols(&[("inhrelid", O), ("inhparent", O), ("inhseqno", I), ("inhdetachpending", B)]), vec![])),
         (Some("pg_catalog") | None, "pg_trigger") => {
             Some((cols(&[("oid", O), ("tgrelid", O), ("tgname", T), ("tgisinternal", B), ("tgenabled", T), ("tgparentid", O)]), vec![]))
         }
@@ -491,8 +524,51 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
         (Some("pg_catalog") | None, "pg_publication_rel") => Some((cols(&[("oid", O), ("prpubid", O), ("prrelid", O), ("prqual", T), ("prattrs", T)]), vec![])),
         (Some("pg_catalog") | None, "pg_publication_namespace") => Some((cols(&[("oid", O), ("pnpubid", O), ("pnnspid", O)]), vec![])),
         (Some("pg_catalog") | None, "pg_foreign_table") => Some((cols(&[("ftrelid", O), ("ftserver", O), ("ftoptions", T)]), vec![])),
-        (Some("pg_catalog") | None, "pg_roles" | "pg_user") => {
-            Some((cols(&[("oid", O), ("rolname", T), ("rolsuper", B), ("usename", T)]), vec![vec![i(10), t("oliviadb"), Val::Bool(false), t("oliviadb")]]))
+        // 53.21 "pg_roles": the catalogs' owner and the session's own role; no attribute
+        // beyond logging in (the SQL projection has no CREATE ROLE).
+        (Some("pg_catalog") | None, "pg_roles") => {
+            let role = |oid: i64, n: &str| {
+                vec![
+                    i(oid),
+                    t(n),
+                    Val::Bool(false),
+                    Val::Bool(true),
+                    Val::Bool(false),
+                    Val::Bool(false),
+                    Val::Bool(true),
+                    i(-1),
+                    Val::Null,
+                    Val::Bool(false),
+                    Val::Bool(false),
+                ]
+            };
+            let mut rows = vec![role(10, "oliviadb")];
+            if s.user != "oliviadb" {
+                rows.push(role(16100, &s.user));
+            }
+            Some((
+                cols(&[
+                    ("oid", O),
+                    ("rolname", T),
+                    ("rolsuper", B),
+                    ("rolinherit", B),
+                    ("rolcreaterole", B),
+                    ("rolcreatedb", B),
+                    ("rolcanlogin", B),
+                    ("rolconnlimit", I),
+                    ("rolvaliduntil", T),
+                    ("rolreplication", B),
+                    ("rolbypassrls", B),
+                ]),
+                rows,
+            ))
+        }
+        (Some("pg_catalog") | None, "pg_user") => {
+            let mut rows = vec![vec![t("oliviadb"), i(10), Val::Bool(false)]];
+            if s.user != "oliviadb" {
+                rows.push(vec![t(&s.user), i(16100), Val::Bool(false)]);
+            }
+            Some((cols(&[("usename", T), ("usesysid", O), ("usesuper", B)]), rows))
         }
         // Foreign keys one row per column, in the shape of JDBC's DatabaseMetaData
         // getImportedKeys (pgJDBC's query is rewritten onto it, see `normalize`).
@@ -575,8 +651,76 @@ pub fn virtual_table(s: &Session, schema: Option<&str>, name: &str) -> Option<Vi
                 .collect(),
         )),
         (Some("pg_catalog") | None, "pg_am") => Some((cols(&[("oid", O), ("amname", T)]), vec![vec![i(2), t("heap")], vec![i(403), t("btree")]])),
-        (Some("pg_catalog") | None, "pg_database") => {
-            Some((cols(&[("oid", O), ("datname", T), ("datallowconn", B), ("encoding", I)]), vec![vec![i(16300), t(&db), Val::Bool(true), i(6)]]))
+        // PostgreSQL 16 documentation, 53.15 "pg_database": the one served database, owned by
+        // the owner of the catalogs (oid 10), UTF8 (encoding 6), libc provider `c`, C
+        // collation, no ICU settings and no access list.
+        (Some("pg_catalog") | None, "pg_database") => Some((
+            cols(&[
+                ("oid", O),
+                ("datname", T),
+                ("datdba", O),
+                ("encoding", I),
+                ("datlocprovider", T),
+                ("datcollate", T),
+                ("datctype", T),
+                ("daticulocale", T),
+                ("daticurules", T),
+                ("datacl", T),
+                ("datallowconn", B),
+            ]),
+            vec![vec![i(16300), t(&db), i(10), i(6), t("c"), t("C"), t("C"), Val::Null, Val::Null, Val::Null, Val::Bool(true)]],
+        )),
+        // 53.9 "pg_proc": the projection defines no functions.
+        (Some("pg_catalog") | None, "pg_proc") => Some((cols(&[("oid", O), ("pronamespace", O), ("proname", T), ("prokind", T)]), vec![])),
+        // Index rows in the shape of JDBC's DatabaseMetaData.getIndexInfo (pgJDBC's query is
+        // rewritten onto it, see `normalize`): the primary key of each table, one row per
+        // column; TYPE 3 is tableIndexOther, the keys ascend.
+        (Some("pg_catalog"), "oliviadb_index_info") => {
+            let mut rows = vec![];
+            for x in s.tables.iter().filter(|x| x.kind == TableKind::Base && !x.pk.is_empty()) {
+                for (n, &c) in x.pk.iter().enumerate() {
+                    rows.push(vec![
+                        t(&db),
+                        t(&x.schema),
+                        t(&x.name),
+                        Val::Bool(false),
+                        Val::Null,
+                        t(&format!("{}_pkey", x.name)),
+                        i(3),
+                        i(n as i64 + 1),
+                        t(&x.columns[c].name),
+                        t("A"),
+                        i(0),
+                        i(1),
+                        Val::Null,
+                        Val::Null,
+                    ]);
+                }
+            }
+            let names = [
+                "TABLE_CAT",
+                "TABLE_SCHEM",
+                "TABLE_NAME",
+                "NON_UNIQUE",
+                "INDEX_QUALIFIER",
+                "INDEX_NAME",
+                "TYPE",
+                "ORDINAL_POSITION",
+                "COLUMN_NAME",
+                "ASC_OR_DESC",
+                "CARDINALITY",
+                "PAGES",
+                "FILTER_CONDITION",
+                "REMARKS",
+            ];
+            let ty = |k: usize| match k {
+                3 => B,
+                6 | 7 => I,
+                10 => O,
+                11 => I,
+                _ => T,
+            };
+            Some((names.iter().enumerate().map(|(k, n)| (n.to_string(), ty(k))).collect(), rows))
         }
         (Some("pg_catalog") | None, "pg_description") => Some((cols(&[("objoid", O), ("classoid", O), ("objsubid", I), ("description", T)]), vec![])),
         (Some("pg_catalog") | None, "pg_settings") => {
@@ -672,10 +816,29 @@ fn skip_comments(q: &str) -> &str {
 /// `information_schema._pg_expandarray`; the same rows come from
 /// `information_schema.key_column_usage`, keeping the driver's parameters.
 pub fn normalize(q: &str) -> String {
-    let flat: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut replaced = false;
+    let mut flat: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Parts of psql's describe queries over arrays and sub-selects of catalogs that hold
+    // nothing here (no storage options, no TOAST tables, no policies): the value they
+    // compute is NULL. (psql 16 `\d+`, PostgreSQL's src/bin/psql/describe.c.)
+    for part in [
+        "pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')",
+        "pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',')",
+    ] {
+        if flat.contains(part) {
+            flat = flat.replace(part, "NULL");
+            replaced = true;
+        }
+    }
     let param_after = |pat: &str| -> Option<String> {
         let a = flat.find(pat)? + pat.len();
-        Some(flat[a..].trim_start().chars().take_while(|c| *c == '$' || c.is_ascii_digit()).collect())
+        let rest = flat[a..].trim_start();
+        // A parameter (`$1`), or a literal as drivers before pgJDBC 42.7.5 write them.
+        if let Some(l) = rest.strip_prefix('\'') {
+            let end = l.find('\'')?;
+            return Some(format!("'{}'", &l[..end]));
+        }
+        Some(rest.chars().take_while(|c| *c == '$' || c.is_ascii_digit()).collect())
     };
     // pgJDBC's getImportedKeys, getExportedKeys and getCrossReference.
     if flat.contains("pg_catalog.generate_series(1, ") && flat.contains("con.contype = 'f'") && flat.contains("AS \"PKTABLE_CAT\"") {
@@ -696,6 +859,23 @@ pub fn normalize(q: &str) -> String {
             "\"FKTABLE_SCHEM\", \"FKTABLE_NAME\", \"FK_NAME\", \"KEY_SEQ\""
         };
         return format!("SELECT * FROM pg_catalog.oliviadb_foreign_keys WHERE {w} ORDER BY {order}");
+    }
+    // pgJDBC's getIndexInfo: the primary keys, from `oliviadb_index_info`, with the driver's
+    // parameters (schema, table) and its `unique` flag.
+    if flat.contains("information_schema._pg_expandarray(i.indkey)") && flat.contains("ASC_OR_DESC") {
+        let mut w = "true".to_string();
+        // Drivers before 42.7.5 write the comparisons as `n.nspname = $1`.
+        for (pat, plain, col) in
+            [("n.nspname OPERATOR(pg_catalog.=)", "n.nspname =", "TABLE_SCHEM"), ("ct.relname OPERATOR(pg_catalog.=)", "ct.relname =", "TABLE_NAME")]
+        {
+            if let Some(p) = param_after(pat).filter(|p| !p.is_empty()).or_else(|| param_after(plain).filter(|p| !p.is_empty())) {
+                w += &format!(" AND \"{col}\" = {p}");
+            }
+        }
+        if flat.contains("AND i.indisunique") {
+            w += " AND \"NON_UNIQUE\" = false";
+        }
+        return format!("SELECT * FROM pg_catalog.oliviadb_index_info WHERE {w} ORDER BY \"NON_UNIQUE\", \"TYPE\", \"INDEX_NAME\", \"ORDINAL_POSITION\"");
     }
     if flat.contains("information_schema._pg_expandarray(con.conkey)") && flat.contains("con.contype = 'p'") {
         let mut w = "constraint_name LIKE '%\\_pkey'".to_string();
@@ -718,7 +898,7 @@ pub fn normalize(q: &str) -> String {
             return format!("{}= '{oid}'{tail}", &flat[..a]);
         }
     }
-    q.to_string()
+    if replaced { flat } else { q.to_string() }
 }
 
 /// `format_type(oid, typmod)` for the types the projection uses.

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! The shared-memory call slot between a program and the local DL/I server
 //! (docs/operations.md, "The local call path").
 //!

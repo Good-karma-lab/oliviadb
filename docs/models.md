@@ -22,7 +22,7 @@ the same machine ([below](#your-own-models-openai-compatible-litellm-bedrock)).
 | **embedder** | BAAI/bge-small-en-v1.5 (default) or sentence-transformers/all-MiniLM-L6-v2 | recall by meaning: "In which city is Caroline employed?" finds "Caroline works at the Lisbon office" | word hashing: only shared words and the entities named connect a question to a record |
 | **reranker** | cross-encoder/ms-marco-MiniLM-L6-v2 | reads the question with each of the best 80 candidates and reorders them: better packs for hard questions | candidates ranked by the fused search alone |
 | **guard** | protectai/deberta-v3-base-prompt-injection-v2 | scores each episode's text for prompt injection when it is written; text with a risk of 0.5 or more is withheld from recall (shown only by an explicit expand, labelled untrusted) | stored text is recalled as written |
-| **masker** | rules (e-mail, phone, card with Luhn, IBAN, IP address, URL, dates) plus dslim/bert-base-NER | detects personal data for the `pii masked` setting of profiles, and finds people named in episodes so that erasing them reaches those episodes too | rules only; erasure reaches the episodes that declared the person as an entity |
+| **masker** | rules (e-mail, phone, card with Luhn, IBAN, IP address, URL, dates) plus dslim/bert-base-NER | detects personal data for the `pii masked` setting of profiles, and finds people named in episodes so that erasing them reaches those episodes too | rules only; export and erasure reach the episodes that declared the person in `entities`, not those that only name them in text |
 
 Everything else (remember, correct, valid and transaction time, erasure, profiles) works the
 same with or without models.
@@ -105,16 +105,22 @@ docker run -p 8443:8443 -v oliviadb-data:/data -v "$PWD/models:/models:ro" \
 The models need the `models` feature:
 `cargo build --release -p oliviadb-server --features oliviadb-server/models`. A server built
 without it refuses to start with a block that asks for a model, and says so. The stdio MCP
-server takes `oliviadb-mcp --models` (and `--no-rerank`) instead of a block.
+server takes `oliviadb-mcp --models` (and `--no-rerank`) instead of a block; the release
+archives carry `oliviadb-mcp` without the models, the container image with them
+(`cargo build --release -p oliviadb-mcp --features models` from source).
 
 ## What a client is told
 
 An agent cannot tell from the answers alone whether search by meaning is on, so the MCP server
 says so: `server/discover` has `_meta["io.oliviadb/models"]` (`embedder`, `meaning_search`,
-`reranker`, `guard`; the embedder is `oliviadb-hash-v1`, word hashing, when no embedding model
+`reranker`, `guard`, `masker`; the reranker is named as its model card names it, for example
+`cross-encoder/ms-marco-MiniLM-L6-v2`; the masker is `null` without the personal-data model; the embedder is `oliviadb-hash-v1`, word hashing, when no embedding model
 is loaded) and an `instructions` sentence ("Search by meaning is off ..."); `memory_recall`,
-`memory_search` and `state_search` return the same object as `models`, and `memory_search`
-adds a line to its text when only words are matched. With meaning search off, write queries in
+`memory_search` and `state_search` return the same object as `models`. Which tools use the
+embedder: `memory_recall` and `state_search` rank by meaning; **`memory_search` matches the
+words of its query only** (full text, with or without models), and says so in a line of its
+answer. Use it for exact names, numbers and phrases; use `memory_recall` to find a record by
+meaning or in another language. With meaning search off, write queries in
 the language and the words of the stored text. Nothing to switch: it reports the state of
 `OLIVIADB_MODELS`.
 
@@ -308,7 +314,8 @@ Every key of an `embedder` or `reranker` object:
 | `api_key_env` | none: no `Authorization` | the environment variable that holds the key, sent as `Authorization: Bearer` |
 | `batch` | 64 texts; 100 passages | texts (or passages) in one request, 1 to 2048 |
 | `timeout_ms` | 10000 | for one request: connecting, sending and reading |
-| `retries` | 2 | tries again after no connection, a timeout, 429, 500, 502, 503 or 504, waiting 250 ms, 500 ms, 1 s ... or the answer's `Retry-After` |
+| `budget_ms` | 20000 | the most one request takes in all, every try and wait included (1000 to 600000); below the 30 s of most agent frameworks' HTTP clients, so the agent sees an answer, not its own timeout |
+| `retries` | 2 | tries again after no connection, a timeout, 408, 429, 500, 502, 503 or 504, waiting 250 ms, 500 ms, 1 s ... or the answer's `Retry-After`, as far as `budget_ms` allows |
 | `concurrency` | 4 | requests to the service at a time; more wait up to `timeout_ms` |
 | `send_masked` | `false` | mask personal data before sending (needs `"masker": true`) |
 | `insecure_http` | `false` | allow a key over plain `http` to a host other than this machine |
@@ -337,12 +344,23 @@ The exact limits are in the specification (server limits, section 11).
 
 ### When the service fails
 
-A remember, recall or agent-state request that needs the model while the service is down,
-slow or refusing is answered **503** with `"retryable": true` after the retries, and nothing
-of it is written: the agent sends it again later. Recall never falls back to another model,
+A remember, recall or agent-state request that needs the model while the service is down or
+slow is answered **503** with `"retryable": true` after the retries, never later than
+`budget_ms`, and nothing of it is written: the agent sends it again later. A service that
+**refuses** the request in a way retrying cannot change (a wrong key or model name, any 4xx
+other than 408 and 429, vectors of another number of dimensions than `dims`) is answered
+**502** `model-refused` with `"retryable": false` and a text that names the cause: a client
+that retries on `retryable` stops, and the operator fixes the `models` block. Recall never falls back to another model,
 because vectors of different models cannot be compared. At start the server asks for one
 vector: a wrong `dims`, a refused key or an unknown model stop the start with the service's
 answer; a service that does not answer yet is only logged.
+
+**Watching the service.** `GET /v1/admin/stats` has `models.embedder` and `models.reranker`
+(only for a model behind a service) with `calls`, `failures`, `consecutive_failures`,
+`last_error`, `last_error_at_ms` and `last_ok_at_ms`. `/healthz` and `/readyz` stay 200,
+because requests that need no model still work, and add `models_failing` while a model's last
+3 or more requests failed. Alert on `models_failing` being present for more than a few
+minutes, or on `consecutive_failures` above 3 in the stats.
 
 ### Switching models needs a re-index
 
@@ -398,7 +416,10 @@ for the others at the next start.
 | masker (NER) | 434 MB | about 480 MB | about 40-60 ms per paragraph written |
 
 Measured on an Apple M3 Max, one core per call ([evaluation](models-evaluation.md)). With all
-four the server needs about 1.4 GB more memory. The reranker dominates recall time: switch it
+four the weights are about 1.4 GB on disk. Resident memory is more than the resident
+column adds up to (activations and buffers come on top): a 0.4.0 server measured about 2.5 GiB
+with all four loaded, against 75 MiB without models. Plan for 2.5 GiB; switching the guard or
+the masker off (`"guard": false`, `"masker": false`) saves its row. The reranker dominates recall time: switch it
 off where latency matters more than the order of the pack.
 
 ## Offline use

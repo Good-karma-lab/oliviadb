@@ -3,7 +3,10 @@
 //! checkpoint are authoritative. Rehydrate at one MVCC version without embedding
 //! again, then apply subsequent committed operations in the maintenance worker.
 
-use super::hnsw::{Candidate, Graph, Params, SMALL, Vector};
+use super::hnsw::{Breadth, Candidate, Graph, Params, SMALL, Vector};
+
+/// The first breadth of an adaptive search.
+const ADAPTIVE_MIN: usize = 128;
 use super::{Ops, Problem, internal};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -44,12 +47,22 @@ impl Ann {
         }
         let Some(graph) = c.graphs.get(tenant.as_bytes()).filter(|g| g.len() > SMALL) else { return Ok(None) };
         let (ef, take, filtered) = breadth;
-        let default = if filtered { (self.params.search * 4).min(super::hnsw::MAX_EF) } else { self.params.search };
-        let ef = ef.unwrap_or(default).max(take);
-        // Keep traversal breadth independent of the number of row payloads to
-        // materialize. Filters can reject most of the first matching vertices.
-        let shortlist = if filtered { ef } else { (4 * take).max(128).min(ef) };
-        graph.search(query, ef, shortlist, charge)
+        let breadth = match ef {
+            Some(n) => Breadth::Fixed(n.max(take)),
+            None => Breadth::Adaptive { min: ADAPTIVE_MIN, max: self.params.search.max(take) },
+        };
+        graph.search(query, breadth, take, filtered, charge)
+    }
+
+    /// The widest breadth a query without `ef_search` reaches (`OLIVIADB_VECTOR_EF_SEARCH`).
+    pub fn widest(&self) -> usize {
+        self.params.search
+    }
+
+    /// Whether a search the graph could not answer may be answered by an exact scan of this
+    /// tenant: only when the scan is short (`OLIVIADB_VECTOR_FALLBACK_ROWS`).
+    pub fn scan_is_cheap(&self, tenant: &str) -> bool {
+        self.cache.try_read().ok().and_then(|c| c.graphs.get(tenant.as_bytes()).map(Graph::len)).is_none_or(|n| n <= self.params.fallback)
     }
 
     // Called only by the single maintenance worker. None means synchronized.
@@ -153,7 +166,7 @@ mod tests {
 
     #[test]
     fn dropping_the_last_row_releases_the_tenants_budget() {
-        let c = Ann::new(Params { m: 4, construction: 8, search: 16 }, 1024);
+        let c = Ann::new(Params { m: 4, construction: 8, search: 16, fallback: 0 }, 1024);
         let mut cache = Cache::default();
         let k = b"idx\0tenant\0row";
         let mut v = vec![1];

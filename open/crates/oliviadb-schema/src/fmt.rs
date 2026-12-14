@@ -64,6 +64,12 @@ fn key_part(k: &KeyPart) -> String {
 
 fn field(f: &Field) -> String {
     let mut s = format!("{} {}: {}", f.number, n(&f.name), ty(&f.ty));
+    if f.optional {
+        s.push_str(" optional");
+    }
+    if let Some(b) = &f.backfill {
+        s.push_str(&format!(" backfill {}", q(b)));
+    }
     match f.pii.as_deref() {
         None => {}
         Some("personal") => s.push_str(" pii"),
@@ -95,6 +101,9 @@ fn node_body(out: &mut String, d: usize, t: &NodeType) {
     }
     if let Some(c) = t.code {
         line(out, d, &format!("code {c}"));
+    }
+    if let Some(g) = &t.group {
+        line(out, d, &format!("group {g}"));
     }
     for f in &t.fields {
         line(out, d, &field(f));

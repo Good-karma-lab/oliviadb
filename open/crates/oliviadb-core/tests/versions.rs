@@ -230,3 +230,73 @@ fn a_crash_during_a_bulk_load_leaves_the_tree_empty() {
     assert_eq!(db.get(b"k000001", u64::MAX).unwrap(), None);
     assert_eq!(tables(&vfs), 0, "orphan tables removed");
 }
+
+#[test]
+fn bulk_load_under_wal_retention_logs_forward_loads_and_refuses_historical_ones() {
+    let vfs = SimVfs::new(11);
+    {
+        let mut db = open(&vfs, "r");
+        db.seal_version(10).unwrap();
+    }
+    // Enable WAL retention on the tree.
+    let mut m = vfs.create(&format!("r/{}", oliviadb_core::db::WAL_RETENTION_MARKER)).unwrap();
+    m.append(b"test\n").unwrap();
+    m.sync().unwrap();
+    drop(m);
+
+    let mut db = open(&vfs, "r");
+    assert!(db.retains_wal());
+    assert_eq!(db.last_ts(), 10);
+
+    // Multi-version bulk load is refused under WAL retention.
+    let mut multi = db.bulk_load().unwrap();
+    multi.add(b"a", 12, Some(b"v2")).unwrap();
+    multi.add(b"a", 11, Some(b"v1")).unwrap();
+    let e = db.finish_bulk_load(multi, 12, 0).unwrap_err();
+    assert!(e.to_string().contains("multi-version bulk load"), "{e}");
+
+    // Historical single-version bulk load (version <= last_ts) is refused under WAL retention.
+    let mut old = db.bulk_load().unwrap();
+    old.add(b"a", 10, Some(b"v0")).unwrap();
+    let e = db.finish_bulk_load(old, 10, 0).unwrap_err();
+    assert!(e.to_string().contains("not newer"), "{e}");
+
+    // Single-version forward bulk load (including puts and tombstones) succeeds and writes
+    // a dedicated WAL generation, rotating active WAL past it.
+    let seq_before = db.wal_sequence();
+    let mut ok = db.bulk_load_disjoint().unwrap();
+    ok.add(b"a", 20, Some(b"val-a")).unwrap();
+    ok.add(b"b", 20, None).unwrap();
+    ok.add(b"c", 20, Some(b"val-c")).unwrap();
+    db.finish_bulk_load(ok, 25, 0).unwrap();
+    assert_eq!(db.last_ts(), 25);
+    assert_eq!(db.wal_sequence(), seq_before + 2);
+    assert_eq!(db.get(b"a", u64::MAX).unwrap().as_deref(), Some(b"val-a".as_slice()));
+    assert_eq!(db.get(b"b", u64::MAX).unwrap(), None);
+    assert_eq!(db.get(b"c", u64::MAX).unwrap().as_deref(), Some(b"val-c".as_slice()));
+
+    // The bulk-load WAL generation holds the records (entries at 20 plus seal at 25).
+    let bulk_wal = vfs.open(&format!("r/wal-{:08}.log", seq_before + 1)).unwrap();
+    let (recs, valid) = oliviadb_core::wal::read_all(bulk_wal.as_ref()).unwrap();
+    assert_eq!(valid, bulk_wal.len().unwrap());
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].ts, 20);
+    assert_eq!(recs[0].ops, vec![(b"a".to_vec(), Some(b"val-a".to_vec())), (b"b".to_vec(), None), (b"c".to_vec(), Some(b"val-c".to_vec()))]);
+    assert_eq!(recs[1].ts, 25);
+    assert!(recs[1].ops.is_empty());
+    drop(db);
+
+    // Reopening skips the retired bulk-load WAL (no memtable replay) while retaining the file.
+    let db = open(&vfs, "r");
+    assert_eq!(db.recovery().commits, 0, "bulk-load WAL should not be replayed into memtable");
+    assert!(vfs.exists(&format!("r/wal-{:08}.log", seq_before + 1)));
+    assert_eq!(db.get(b"a", u64::MAX).unwrap().as_deref(), Some(b"val-a".as_slice()));
+    drop(db);
+
+    // Removing the retention marker and reopening retires the bulk-load WAL.
+    vfs.remove(&format!("r/{}", oliviadb_core::db::WAL_RETENTION_MARKER)).unwrap();
+    let db = open(&vfs, "r");
+    assert!(!db.retains_wal());
+    assert!(!vfs.exists(&format!("r/wal-{:08}.log", seq_before + 1)));
+    assert_eq!(db.get(b"c", u64::MAX).unwrap().as_deref(), Some(b"val-c".as_slice()));
+}

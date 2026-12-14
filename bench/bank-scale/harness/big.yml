@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The bank-scale servers on volumes that hold another data set (docs/benchmarks.md): name them in
+# BANK_PG_VOL and BANK_OLV_VOL.
+#   BANK_PG_VOL=bank100-pg BANK_OLV_VOL=bank100-olv docker compose -f compose.yml -f big.yml up -d --wait
+volumes:
+  pg-data: {external: true, name: "${BANK_PG_VOL}"}
+  olv-data: {external: true, name: "${BANK_OLV_VOL}"}

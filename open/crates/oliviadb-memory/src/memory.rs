@@ -107,6 +107,11 @@ impl From<oliviadb_core::Error> for MemError {
             // The write freeze (a storage error on this node): retryable, here after the
             // operator clears it or on the standby (docs/operations.md).
             oliviadb_core::Error::Poisoned | oliviadb_core::Error::Busy(_) => MemError::Unavailable(e.to_string()),
+            // A storage error of a write: the engine froze the node when it failed to append the
+            // write to its log, so the write was not applied and is safe to send again once the
+            // operator has cleared the cause (the cause is in the text). A sync that fails after
+            // the write was logged never reaches here: it is `Unconfirmed`, outcome unknown.
+            oliviadb_core::Error::Io(_) => MemError::Unavailable(format!("storage error, the write was not applied: {e}")),
             e => MemError::Engine(e),
         }
     }
@@ -173,6 +178,10 @@ pub struct Config {
     /// How many bytes of process memory the recall index may hold (its caches; the trees'
     /// block cache and memtables have their own bounds). Default 256 MiB.
     pub index_budget_bytes: usize,
+    /// Raise the format mark of a directory written by an earlier version. Off: such a
+    /// directory is refused with the way to upgrade it. The caller sets it after the backup
+    /// that is the way back (`oliviadb-server` at its start, `oliviadb upgrade`).
+    pub allow_format_upgrade: bool,
 }
 
 /// What memory needs of replication (see the HA layer).
@@ -239,6 +248,7 @@ impl Config {
             mark_outdated: true,
             cache_bytes: None,
             index_budget_bytes: 256 << 20,
+            allow_format_upgrade: false,
         }
     }
 }
@@ -307,6 +317,8 @@ const CHANNELS: [&str; 5] = ["structural", "bm25", "vector", "recent", "khop"];
 
 pub struct Memory {
     durable: RwLock<Db>,
+    /// The durable tree's version and sync handles, taken without its lock (group commit).
+    durable_pub: Arc<oliviadb_core::syncpub::SyncPub>,
     session: RwLock<Db>,
     pub keys: KeyStore,
     cfg: Config,
@@ -331,12 +343,33 @@ fn j<T: Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec(v).expect("serializable")
 }
 
+/// A state-store failure as the memory's.
+fn state_err(e: crate::state::StateError) -> MemError {
+    use crate::state::StateError as S;
+    match e {
+        S::Unavailable(m) => MemError::Unavailable(m),
+        S::Unconfirmed { version, reason } => MemError::Unconfirmed { version, reason },
+        S::Engine(e) => MemError::Engine(e),
+        e => MemError::Invalid(e.to_string()),
+    }
+}
+
 fn uj<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T> {
     serde_json::from_slice(b).map_err(|e| MemError::Invalid(format!("stored record: {e}")))
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What [`Memory::feedback_report`] found out about a feedback call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackReport {
+    pub credited: usize,
+    /// The feedback of this pack had been applied by an earlier call: nothing changed now.
+    pub repeated: bool,
+    /// Refs given that are not items of the pack.
+    pub ignored: Vec<String>,
 }
 
 impl Memory {
@@ -346,9 +379,10 @@ impl Memory {
         tenant: &'a str,
         principal: &'a str,
         policy: &'a Policy,
+        teams: &'a [String],
         private_only: bool,
     ) -> crate::state::Result<crate::state::StateView<'a>> {
-        self.state.view(tenant, principal, policy, self.cfg.masker.as_deref(), private_only)
+        self.state.view(tenant, principal, policy, self.cfg.masker.as_deref(), teams, private_only)
     }
 
     pub fn embedder(&self) -> &Arc<dyn Embedder> {
@@ -361,10 +395,11 @@ impl Memory {
 
     pub fn open(cfg: Config) -> Result<Memory> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| MemError::Invalid(e.to_string()))?;
+        crate::format::open(&cfg.dir, cfg.allow_format_upgrade).map_err(MemError::Invalid)?;
         let vfs = OsVfs::arc();
         let d = cfg.dir.to_string_lossy().to_string();
         let node = cfg.cache_bytes.map(|n| oliviadb_core::node::Node::new(n, 1024, usize::MAX));
-        let opts = Options { sync: false, node: node.clone(), ..Options::default() };
+        let opts = Options { sync: false, node: node.clone(), ..Options::point_reads() };
         let durable = Db::open(vfs.clone(), &format!("{d}/durable"), opts.clone(), cfg.clock.clone())?;
         let session = Db::open(vfs.clone(), &format!("{d}/session"), opts.clone(), cfg.clock.clone())?;
         // With a shared cache the agent-state tree is opened here too, on the same node
@@ -390,6 +425,7 @@ impl Memory {
 
     fn open_inner(cfg: Config, durable: Db, session: Db, state: Option<Db>, check: bool) -> Result<Memory> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| MemError::Invalid(e.to_string()))?;
+        crate::format::open(&cfg.dir, cfg.allow_format_upgrade).map_err(MemError::Invalid)?;
         let d = cfg.dir.to_string_lossy().to_string();
         let mut keys = KeyStore::at(&cfg.key_dir, cfg.master_key)?;
         let mut skeys = KeyStore::at(&cfg.key_dir, cfg.master_key)?;
@@ -405,7 +441,9 @@ impl Memory {
         let newest = oliviadb_core::clock::millis_of(durable.last_ts().max(session.last_ts()));
         let cfg_budget = cfg.index_budget_bytes;
         let lead = newest.saturating_sub(cfg.clock.now_millis());
+        let durable_pub = durable.sync_pub();
         let m = Memory {
+            durable_pub,
             durable: RwLock::new({
                 let mut durable = durable;
                 durable.set_change_journal(Some(JOURNAL.to_vec()));
@@ -797,6 +835,7 @@ impl Memory {
     /// The vector of a recall query (an embedder that fails: unavailable, retry).
     fn query_vector(&self, q: &str) -> Result<Vec<f32>> {
         let e = &self.cfg.embedder;
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
         let v = e.try_embed_query(q).map_err(|x| MemError::Unavailable(format!("the embedder {}: {x}", e.model_id())))?;
         if v.len() != e.dims() {
             return Err(MemError::Unavailable(format!("the embedder {} returned a vector of {} dimensions, not {}", e.model_id(), v.len(), e.dims())));
@@ -925,7 +964,7 @@ impl Memory {
                         let decisions =
                             self.keys.open(&st.decisions, &st.episode.to_be_bytes()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
                         seen_hash = st.req.clone();
-                        Some(RememberResult { episode: st.episode, wts: st.wts, decisions, replayed: false })
+                        Some(RememberResult { episode: st.episode, wts: st.wts, decisions, replayed: false, flagged: false })
                     }
                 }
                 None => match sdb.get(k, u64::MAX)?.map(|v| uj::<RememberResult>(&v)).transpose()? {
@@ -1077,7 +1116,7 @@ impl Memory {
         // sent again after a failover replays instead of writing the episode twice
         // (docs/ha.md, "Outcome unknown"; REMEMBER's 504 is retryable for this).
         let durable_writes = !(batch.claims.is_empty() && batch.episodes.is_empty());
-        let mut res = RememberResult { episode: id, wts, decisions, replayed: false };
+        let mut res = RememberResult { episode: id, wts, decisions, replayed: false, flagged: self.cfg.guard.as_ref().is_some_and(|g| g.risk(&r.text) >= 0.5) };
         if durable_writes {
             let decisions = self.keys.seal(&keks, &serde_json::to_vec(&res.decisions).map_err(|e| MemError::Invalid(e.to_string()))?, &id.to_be_bytes())?;
             batch.step = Some((ikey.clone(), StepRec { episode: id, wts: res.wts, decisions, req: req_hash.clone() }));
@@ -1105,7 +1144,7 @@ impl Memory {
     /// Make every durable commit made so far durable: one caller syncs the log while the
     /// others wait for it (their commits are covered by the same sync).
     fn local_sync(&self) -> Result<()> {
-        self.group.wait(&self.durable).map_err(MemError::from)
+        self.group.wait_pub(&self.durable_pub, || crate::lockorder::write(&self.durable, crate::lockorder::DURABLE).sync_log()).map_err(MemError::from)
     }
 
     /// Make every durable commit so far durable here and, with replication, on the
@@ -1113,13 +1152,21 @@ impl Memory {
     /// the caller's commit, so a failure is [`MemError::Unconfirmed`]: the write is done
     /// here and may or may not survive (docs/ha.md, "Outcome unknown").
     fn durable_sync(&self) -> Result<()> {
-        let target = crate::lockorder::read(&self.durable, crate::lockorder::DURABLE).last_ts();
+        let target = self.durable_pub.appended();
         let unconfirmed = |reason: String| MemError::Unconfirmed { version: target, reason };
         self.local_sync().map_err(|e| unconfirmed(e.to_string()))?;
         if let Some(g) = &self.cfg.gate {
+            let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Replication);
             g.wait_replicated(target).map_err(unconfirmed)?;
         }
         Ok(())
+    }
+
+    /// The block sizes of the durable and the session tree (a test hook: stores read by key
+    /// use `oliviadb_core::db::POINT_READ_BLOCK_SIZE`).
+    #[doc(hidden)]
+    pub fn block_sizes(&self) -> [usize; 2] {
+        [self.durable.read().unwrap().options().block_size, self.session.read().unwrap().options().block_size]
     }
 
     /// Number of log syncs of the durable tree so far (group commit diagnostics).
@@ -1238,6 +1285,9 @@ impl Memory {
             (x, y) if x == y => return Ok(x),
             _ => {}
         }
+        // The directory records the feature before its first use, so a version that does not
+        // know it refuses the directory (crate::format).
+        crate::format::require(&self.cfg.dir, crate::format::MULTI_VALUED).map_err(MemError::Unavailable)?;
         let mut t = Txn::latest();
         t.put(&Self::nkey(tenant, &attr), b"many");
         t.commit(&mut crate::lockorder::write(&self.durable, crate::lockorder::DURABLE))?;
@@ -1551,6 +1601,7 @@ impl Memory {
             "meaning_search": embedder != crate::text::HASH_EMBEDDER_ID,
             "reranker": self.cfg.reranker.as_ref().map(|r| r.model_id().to_string()),
             "guard": self.cfg.guard.as_ref().map(|g| g.model_id().to_string()),
+            "masker": self.cfg.masker.as_ref().map(|m| m.masker_id().to_string()),
         })
     }
 
@@ -1760,7 +1811,7 @@ impl Memory {
         // (crate::lockorder). No commit that changes the index lands meanwhile (it holds the
         // index's write lock), so the call reads the latest state (spec memory-index.md,
         // "Reads and snapshots").
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &q.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &q.tenant };
         let idx = crate::lockorder::read(&self.idx, crate::lockorder::INDEX);
         let restricted: HashSet<String> = idx.restricted.iter().filter(|((t, _), u)| t == &q.tenant && **u > now).map(|((_, e), _)| e.clone()).collect();
         let row_ok =
@@ -1926,7 +1977,10 @@ impl Memory {
                 texts.push(show(*id));
             }
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let ce = rr.try_score(&q.query, &refs).map_err(|e| MemError::Unavailable(format!("the reranker {}: {e}", rr.model_id())))?;
+            let ce = {
+                let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Rerank);
+                rr.try_score(&q.query, &refs).map_err(|e| MemError::Unavailable(format!("the reranker {}: {e}", rr.model_id())))?
+            };
             if ce.len() != n {
                 return Err(MemError::Unavailable(format!("the reranker {} returned {} scores for {n} passages", rr.model_id(), ce.len())));
             }
@@ -2008,21 +2062,25 @@ impl Memory {
                 return vec![];
             }
             let apre = crate::rindex::active_prefix(&q.tenant, &n.entities[0], &n.attr);
-            let db = tr.d.guard();
-            let mut it = db.iter(u64::MAX);
-            let mut ids = vec![];
-            if it.seek(&apre).is_ok() {
-                while it.valid() && it.key().starts_with(&apre) {
-                    if let Some(id) = crate::rindex::last_id(it.key())
-                        && keep(id)
-                    {
-                        ids.push(id);
-                    }
-                    if it.next().is_err() {
-                        break;
+            // The durable tree's lock is held while the keys are read and no longer: `keep`
+            // and `get` read the trees themselves (a second read lock on the same tree is a
+            // breach of the lock order, crate::lockorder).
+            let mut cand = vec![];
+            {
+                let db = tr.d.guard();
+                let mut it = db.iter(u64::MAX);
+                if it.seek(&apre).is_ok() {
+                    while it.valid() && it.key().starts_with(&apre) {
+                        if let Some(id) = crate::rindex::last_id(it.key()) {
+                            cand.push(id);
+                        }
+                        if it.next().is_err() {
+                            break;
+                        }
                     }
                 }
             }
+            let mut ids: Vec<u64> = cand.into_iter().filter(|id| keep(*id)).collect();
             ids.sort_by_key(|i| (get(*i).map_or(0, |n| n.valid_from), *i));
             ids
         };
@@ -2091,6 +2149,7 @@ impl Memory {
                                 tokens: cost,
                                 score: *sc,
                                 channels: ranks.get(id).cloned().unwrap_or_default(),
+                                withheld: false,
                             });
                             continue;
                         }
@@ -2112,6 +2171,7 @@ impl Memory {
                             tokens: cost,
                             score: *sc,
                             channels: ranks.get(id).cloned().unwrap_or_default(),
+                            withheld: false,
                         });
                     } else if items.is_empty() {
                         // A worse item that happens to fit would answer another question:
@@ -2176,6 +2236,7 @@ impl Memory {
                             tokens: cost,
                             score: *sc,
                             channels: ranks.get(id).cloned().unwrap_or_default(),
+                            withheld: n.risk >= 0.5,
                         });
                     } else if items.is_empty() {
                         needs_budget = Some(cost);
@@ -2200,6 +2261,7 @@ impl Memory {
         for it in items {
             let v = match (it.kind.as_str(), if it.kind == "digest" { None } else { self.vector(&tr, &idx, it.node) }) {
                 ("digest", _) | (_, None) => {
+                    let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::Embed);
                     self.cfg.embedder.try_embed(&it.text).map_err(|e| MemError::Unavailable(format!("the embedder {}: {e}", self.cfg.embedder.model_id())))?
                 }
                 (_, Some(v)) => v,
@@ -2215,6 +2277,14 @@ impl Memory {
             it.r#ref = format!("m{}", it.node % 1_000_000);
         }
         kept.retain(|it| !already.contains(&it.r#ref));
+        // Text the guard flagged is not in the pack: those items go last, however they scored.
+        kept.sort_by_key(|it| it.withheld);
+        // An item's `tokens` is what its line adds to the prompt (`[ref] text`), not the budget
+        // reservation used while choosing (which adds a margin per line): the numbers a client
+        // sees add up to the pack's `tokens`, to rounding of each line.
+        for it in kept.iter_mut() {
+            it.tokens = tk.count(&format!("[{}] {}\n", it.r#ref, it.text));
+        }
         // Without an injection guard no episode text was checked: the pack says so above its
         // episodes, so that the reader does not take the text for vetted. The notice counts
         // in the budget: lowest-ranked items go until the pack fits again.
@@ -2385,7 +2455,7 @@ impl Memory {
         policy.validate().map_err(MemError::Invalid)?;
         let facts = self.entity_facts_with(v, entity, attr, history, alternatives)?;
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let tkey = self.keys.kek(&format!("k:{}", v.tenant), true)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         let mut out = vec![];
@@ -2408,7 +2478,7 @@ impl Memory {
         policy.validate().map_err(MemError::Invalid)?;
         let eps = self.episodes(v, principal, thread);
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let tkey = self.keys.kek(&format!("k:{}", v.tenant), true)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         Ok(eps
@@ -2441,7 +2511,7 @@ impl Memory {
         policy.validate().ok()?;
         let raw = self.expand(v, node)?;
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let n = self.node(&tr, &idx, node)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         if !n.entities.iter().all(|e| row_ok(&v.tenant, e))
@@ -2492,6 +2562,21 @@ impl Memory {
     /// changes nothing (a caller cannot raise an item's utility or a channel's weight by
     /// repeating the call).
     pub fn feedback_as(&self, tenant: &str, principal: Option<&str>, pack: u64, used_refs: &[String], answer: Option<&str>, outcome: Outcome) -> Result<usize> {
+        Ok(self.feedback_report(tenant, principal, pack, used_refs, answer, outcome)?.credited)
+    }
+
+    /// [`Memory::feedback_as`] with what the caller must know to read the count: whether this
+    /// pack's feedback had been applied before (then nothing changed and `credited` is the first
+    /// call's count) and which of `used_refs` are not items of the pack (they were ignored).
+    pub fn feedback_report(
+        &self,
+        tenant: &str,
+        principal: Option<&str>,
+        pack: u64,
+        used_refs: &[String],
+        answer: Option<&str>,
+        outcome: Outcome,
+    ) -> Result<FeedbackReport> {
         self.admit()?;
         let _one_at_a_time = self.feedback_lock.lock().unwrap();
         let r = self.feedback_inner(tenant, principal, pack, used_refs, answer, outcome);
@@ -2499,7 +2584,15 @@ impl Memory {
         r
     }
 
-    fn feedback_inner(&self, tenant: &str, principal: Option<&str>, pack: u64, used_refs: &[String], answer: Option<&str>, outcome: Outcome) -> Result<usize> {
+    fn feedback_inner(
+        &self,
+        tenant: &str,
+        principal: Option<&str>,
+        pack: u64,
+        used_refs: &[String],
+        answer: Option<&str>,
+        outcome: Outcome,
+    ) -> Result<FeedbackReport> {
         {
             let mut db = crate::lockorder::write(&self.session, crate::lockorder::SESSION);
             if let Err(e) = self.flush_packs(&mut db)
@@ -2517,10 +2610,11 @@ impl Memory {
         }
         let done = key(&[tenant.as_bytes(), b"F", &be(pack)]);
         if let Some(v) = crate::lockorder::read(&self.session, crate::lockorder::SESSION).get(&done, u64::MAX)? {
-            return Ok(serde_json::from_slice::<usize>(&v).unwrap_or(0));
+            return Ok(FeedbackReport { credited: serde_json::from_slice::<usize>(&v).unwrap_or(0), repeated: true, ignored: vec![] });
         }
         // Only refs of the pack are credited.
         let in_pack = |r: &String| rec.items.iter().any(|(x, _, _)| x == r);
+        let ignored: Vec<String> = used_refs.iter().filter(|r| !in_pack(r)).cloned().collect();
         let used_refs: Vec<String> = used_refs.iter().filter(|r| in_pack(r)).cloned().collect();
         let used_refs = &used_refs[..];
         let mut used: Vec<String> = used_refs.to_vec();
@@ -2584,7 +2678,7 @@ impl Memory {
         let mut t = Txn::latest();
         t.put(&key(&[tenant.as_bytes(), b"W"]), &j(&wv));
         t.commit(&mut crate::lockorder::write(&self.durable, crate::lockorder::DURABLE))?;
-        Ok(used.len())
+        Ok(FeedbackReport { credited: used.len(), repeated: false, ignored })
     }
 
     // ---- CONSOLIDATE ------------------------------------------------------------
@@ -2705,7 +2799,6 @@ impl Memory {
         let tenant = v.tenant.as_str();
         let allowed = |n: &Node| {
             n.kind == Kind::Episode
-                && !matches!(n.status, ClaimStatus::Retracted(_))
                 && (n.author == v.principal
                     || (curator
                         && match &n.visibility {
@@ -2720,6 +2813,11 @@ impl Memory {
             None => self.stored_node(&sdb, tenant, Durability::Session, episode)?.map(|n| (false, n)),
         };
         let (durable, n) = durable.filter(|(_, n)| allowed(n)).ok_or_else(missing)?;
+        // A second retraction (a client that retries after a timeout) is the same answer as
+        // the first: the episode is retracted, as asked.
+        if matches!(n.status, ClaimStatus::Retracted(_)) {
+            return Ok(n.recorded_ts);
+        }
         let (db, class): (&mut Db, Durability) = if durable { (&mut ddb, Durability::Durable) } else { (&mut sdb, Durability::Session) };
         let mut e: EpisodeRec = uj(&db.get(&n.key, u64::MAX)?.ok_or_else(missing)?)?;
         e.retracted = Some(reason.to_string());
@@ -2762,9 +2860,48 @@ impl Memory {
     /// hold the subject is restricted instead (hidden from agents) until the hold ends.
     pub fn erase_subject(&self, tenant: &str, entity: &str) -> Result<EraseReport> {
         self.admit()?;
+        let held = self.subject_held(tenant, entity);
         let r = self.erase_subject_inner(tenant, entity);
         self.durable_sync()?;
-        r
+        // Agent state about the subject (Mem0 memories of the `user_id`, documents with a
+        // `subject` field) goes with it, unless the subject is under legal hold. A subject
+        // that memory does not know may still have state documents.
+        let mut rep = match r {
+            Ok(rep) => rep,
+            Err(MemError::NotFound(_)) if !self.state.subject_items(tenant, entity).map_err(state_err)?.is_empty() => {
+                EraseReport { entity: entity.to_string(), ..Default::default() }
+            }
+            Err(e) => return Err(e),
+        };
+        if held {
+            rep.not_reached.push("agent-state documents about the subject were kept: the subject is under legal hold".into());
+        } else {
+            rep.state_items_deleted = self.state.erase_subject_items(tenant, entity).map_err(state_err)?;
+        }
+        rep.not_reached.extend(crate::model::ERASE_NOT_REACHED.iter().map(|s| s.to_string()));
+        Ok(rep)
+    }
+
+    /// Is the subject under legal hold now (erasure restricts instead of erasing)?
+    fn subject_held(&self, tenant: &str, entity: &str) -> bool {
+        let Ok(a) = self.alias(tenant, entity) else { return false };
+        let idx = self.reader();
+        let Some(eid) = idx.aliases.get(&(tenant.to_string(), a)).cloned() else { return false };
+        drop(idx);
+        let ddb = crate::lockorder::read(&self.durable, crate::lockorder::DURABLE);
+        let k = key(&[tenant.as_bytes(), b"E", eid.as_bytes()]);
+        ddb.get(&k, u64::MAX).ok().flatten().and_then(|v| uj::<EntityRec>(&v).ok()).is_some_and(|r| r.legal_hold.is_some())
+    }
+
+    /// Does the store hold anything about the subject: a memory entity, or agent-state
+    /// documents about it? Lets the first step of a two-person erasure refuse a subject
+    /// that is not there.
+    pub fn has_subject(&self, tenant: &str, entity: &str) -> Result<bool> {
+        let a = self.alias(tenant, entity)?;
+        if self.reader().aliases.contains_key(&(tenant.to_string(), a)) {
+            return Ok(true);
+        }
+        Ok(!self.state.subject_items(tenant, entity).map_err(state_err)?.is_empty())
     }
 
     fn erase_subject_inner(&self, tenant: &str, entity: &str) -> Result<EraseReport> {
@@ -2870,9 +3007,27 @@ impl Memory {
     /// their history, episodes about it.
     pub fn export_subject(&self, tenant: &str, entity: &str) -> Result<serde_json::Value> {
         let a = self.alias(tenant, entity)?;
+        // Agent state about the subject, of every principal: Mem0 memories of the `user_id`
+        // and documents with the subject in a `subject` field (see `StateStore::subject_items`).
+        let state: Vec<serde_json::Value> = self
+            .state
+            .subject_items(tenant, entity)
+            .map_err(state_err)?
+            .into_iter()
+            .map(|(scope, _, i)| {
+                serde_json::json!({"principal": if scope == crate::state::TENANT_SCOPE { serde_json::Value::Null } else { serde_json::json!(scope) },
+                    "visibility": i.visibility, "namespace": i.namespace, "key": i.key, "value": i.value, "created_ms": i.created_ms, "updated_ms": i.updated_ms})
+            })
+            .collect();
+        let not_reached = serde_json::json!(crate::model::ERASE_NOT_REACHED);
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant };
-        let eid = idx.aliases.get(&(tenant.to_string(), a)).cloned().ok_or_else(|| MemError::NotFound(format!("subject {entity}")))?;
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant };
+        let Some(eid) = idx.aliases.get(&(tenant.to_string(), a)).cloned() else {
+            if state.is_empty() {
+                return Err(MemError::NotFound(format!("subject {entity}")));
+            }
+            return Ok(serde_json::json!({"subject": entity, "id": null, "claims": [], "episodes": [], "agent_state": state, "not_reached": not_reached}));
+        };
         let mut claims = vec![];
         let mut episodes = vec![];
         let mut ids: Vec<u64> = self.mention_ids(&tr, &idx, &eid).to_vec();
@@ -2886,7 +3041,9 @@ impl Memory {
                 Kind::Episode => episodes.push(serde_json::json!({"id": id, "at": n.at_ms, "by": n.author, "text": *text})),
             }
         }
-        Ok(serde_json::json!({"subject": idx.names.get(&(tenant.to_string(), eid.clone())), "id": eid, "claims": claims, "episodes": episodes}))
+        Ok(
+            serde_json::json!({"subject": idx.names.get(&(tenant.to_string(), eid.clone())), "id": eid, "claims": claims, "episodes": episodes, "agent_state": state, "not_reached": not_reached}),
+        )
     }
 
     /// Rectification (GDPR art. 16): the subject's statement supersedes the claim.
@@ -2922,7 +3079,7 @@ impl Memory {
     pub fn entity_facts_with(&self, v: &Viewer, entity: &str, attr: Option<&str>, history: bool, alternatives: bool) -> Result<Vec<FactView>> {
         let a = self.alias(&v.tenant, entity)?;
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let Some(eid) = idx.aliases.get(&(v.tenant.clone(), a)).cloned() else { return Ok(vec![]) };
         let mut q = Self::viewer_query(v);
         q.alternatives = alternatives;
@@ -2993,7 +3150,7 @@ impl Memory {
     /// Names of the entities the viewer can see something about.
     pub fn entity_names(&self, v: &Viewer) -> Vec<String> {
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let q = Self::viewer_query(v);
         let now = self.now();
         let empty = HashSet::new();
@@ -3017,7 +3174,7 @@ impl Memory {
     /// `thread` is None).
     pub fn episodes(&self, v: &Viewer, principal: &str, thread: Option<&str>) -> Vec<EpisodeView> {
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let q = Self::viewer_query(v);
         let now = self.now();
         let empty = HashSet::new();
@@ -3056,7 +3213,7 @@ impl Memory {
     ) -> Result<OwnPage> {
         policy.validate().map_err(MemError::Invalid)?;
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let tkey = self.keys.kek(&format!("k:{}", v.tenant), true)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         let now = self.now();
@@ -3174,7 +3331,7 @@ impl Memory {
             }
         }
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let q = Self::viewer_query(v);
         let now = self.now();
         let empty = HashSet::new();
@@ -3209,7 +3366,7 @@ impl Memory {
     /// hides): the event then carries no detail. Personal-data masking replaces the value.
     pub fn node_desc_as(&self, v: &Viewer, policy: &Policy, user: &HashMap<String, String>, node: u64) -> Option<serde_json::Value> {
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let n = self.node(&tr, &idx, node)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         let restricted = idx.restricted.iter().any(|((t, e), u)| t == &v.tenant && *u > self.now() && n.entities.contains(e));
@@ -3270,7 +3427,7 @@ impl Memory {
     }
 
     /// Whether a write to the durable or the session tree failed (the tree is poisoned,
-    /// its node's writes frozen): why, for readiness probes. Answered at once from the
+    /// its node's writes frozen, or the state tree's): why, for readiness probes. Answered at once from the
     /// state the failing write left before it returned its error; a tree whose lock is
     /// held by a writer right now is not waited for (reported as not frozen).
     pub fn frozen(&self) -> Option<String> {
@@ -3282,6 +3439,8 @@ impl Memory {
         };
         let d = crate::lockorder::try_read(&self.durable, crate::lockorder::DURABLE).and_then(|db| f(&db));
         d.or_else(|| crate::lockorder::try_read(&self.session, crate::lockorder::SESSION).and_then(|db| f(&db)))
+            // The state tree holds the native aggregates: a freeze there stops their writes too.
+            .or_else(|| self.state.frozen().map(|f| format!("{} error: {}", f.kind.as_str(), f.detail)))
     }
 
     /// The change stream of agent memory for a viewer under a policy: claims and episodes
@@ -3304,7 +3463,7 @@ impl Memory {
             "now" => db.last_ts(),
             p => p.strip_prefix("mem_").and_then(|x| x.parse().ok()).ok_or_else(|| MemError::Invalid(format!("invalid change-stream position {p}")))?,
         };
-        let tr = Trees { d: Tree::Held(&db), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::Held(&db), s: Tree::session(&self.session), tenant: &v.tenant };
         let tkey = self.keys.kek(&format!("k:{}", v.tenant), true)?;
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |x| x.as_slice()), user);
         let now = self.now();
@@ -3413,7 +3572,7 @@ impl Memory {
     /// Text of a node, if visible to the tenant (navigation: expand a ref).
     pub fn expand(&self, v: &Viewer, node: u64) -> Option<String> {
         let idx = self.reader();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let n = self.node(&tr, &idx, node)?;
         let text = self.doc_text(&tr, &idx, node, &n);
         let allowed = n.tenant == v.tenant

@@ -65,6 +65,8 @@ pub struct Config {
     /// [`crate::rmlib`], or `OLVHASH1` for OliviaDB's own). A DBD whose module is in neither
     /// is refused when its database is first used.
     pub randomizers: Vec<(String, PathBuf)>,
+    /// The block cache of the stores, in bytes (`--cache-mb`); `None`: the engine's default.
+    pub cache_bytes: Option<usize>,
 }
 
 impl Config {
@@ -84,6 +86,7 @@ impl Config {
             local_allow: vec![],
             local_group: None,
             randomizers: vec![],
+            cache_bytes: None,
         }
     }
 }
@@ -123,9 +126,12 @@ impl Server {
 /// Open the system and listen; connections are served on threads of their own.
 pub fn start(cfg: &Config) -> Result<Server, String> {
     let t0 = Instant::now();
-    let mut sys =
-        System::open(cfg.vfs.clone().unwrap_or_else(OsVfs::arc), cfg.store.to_str().ok_or("store path not UTF-8")?, oliviadb_core::Options::default())
-            .map_err(|e| e.to_string())?;
+    let mut sys = System::open(
+        cfg.vfs.clone().unwrap_or_else(OsVfs::arc),
+        cfg.store.to_str().ok_or("store path not UTF-8")?,
+        oliviadb_dli::store_options(cfg.cache_bytes),
+    )
+    .map_err(|e| e.to_string())?;
     for (name, lib) in &cfg.randomizers {
         // OLVHASH1 names OliviaDB's own module (`--randomizer '*=OLVHASH1'`: the installation
         // accepts OliviaDB's order for every module it has not registered).
@@ -138,6 +144,8 @@ pub fn start(cfg: &Config) -> Result<Server, String> {
         staging: cfg.staging,
         audit: cfg.audit.clone(),
         abort_at: std::env::var("OLIVIADB_SERVE_ABORT").ok(),
+        record_prefetch_bytes: None,
+        pattern_bytes: None,
     };
     let engine = Engine::new(sys, opts)?;
     for (d, p) in &cfg.maps {

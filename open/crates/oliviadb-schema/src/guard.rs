@@ -45,11 +45,15 @@ pub struct Decision {
     /// A refusal because a call exceeds what the grant allows per call: the grant's text and
     /// the most nodes it grants (the `grant` and `limit` of the problem document).
     pub limit: Option<(String, u32)>,
+    /// A refusal of a transaction's records (`Guard::txn`): the scope that refused it
+    /// (`aggregate`, `cross` or `agent`) and the records (`Aggregate/key`) that crossed it, for
+    /// the `scope` and `records` of the problem document (issue 94).
+    pub txn: Option<(String, Vec<String>)>,
 }
 
 impl Decision {
     fn ok(reason: String) -> Decision {
-        Decision { allowed: true, observed: false, reason, fields: None, except: vec![], status: 200, limit: None }
+        Decision { allowed: true, observed: false, reason, fields: None, except: vec![], status: 200, limit: None, txn: None }
     }
 }
 
@@ -111,18 +115,22 @@ pub struct Guard {
     roots: Vec<(String, String)>,
     /// Calls in the current quota window: (window start, ms; count).
     window: Mutex<(u64, u64)>,
+    /// This guard applies a proposal under the author's `propose` grants (`applying`): a refusal
+    /// names `propose`, since a revoked `propose` grant is what it reports (issue 130).
+    applies: bool,
 }
 
 impl Guard {
     pub fn new(sc: &Schema, profile: Profile) -> Guard {
-        Guard { profile, roots: sc.aggregates.iter().map(|a| (a.name.clone(), a.root.name.clone())).collect(), window: Mutex::new((0, 0)) }
+        Guard { profile, roots: sc.aggregates.iter().map(|a| (a.name.clone(), a.root.name.clone())).collect(), window: Mutex::new((0, 0)), applies: false }
     }
 
     fn refuse(&self, status: u16, why: String) -> Decision {
+        let why = readable_paths(&why);
         if self.profile.observe {
-            Decision { allowed: true, observed: true, reason: why, fields: None, except: vec![], status: 200, limit: None }
+            Decision { allowed: true, observed: true, reason: why, fields: None, except: vec![], status: 200, limit: None, txn: None }
         } else {
-            Decision { allowed: false, observed: false, reason: why, fields: None, except: vec![], status, limit: None }
+            Decision { allowed: false, observed: false, reason: why, fields: None, except: vec![], status, limit: None, txn: None }
         }
     }
 
@@ -253,7 +261,7 @@ impl Guard {
             Access::Update { .. } => "update",
             Access::Delete => "delete",
         };
-        self.refuse(403, format!("profile {name} does not grant {}{what} {path}", if propose { "propose " } else { "" }))
+        self.refuse(403, format!("profile {name} does not grant {}{what} {path}", if propose || self.applies { "propose " } else { "" }))
     }
 
     /// The profile that applies this profile's proposals: its `propose` grants as direct
@@ -272,7 +280,7 @@ impl Guard {
                 g
             })
             .collect();
-        Guard { profile: p, roots: self.roots.clone(), window: Mutex::new((0, 0)) }
+        Guard { profile: p, roots: self.roots.clone(), window: Mutex::new((0, 0)), applies: true }
     }
 
     /// Whether this profile may list, inspect, approve and reject the proposals of the
@@ -321,28 +329,35 @@ impl Guard {
         let name = &self.profile.name;
         let Some(first) = records.first() else { return Decision::ok("transaction scope".into()) };
         let Some(other) = records.iter().find(|r| *r != first) else { return Decision::ok("transaction scope: one record".into()) };
+        let named = |rs: &[&(String, String)]| rs.iter().map(|r| format!("{}/{}", r.0, r.1)).collect::<Vec<_>>();
         if !self.profile.cross_aggregate {
-            return self.refuse(
+            let mut d = self.refuse(
                 403,
                 format!("profile {name}: one transaction writes {}/{} and {}/{}; its scope is one aggregate record", first.0, first.1, other.0, other.1),
             );
+            d.txn = Some(("aggregate".into(), named(&[first, other])));
+            return d;
         }
         if self.profile.kind == PrincipalKind::Agent {
-            return self.refuse(
+            let mut d = self.refuse(
                 403,
                 format!(
                     "profile {name}: one transaction writes {}/{} and {}/{}; an agent writes several records in one transaction only through propose",
                     first.0, first.1, other.0, other.1
                 ),
             );
+            d.txn = Some(("agent".into(), named(&[first, other])));
+            return d;
         }
         if !self.profile.txn_on.is_empty()
             && let Some(r) = records.iter().find(|r| !self.profile.txn_on.contains(&r.0))
         {
-            return self.refuse(
+            let mut d = self.refuse(
                 403,
                 format!("profile {name}: one transaction writes {}/{}, outside txn scope cross on ({})", r.0, r.1, self.profile.txn_on.join(", ")),
             );
+            d.txn = Some(("cross".into(), named(&[r])));
+            return d;
         }
         let max = self.profile.txn_max_records.unwrap_or(default_max);
         let count = records.iter().collect::<std::collections::BTreeSet<_>>().len();
@@ -352,7 +367,10 @@ impl Guard {
             } else {
                 format!("its bound is the server's default of {max} records (txn scope cross without max)")
             };
-            return self.refuse(413, format!("profile {name}: one transaction writes {count} records; {bound}"));
+            let mut d = self.refuse(413, format!("profile {name}: one transaction writes {count} records; {bound}"));
+            d.limit = Some(("txn scope cross".into(), max));
+            d.txn = Some(("cross".into(), vec![]));
+            return d;
         }
         Decision::ok(format!("transaction scope: {count} records"))
     }
@@ -398,5 +416,55 @@ impl Profiles {
 
     pub fn observing(&self) -> Vec<&str> {
         self.guards.iter().filter(|g| g.profile.observe).map(|g| g.profile.name.as_str()).collect()
+    }
+}
+
+/// The paths in a refusal's text as a request writes them. The checks name a node as
+/// `Customer/Customer=C9/Account=A` (a type and its key at every level, the form grants are
+/// matched in); a caller reads and sends `Customer/C9/Account/A`, and `**` is not
+/// percent-encoded twice (issue 130).
+pub fn readable_paths(why: &str) -> String {
+    why.split(' ')
+        .map(|tok| {
+            let end = tok.trim_end_matches([',', ';', ':', ')', '.']).len();
+            let (body, tail) = tok.split_at(end);
+            // Only the native aggregates' form (`Agg/Agg=key/...`: the root type repeats the
+            // aggregate); a DL/I path (`ORG/DEPT=D1`) is already a path as its callers write it.
+            let mut segs = body.split('/');
+            let native = matches!((segs.next(), segs.next().and_then(|x| x.split_once('='))), (Some(a), Some((t, _))) if a == t);
+            if !native {
+                return tok.to_string();
+            }
+            let mut out: Vec<String> = vec![];
+            for (i, seg) in body.split('/').enumerate() {
+                match seg.split_once('=') {
+                    Some((ty, key)) if i > 0 && !ty.is_empty() => {
+                        let key = unesc(key).unwrap_or_else(|| key.to_string());
+                        if i > 1 {
+                            out.push(ty.to_string());
+                        }
+                        out.push(key);
+                    }
+                    _ => out.push(seg.to_string()),
+                }
+            }
+            format!("{}{tail}", out.join("/"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod readable_tests {
+    use super::readable_paths;
+
+    /// The reason a proposal's hidden operation gives its author is the guard's text with the
+    /// path as a request writes it (issue 130): not `Customer/Customer=C9`.
+    #[test]
+    fn a_proposal_reason_names_the_path_as_requests_write_it() {
+        assert_eq!(
+            readable_paths("your profile does not grant get Customer/Customer=C9, so the values are not shown"),
+            "your profile does not grant get Customer/C9, so the values are not shown"
+        );
     }
 }

@@ -124,6 +124,9 @@ not apply here.
 | `0x20 CANCEL` | client → server | `stream: u32`: stops a request in flight or a change stream; answered with END on that stream |
 | `0x21 PING` / `0x22 PONG` | both | `data: lp`, echoed |
 | `0x30`-`0x3F` | both | DL/I programs through the server: DLI_SCHEDULE, DLI_SCHEDULED, DLI_CALL, DLI_RESULT, DLI_END, DLI_OUTCOME, DLI_DONE, DLI_LIBRARY, DLI_MEMBERS, DLI_LAYOUT, DLI_LAYOUT_NUMBER, DLI_CALL_AHEAD, DLI_RESULTS, DLI_SETTLE, DLI_WATCH, DLI_TAKE_BACK (`dli-programs.md`, section 3; draft); HELLO's option `dli_read_ahead` asks for GN/GNP read-ahead, READY's gives the most the server runs (`dli-programs.md` 3.6) |
+| `0x41`–`0x42` | client → server / server → client | DLI_CALL_GROUP / DLI_GROUP_RESULT, an ordered group of database calls; HELLO and READY option `dli_call_group=1` (`dli-programs.md` 3.7) |
+| `0x43`–`0x44` | client → server / server → client | DLI_CALL_GROUP_SYNC / DLI_GROUP_SYNC_RESULT, an ordered group closed by a commit point; option `dli_call_group=2` (`dli-programs.md` 3.7) |
+| `0x45`–`0x46` | client → server / server → client | DLI_CALL_READS / DLI_READS_RESULT, independent retrievals through distinct database PCBs in one request; option `dli_call_reads=1` (`dli-programs.md` 3.8) |
 
 Start-up runs HELLO → READY (or ERROR 400 for no common version), then AUTH → AUTH_OK (or
 ERROR 401). The client then sends REQUEST frames. A REQUEST before AUTH_OK gets ERROR 401. A
@@ -141,12 +144,16 @@ key for this (section 54.2.8). Here the stream id names the request.
 **Limits against slow and hostile clients** (all in the server configuration):
 
 * `handshake_timeout` (default 10 s): HELLO through AUTH_OK must finish within it; otherwise
-  ERROR (protocol error P11) and the connection closes.
+  ERROR (protocol error P11) and the connection closes. After authentication, a frame
+  that starts but does not finish within the same duration gets ERROR 408 and the
+  connection closes; later bytes do not extend that deadline.
 * `idle_timeout` (default 300 s): a connection with no frame in either direction for that
   long is closed. Clients send PING to keep a quiet connection open.
 * `max_connections` (default 1024 per listener) and `max_connections_per_address` (default
   256 from one client address, 0 for no limit of its own; `server-limits.md` 8): a connection
-  beyond either gets ERROR 503 right after READY and is closed.
+  beyond either gets a retryable ERROR 503 right after READY and is closed, if the
+  listener's one refusal slot is free. That slot is also available on TLS listeners; extra
+  sockets while it is occupied are closed before negotiation.
 * Authentication failures: after a failed AUTH the server waits before it answers, 100 ms
   doubling per further failure from the same address up to 5 s (the count drops after 10
   minutes without a failure), and closes the connection after the third failure on it.
@@ -156,9 +163,12 @@ key for this (section 54.2.8). Here the stream id names the request.
   the connection closes without reading the body.
 
 **Flow control**: the server limits the requests in flight per connection (`max_streams`,
-default 1024, sent in READY). One more is answered with ERROR 429. A slow reader stops the
-server's writes through TCP back-pressure, so a stream that is not read holds only its
-socket buffer.
+default 1024, sent in READY). Clients should cap outstanding requests at that value. One
+more is answered with ERROR 429 (`P09`, `retryable: true`). Native REQUESTs that need a
+blocking worker, including change-stream polls, share the HTTP blocking pool
+(`server-limits.md` 8). If no worker is available within `blocking_wait_ms`, the server
+ends the request or poll with ERROR 503 (`busy`, `retryable: true`) without running that
+work. A change-stream client can resume at the last position it received.
 
 ## 4. Requests: the HTTP routes, one to one
 
@@ -171,11 +181,11 @@ byte for byte.
 
 | route | HTTP twin | answer |
 |---|---|---|
-| `0x01 GET` | `GET /v1/aggregates/{path}` (a node; `tree=true`, `each=N`, `as_of`; a listing: `limit`, `after`, `prefix`, `to`) | ROWS |
-| `0x02 LOOKUP` | `GET /v1/lookup/{index}` (`key`, `limit`) | ROWS (section 6.1) |
+| `0x01 GET` | `GET /v1/aggregates/{path}` (a node; `tree=true`, `each=N`, `as_of`; a listing: `limit`, `after`, `prefix`, `to`, `where`; `count`, `aggregate`: JSON, sections 4.6 and 4.7) | ROWS |
+| `0x02 LOOKUP` | `GET /v1/lookup/{index}` (`key`, `from`, `to`, `prefix`, `after`, `limit`; `count`: JSON, section 4.5) | ROWS (section 6.1) |
 | `0x03 SEARCH` | `POST /v1/search/{aggregate}` | ROWS (section 6.1) |
 | `0x04 TXN` | `POST /v1/txn` | JSON (the commit's version and results) |
-| `0x05 WRITE` | `POST`/`PATCH`/`DELETE /v1/aggregates/{path}` (`params` `method`) | JSON |
+| `0x05 WRITE` | `POST`/`PUT`/`PATCH`/`DELETE /v1/aggregates/{path}` (`params` `method`) | JSON |
 | `0x07 DLI` | `GET /v1/dli/{path}` (DL/I databases, read only: a segment; `tree=true`; a listing: `limit`, `after`; section 6.4) | ROWS |
 | `0x08 PROPOSAL` | `/v1/proposals[/{id}[/approve|reject|withdraw]]`: `path` is what follows `/v1/proposals` (empty, `{id}` or `{id}/action`), `params` `method` (`GET` default, or `POST`) and the listing's `status`, `limit`, `after` (`spec/schema.md` 6.3) | JSON |
 | `0x06 CHANGES` | `GET /v1/changes` (`path`: the paths, separated by spaces, which paths never contain unencoded; `from`; `limit`), as with `text/event-stream` | CHANGE frames until CANCEL, then END; each CHANGE body is one record in binary form (section 6.2), its descriptors sent on the stream before it |
@@ -186,6 +196,19 @@ byte for byte.
 | `0x0D ADMIN_STATS` | `GET /v1/admin/stats` (empty `path`; section 4.2) | JSON |
 | `0x0E ADMIN_CHECK` | `GET /v1/admin/check` (empty `path`; section 4.2) | JSON |
 | `0x0F MEMORY_INDEX_PURGE` | `POST /v1/admin/memory/index/purge` (empty `path`; section 4.2) | JSON |
+| `0x11 SWARM` | `POST /v1/swarm/{claim|heartbeat|release}` (`path` is the action; section 4.3) | JSON |
+| `0x12 BATCH_GET` | `POST /v1/aggregates:batchGet` (empty `path`; section 4.4) | JSON |
+| `0x13 ADMIN_REORG` | `/v1/admin/reorg` (empty `path`; `params` `method`: `GET` default or `POST`; optional `id` on GET) | JSON |
+| `0x14 ADMIN_BULK` | `export` or `load` as `path`; `params` `method` (`GET`, or `POST` for `load`) and the HTTP parameters of `/v1/admin/bulk/{export,load}`; body is the JSON batch of a `POST` | JSON |
+
+**An answer to a write that does not fit a frame.** A TXN or WRITE whose success answer is
+longer than `max_frame` is not an error: the transaction has committed, and ERROR 413 would
+say "nothing happened" and invite a retry that applies the write twice. The server answers
+200 with the same document where `results` is `[]` and `results_omitted` is `true`; the
+`version` is the commit's. If even that does not fit, the answer is only
+`{"version": ..., "results_omitted": true}`. A client that needs the per-operation results
+reads the data back (GET). The 413 for an answer applies to reads only, which change
+nothing.
 
 GET, LOOKUP, SEARCH and DLI have a binary row form, and CHANGES has CHANGE frames. VECTOR_SEARCH,
 TXN and WRITE use the HTTP JSON result. Write bodies are HTTP JSON too. A later version may send field values
@@ -207,11 +230,14 @@ index. `params` must be empty. `body` is a UTF-8 JSON object:
 | `wait_ms` | maximum wait for index readiness, default 2000 with `min_version`, 0 otherwise; 0 polls once |
 | `rerank` | boolean, default false; requires query text and a configured reranker |
 | `exact` | boolean, default false; true requests the exact scan |
-| `ef_search` | optional search breadth for approximate graph traversal, 1–4096; cannot be combined with `exact: true` |
+| `ef_search` | optional fixed search breadth for approximate graph traversal, 1–4096; cannot be combined with `exact: true`. Without it the server widens the breadth until the nearest results stop changing (and, with a filter, until enough candidates pass it) |
 
 The result is a JSON frame even on a connection using ROWS for other reads:
 `{"results":[...],"version":...,"applied_through":...,"tokens":...,"search_method":...}`.
-`search_method` is `"hnsw"` if the result used graph candidates or `"exact"` if it used a scan. A result is a
+`search_method` is `"hnsw"` if the result used graph candidates or `"exact"` if it used a scan.
+`"complete":false` is added when a filter kept fewer than `limit` of the graph's candidates, however
+wide the server searched, and the tenant is too large for the exact fallback scan (the server's
+`OLIVIADB_VECTOR_FALLBACK_ROWS`): the matches found are returned and `exact: true` scans for the rest. A result is a
 native node (`path`, `type`, `key`, `fields`, `layout`) plus `distance`. Versions follow
 the native JSON version convention: a decimal string above the exact JSON integer
 range. `version` identifies the snapshot for rights, filtering and the returned records;
@@ -258,12 +284,139 @@ the HTTP route takes (an empty body is `{}`).
 | `ADMIN_STATS` | `admin` | `{frozen, trees: [{tree, ...}], ...}` |
 | `ADMIN_CHECK` | `admin` | `{result, exit_code, listing_indexes, ...}` |
 | `MEMORY_INDEX_PURGE` | `admin` | body `{}`; answers `{purged: true, ...}` |
+| `ADMIN_REORG` | `admin` | POST queues a rewrite (202); GET reads its report (200). See [Operational utilities](operational-utilities.md#online-reorganization). |
 
 The answer is one JSON frame, or ERROR with the HTTP problem document (status in the
 frame, `status` in the document). Aggregate erasure and index purge run at once, as on
 HTTP; they are not the memory subject erasure that a second administrator confirms. A JSON
-answer longer than `max_frame` is ERROR 413 (`frame-too-large`); the client reads that
-answer over HTTP or raises `max_frame`.
+answer to a read longer than `max_frame` is ERROR 413 (`frame-too-large`); the client reads
+that answer over HTTP or raises `max_frame`. For a write see section 4 ("An answer to a
+write that does not fit a frame").
+
+### 4.5 Index ranges and counts
+
+`GET /v1/lookup/{index}` (the LOOKUP route) takes, besides `key` and `limit`, parameters that bound
+a range of the index's entries, which are ordered by the index's parts (an entry of a
+non-unique index ends with the indexed node's key, so equal parts keep the nodes' order).
+`key` is the first parts, each equal (as before); the others bound the parts after those of
+`key`. Parts are separated by commas and percent-encoded, as in `key`; a number of parts
+shorter than the rest of the index bounds the leading ones.
+
+| parameter | meaning |
+|---|---|
+| `from` | the entries whose parts after `key`'s sort at or after these (inclusive) |
+| `to` | the entries whose parts after `key`'s sort at or before these; given fewer parts than the index has left, every entry whose leading parts equal them is included (inclusive) |
+| `prefix` | instead of `from` and `to`: the first part after `key`'s is an **ascending string** that starts with this text (`entries with ref starting with "T:"`); 422 for another part type or a descending string |
+| `after` | the `next` of an earlier answer: the entries behind it, within the same range |
+| `limit` | at most this many results, 1 to 1000 (default 100) |
+
+`from`, `to` and `prefix` name at most as many parts as the index has after `key`'s (422
+otherwise), and `prefix` is not combined with `from` or `to`. The server examines at most 10 000
+entries for one request, skipping those the caller's profile hides (a rows rule, an
+ancestor the caller cannot see). When `limit` hits are found, or the 10 000 are spent, the
+answer has `next`, an opaque text to pass as `after`; the last answer of a range has none. A
+request never silently stops short: a range is read to its end by following `next`. A
+`next` is bound to the range it came from (422 for an `after` outside it).
+
+**`count=true`** answers one JSON object `{"index", "count", "scanned", "next", "version"}`
+instead of the results: `limit` is the number of entries examined (1 to 1000, default 100), `count`
+those among them the caller may see, `scanned` how many were examined, `next` as above (null at
+the end of the range). The count of a longer range is the sum over its pages, which a
+client reads at one `as_of` version. A count is a JSON answer on the native protocol too (the
+request is the same, the answer is JSON, not ROWS). The caller needs the `lookup` grant, as for the
+results.
+
+### 4.6 Filters and counts over a listing
+
+A listing (`GET /v1/aggregates/{path}` ending with a type) takes two more parameters.
+
+**`where`** is a JSON object, percent-encoded as a query parameter: each member is a field of
+the listed type and either a value (equal) or an object of `eq`, `ne`, `gt`, `ge`, `lt`, `le` with
+values; every condition must hold (a range is `{"amount": {"ge": "1.00", "lt": "5.00"}}`). Values
+are compared as `check` of a transaction compares them (`docs/network-api.md`): numbers,
+decimals, strings, dates and timestamps by order, everything else by equality only (422
+for an order). The conditions are on the node as stored (a field the writer's layout lacked has the
+layout's default), and a node without a value of the field does not match.
+
+* **What is bounded.** With `where`, `limit` (1 to 1000, within the grant's limit, default 100)
+  is the number of nodes **examined**, in key order from `after`, not the number returned. The
+  answer holds the matches among them and `next`, the key of the last node examined when the
+  page was full (even if none matched) and null at the end of the listing. A filter is a
+  page of the listing, never a search of all of it, so its cost is that of the listing page
+  (`profile check` shows the plan `key_range_filter`, `limit` nodes visited).
+  Nothing is cut silently: the matches of a longer listing are the union over the pages
+  followed by `next`.
+* **What a filter may name.** Only a field the caller's profile shows as it is stored. A
+  field that a mask replaces, or that the grant leaves out (`fields(...)`, `except`), is 403
+  (`refused by access profile`): the matches would tell the value. A field the type lacks is
+  422 with the member `field`. Rows rules apply first: a node the profile hides is neither
+  returned nor counted, and an ancestor the caller cannot see makes the listing 404 as without
+  a filter.
+* **`where` is the listing's only filter**: not with `tree=true` or on a node (422).
+
+**`count=true`** answers `{"count", "scanned", "next", "version"}` instead of nodes: of the
+`limit` nodes examined (with `where`, those matching it; without, those the caller may see),
+`count` is how many; `next` as above. The grants of the listing apply as to the list itself
+(`limit` within the grant). The total of a longer listing is the sum over the pages, read at
+one `as_of` version by a client; the version is the answer's `version`. A count is a JSON
+answer on the native protocol (section 4.5).
+
+The same parameters are the arguments of the MCP tools `aggregate_read` (`where` as an object,
+`count`) and `aggregate_lookup` (`from`, `to`, `prefix`, `after`, `count`).
+
+### 4.7 Aggregates of a field over a listing
+
+A listing takes one more parameter, **`aggregate=OP:FIELD`**, with `OP` one of `sum`, `min`, `max`
+and `FIELD` a field of the listed type. It is a bounded read like `count`: the `limit` nodes
+examined from `after` (with `prefix`, `to` and `where` as for the listing), the grants of the
+listing apply to it as to the list itself, and the answer is JSON on the native protocol too
+(section 4.5):
+
+```json
+{"count": 9, "scanned": 10, "next": null, "version": "...",
+ "aggregate": {"op": "sum", "field": "amount", "value": "3.25", "values": 9}}
+```
+
+`count` is the number of nodes the aggregate was taken over (the caller may see them and they match
+`where`); `values` is how many of them have a value of the field (an optional field may have none).
+
+* **Null and empty.** A node without a value of the field is ignored, and the aggregate of no value
+  (an empty range, nothing matching, every value absent) is `"value": null` with `"values": 0`, as
+  PostgreSQL's `sum`, `min` and `max` ignore null inputs and are null for no input rows (PostgreSQL
+  documentation, "Aggregate Functions", `sum`, `min`, `max`).
+* **Types.** `sum` is for integer and decimal fields; its `value` is **text**: the exact sum as
+  integer text, or as decimal text at the field's scale (`"3.25"` for decimal(9,2); an integer
+  sum can exceed what a 64-bit number holds, so it is never a JSON number). It is exact, like
+  PostgreSQL's `sum` of `numeric` (the same documentation page). A float field has no `sum`:
+  its sum would depend on the order of the additions (422, the member `field`). `min` and `max` are
+  for integer, decimal, float, string, text, date and timestamp fields, ordered as `where` orders them
+  (4.6); `value` is the field's own value, as a read shows it (a decimal as text with its scale, an
+  integer or a float as a number, a date as text). Booleans, enums, bytes and references have no
+  order (422).
+* **Overflow.** A decimal or integer sum is held in 38 digits (a signed 128-bit integer). A sum that
+  does not fit is 422 `aggregate overflow` and no value: it never wraps. Ask for a smaller range
+  (`limit`, `after`, `to`). The sum of the pages is exact in the client's own decimal type; a
+  client that has none refuses a total that does not fit rather than round it.
+* **Several pages.** One request is one page. The aggregate of a longer listing is the sum of the
+  pages' sums, the minimum of their minimums or the maximum of their maximums, read at one `as_of`
+  version by a client, following `next` (pages with `"value": null` add nothing).
+* **What may be aggregated.** Only a field the caller's profile shows as it is stored: a field a mask
+  replaces, or that the grant leaves out (`fields(...)`, `except`), is 403 (`refused by access
+  profile`), as in `where`: the aggregate of one node is its value, and a minimum or a sum over a
+  range narrows it. A field the type lacks is 422 with the member `field`. Rows rules apply first:
+  a node the profile hides is in no aggregate. With `where`, the conditions are on fields the
+  profile shows (4.6).
+* `aggregate` is not with `tree=true` or on a node (422). It may be given with `count=true`; the
+  answer is the same.
+
+The plan of an aggregate is the listing page (`profile check` shows `key_range_aggregate`, `limit`
+nodes visited): no node beyond the page is read.
+
+The same parameter is an argument of the MCP tool `aggregate_read`.
+
+Not provided: sorting by anything but the key (an index gives another order), aggregates over an
+index range, `avg`, grouping, and a count or an aggregate of more than one page in one request. Each
+is open (`sdk-dsl.md` 7).
 
 ## 5. Type descriptors
 
@@ -294,6 +447,11 @@ descriptor = id:varint
                                                                   ; (their place in the current
                                                                   ; layout), and their default
              children: varint count, (type_code:u16, name:str)*   ; the child types, by code
+             presence: varint count, (field:varint, offset:varint, bit:u8)*
+                                                                  ; optional fields (schema.md 4.1,
+                                                                  ; "Presence bytes"); the section may
+                                                                  ; be left out of a descriptor that
+                                                                  ; has none
 keypart    = name:str  type:str  descending:u8  collation:str     ; path-keys.md format 2
 field      = number:varint  name:str  type:str  place:u8  offset:varint  length:varint  scale:u8
              shown:u8                                             ; 0 hidden, 1 shown, 2 masked
@@ -313,6 +471,19 @@ and `ref` the empty tail entry (one zero byte). A masked field's default is the 
 in UTF-8, the text JSON shows. A hidden field's default is empty. A reader shows these values
 for every node the descriptor describes, as the JSON answer does.
 
+**Optional fields.** `presence` lists the layout's optional fields: the field's number, the
+offset of its presence byte in the fixed area, and the bit in that byte (0 least significant;
+set: the field has a value). A field that is listed and whose bit is clear is absent: a client
+shows it as `null`, whatever its slot holds. A descriptor of a layout without optional fields
+ends after `children`, as before (a decoder that finds the end of the descriptor's frame
+there has no presence section). A client that does not know the section reads an absent field
+as its type's default, because the slot and the empty tail entry hold the default
+(`schema.md` 4.1); nothing before it moves. A `defaults` entry of an optional field has the
+empty value when `shown` is 1: the field is absent in nodes of the writer's layout (a field
+added as optional). Absent fields are masked as present ones are (`shown` 2 gives the masked
+text), and a hidden field's presence bit is cleared in the rows, as its bytes are zeroed
+(section 7).
+
 Size: about 60 bytes plus 25 per field. The bench schema's three types are under 400 bytes,
 sent once per connection.
 
@@ -327,7 +498,13 @@ flags   : bit 0 version present (reads: the snapshot's version)
           its next page when it ends, and frames before it are sent as they fill
           bit 2 base present, in the result's first frame only: the canonical path text of the
           depth-0 nodes' parent (empty for roots), as JSON's `path` writes it
-cuts    = varint count, (listing:str, next:str)*       ; a tree read with `each`, last frame
+          bit 3 async state present, bit 4 tokens present, bit 5 cuts present: the result's
+          last frame only (the fields below); a client that does not read a bit whose field
+          is present cannot find where the nodes start (protocol error P13 or a short frame)
+head    = flags:u8  [version:u64]  [next:str]  [base:str]
+          [applied_through:u64 pending:u8]  [tokens:u64]  [cuts]   ; in this order; a field is
+                                                                   ; there when its flag is set
+cuts    = varint count, (listing:str, next:str)*       ; a tree read that cut a listing, last frame
 node    = desc:varint  depth:varint  key:lp  value:lp  nflags:u8  [lists]  [masks]
 nflags  : bit 0 lists present, bit 1 masks present, bit 2 parent present, bit 3 score present,
           bit 4 hit present
@@ -339,13 +516,18 @@ score   = u32        ; the bits of an IEEE 754 binary32, big-endian (SEARCH; the
 hit     = str        ; LOOKUP: the path of the indexed node, when it is not this node
 ```
 
-* **cuts**: the last frame's flags have bit 5 set when a tree read with `each` cut a listing,
-  and then `cuts` follows the other fields of the last frame (after `tokens`). Each entry is
-  the canonical path of a listing that `each` cut (`Customer/C9/Note`) and the `next` that
-  continues it, which is what the HTTP answer's `next` member of the tree node maps (the
-  `next` a plain listing gives after the same last child; pass it as `after`). A listing
-  that ends exactly at `each` children is not cut and has no entry; without a cut the bit is
-  clear. A client builds the node's `next` member from the entries.
+* **cuts**: the last frame's flags have bit 5 set when a tree read cut a listing, and then
+  `cuts` follows the other fields of the last frame (after `tokens`). A listing is cut by
+  `each` (it has more than `each` children) or by the limit of a tree, 1000 nodes in all
+ : the tree then stops there, and every listing it did not finish is
+  cut, in the children it still had to show. Each entry is the canonical path of a cut
+  listing (`Customer/C9/Note`) and the `next` that continues it, which is what the HTTP
+  answer's `next` member of the tree node maps (the `next` a plain listing gives after the
+  same last child; pass it as `after`). The `next` is the empty text for a listing the limit
+  stopped before its first child: list it from its start (an empty `after` is no `after`).
+  A listing that ends exactly at `each` children, or at the limit, is not cut and has no
+  entry; without a cut the bit is clear. A client builds the node's `next` member from the
+  entries.
 * **depth** is 0 for the request's node, or for each node of a listing, and the parent's depth
   plus 1 below it. Nodes come in key order, which is pre-order (`path-keys.md`, "Order"), so a
   node's parent is the nearest earlier node with depth one less. Paths are not repeated. The
@@ -370,6 +552,61 @@ and no text. Estimated size for the dossier above:
 204 nodes × (a component of about 16 bytes, 65 bytes of data, 5 of framing) ≈ 17.5 KB,
 against 65.9 KB of JSON and 28.5 to 29.3 KB of PostgreSQL DataRow text.
 
+
+### 4.3 Swarm task claims
+
+`SWARM` is the HTTP route `POST /v1/swarm/{action}` with the action as `path`: `claim`,
+`heartbeat` or `release` (another `path` is P04). `params` must be empty and `body` is the
+JSON object of the MCP tool of the same name (`swarm_claim`, `swarm_heartbeat`,
+`swarm_release`): `task`; `epoch` for heartbeat and release; `lease_ms`; `visibility`
+(`team`, the default, or `tenant`) and `team` (which of the caller's teams, when it has several).
+It needs the `memory` profile, and the answer, the audit record and the refusals are the HTTP
+route's. A claim is visible to the claimant's team, or to the whole tenant only when
+`visibility` is `tenant`; the same task name in another scope is another claim. Byte `0x10`
+is a core extension (`PROFILE_HOT`) and is not assigned here.
+
+### 4.4 Batch get
+
+`BATCH_GET` is the HTTP route `POST /v1/aggregates:batchGet`: several nodes of native aggregates
+read in **one snapshot**, for the case that a page of records each name another record (the
+`ref` fields of a listing) and one request per target would cost one round trip each. `path`
+and `params` must be empty (another `path` is P04). `body` is a UTF-8 JSON object:
+
+| member | meaning |
+|---|---|
+| `paths` | required: 1 to 100 node paths, the path of a single read (`Customer/C-1`, `Customer/C-1/Account/A-1`); a listing path is an error of its item (422). With `tree`, 1 to 10 |
+| `tree` | boolean, default false: each node with its subtree as `GET /v1/aggregates/{path}?tree=true` answers it |
+| `each` | with `tree` only: at most this many children in each listing, as the single read's `each` |
+| `as_of` | a version (a number, or a decimal string above 2^53 - 1): every path is read at that version. Without it, at the newest version the node serves |
+
+Any other member, an empty or longer `paths`, or a `paths` that is not an array of strings, is 422
+for the whole call. The answer is the JSON object
+
+```
+{"version": V, "results": [ {"path": P, "status": 200, "node": N}
+                           | {"path": P, "status": S, "error": PROBLEM}, ... ]}
+```
+
+with one item per path, **in the order asked** (a path asked twice is answered twice). `V` is the
+version of the snapshot, the same for every item; no write that committed after it shows in any
+item, and no item shows a version of a node older than another item's. A `node` is the object the
+single read `GET /v1/aggregates/{path}` answers (with `tree`, the tree). A path that cannot be read
+fails **alone**: its `status` is the status the single read would answer (403 not granted or a
+read as of a time the profile does not allow, 404 missing or hidden by a row rule or an erased
+subject, 422 invalid, 429 over the quota) and `error` the problem document of that answer
+(`application/problem+json` members, including `retryable`); the other items are answered. The
+rights of the caller's profile, its row rules, masks, `pii masked` and token rules apply to each
+path as to a single read, so a batch shows nothing a single read would not. Every path counts as
+one call against the profile's `quota`. The route needs the `read` profile (scope
+`oliviadb.read`) and writes nothing, so a client may send it again after any failure. An answer
+that did not arrive is repeated, not resolved. The MCP tool of the same name is
+`aggregate_batch_get` (arguments: the members above), and its result is this answer.
+
+Loading what a listing's `ref` fields point to takes two calls and the listing's own `version`:
+the listing, then a batch of the distinct targets with that version as `as_of` where the profile
+allows it, or without it where it does not (the two reads are then at two versions, and the
+second may show a newer target than the page).
+
 ### 6.1 Lookups and searches
 
 **LOOKUP** answers ROWS with one entry per record, in the HTTP answer's order. An entry is the
@@ -382,6 +619,7 @@ entry   = node | 0x00 record:str hit:str        ; descriptor id 0: no node, the 
                                                  ; path and the indexed node's
 ```
 
+The last frame's `next` (section 4.5) continues a range the limit or the scan bound stopped.
 The last frame's flags may also have bit 3, `async`, set: the index is asynchronous, and
 `applied_through:u64 pending:u8` follow `base`. These are the HTTP answer's
 `applied_through` and `pending`.
@@ -515,7 +753,9 @@ The rows are those of section 6, with these differences.
   on the type. The bytes are copied as stored.
 * **Field grants** (`fields(...)`, `except`): the descriptor marks those fields `hidden`. In the
   server's copy of the value, a hidden fixed field's bytes are zeros and a hidden tail field
-  has length 0. A hidden field's stored bytes never leave the server.
+  has length 0. A hidden field's stored bytes never leave the server. The presence bit of a
+  hidden or masked optional field is cleared in the copy (it would tell whether the field has a
+  value), and the descriptor's `shown` decides what a client shows.
 * **Masks** (`mask ... redact | token | partial(n) | partial(n, fixed)`, `pii masked`): the masked text is a string
   that may not fit the field's type or width, so it travels in the node's `masks`. The field's
   bytes in the copy are zeros, as for a hidden field, and the descriptor marks it `masked`.

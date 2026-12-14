@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Release smoke (0.5.0, #113, #119): Spring Data @Version conflict, save-insert
+     DuplicateKeyException and @ServiceConnection with the published starter and
+     oliviadb-testcontainers from Maven Central. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>4.2.0</version>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>springdata-smoke</artifactId>
+  <version>1.0</version>
+  <properties>
+    <java.version>21</java.version>
+    <oliviadb.version>0.5.0</oliviadb.version>
+    <oliviadb.image>ghcr.io/oliviadb/oliviadb:0.5.0</oliviadb.image>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>com.olivia-db</groupId>
+      <artifactId>oliviadb-spring-boot-starter</artifactId>
+      <version>${oliviadb.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.olivia-db</groupId>
+      <artifactId>spring-data-oliviadb</artifactId>
+      <version>${oliviadb.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.olivia-db</groupId>
+      <artifactId>oliviadb-testcontainers</artifactId>
+      <version>${oliviadb.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-testcontainers</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <oliviadb.image>${oliviadb.image}</oliviadb.image>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

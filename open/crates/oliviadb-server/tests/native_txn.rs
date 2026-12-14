@@ -87,3 +87,36 @@ fn a_bound_name_is_checked_before_anything_is_done() {
     // Nothing of those was done.
     assert_eq!(t.ok("GET", "/v1/aggregates/Account/A1", Value::Null)["fields"]["next_seq"], 0);
 }
+
+#[test]
+fn a_bound_name_is_a_key_part_of_a_composite_key() {
+    // Issue 131: docs/network-api.md gives `child Txn [posted: timestamp desc, seq: int32]` as the
+    // key a per-record sequence goes with; `$s` after the comma is the second key part.
+    let schema = r#"schema ledger version 1
+aggregate Account {
+  key id: string(4)
+  1 next_seq: int64
+  child Txn [posted: timestamp desc, seq: int64] unique {
+    1 amount: decimal(9,2)
+  }
+}
+profile teller for service "svc" {
+  get Account/{id}
+  get Account/{id}/Txn/{posted}
+  insert Account
+  update Account/{id} fields(next_seq)
+  insert Account/{id}/Txn
+}
+"#;
+    let t = T::with_schema("composite", schema);
+    t.ok("POST", "/v1/aggregates/Account/A1", json!({"fields": {"next_seq": 0}}));
+    let r = t
+        .txn(json!([
+            {"op": "update", "path": "Account/A1", "add": {"next_seq": 1}, "as": "s"},
+            {"op": "insert", "path": "Account/A1/Txn/2026-01-02T03:04:05Z,$s", "fields": {"amount": "1.00"}},
+        ]))
+        .unwrap_or_else(|e| panic!("{} {}", e.status, e.detail));
+    let path = r["results"][1]["path"].as_str().unwrap();
+    assert!(path.starts_with("Account/A1/Txn/2026-01-02T03:04:05") && path.ends_with(",1"), "{path}");
+    assert_eq!(t.ok("GET", &format!("/v1/aggregates/{path}"), Value::Null)["fields"]["amount"], "1.00");
+}

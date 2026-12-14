@@ -115,15 +115,25 @@ fn decode_payload(p: &[u8]) -> Result<Record> {
 /// ([`crate::frame`]), so its size, real or claimed by a damaged header, is never an
 /// allocation.
 pub fn read_all(f: &dyn VFile) -> Result<(Vec<Record>, u64)> {
+    let mut out = vec![];
+    let pos = visit(f, |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok((out, pos))
+}
+
+/// Visit records without buffering the file. Returns the length of the valid prefix;
+/// an immutable archive must require this to equal the entire file length.
+pub fn visit(f: &dyn VFile, mut record: impl FnMut(Record) -> Result<()>) -> Result<u64> {
     let frames = Frames::new(f, 9)?;
     let len = frames.len();
-    let mut out = vec![];
     let mut pos = 0u64;
     while pos < len {
         let rec = frames.payload_at(pos)?.and_then(|p| decode_payload(&p).ok().map(|r| (r, p.len() as u64)));
         match rec {
             Some((r, n)) => {
-                out.push(r);
+                record(r)?;
                 pos += 8 + n;
             }
             None => {
@@ -136,7 +146,153 @@ pub fn read_all(f: &dyn VFile) -> Result<(Vec<Record>, u64)> {
             }
         }
     }
-    Ok((out, pos))
+    Ok(pos)
+}
+
+/// A log file whose commits are queued in memory while another thread syncs it.
+///
+/// `append` (called under the tree's lock) writes at once when no sync is running, as a
+/// plain log does. While a sync is running it only queues the bytes: on some systems a
+/// `write` to a file blocks while another thread syncs that file (macOS: 3.6 ms on average
+/// against 0.014 ms, measured), and a commit that waited there held the tree's lock the
+/// whole time, with every reader and every other commit. The syncing thread writes the queue
+/// (before its sync, and once more after it for what arrived meanwhile), in order, so the
+/// file only ever receives commits in the order they were made. A commit is acknowledged
+/// only after a sync that covers it, as before; what a crash may lose is what no sync
+/// covered, and what a queue holds is written no later than the end of the running sync.
+pub struct BufferedLog {
+    shared: std::sync::Arc<Shared>,
+    /// The length the log has once everything queued is written.
+    len: u64,
+}
+
+struct Shared {
+    file: std::sync::Mutex<Box<dyn VFile>>,
+    pending: std::sync::Mutex<Vec<u8>>,
+    /// A write or sync failed: the file may hold a partial record, so nothing is appended
+    /// after it.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    fn failed_error() -> Error {
+        Error::Io(std::io::Error::other("the log failed to write or sync earlier"))
+    }
+
+    fn take_pending(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Write the queue with the file held (the queue precedes anything written after it).
+    fn write_pending(&self, f: &mut Box<dyn VFile>) -> Result<()> {
+        let data = self.take_pending();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let r = f.append(&data);
+        crate::srvcount::since(&crate::srvcount::WAL_WRITE_NS, t);
+        r
+    }
+
+    /// Write what is queued, then sync the file, then write what was queued meanwhile.
+    fn write_and_sync(&self, sync: bool) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.failed.load(SeqCst) {
+            return Err(Self::failed_error());
+        }
+        let r = self.write_pending(&mut f).and_then(|()| if sync { f.sync() } else { Ok(()) });
+        // What queued while the sync ran goes to the file now, not at the next commit.
+        let r = r.and_then(|()| if sync { self.write_pending(&mut f) } else { Ok(()) });
+        if r.is_err() {
+            self.failed.store(true, SeqCst);
+        }
+        r
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // A log closed with commits still queued (none was syncing): they were never
+        // acknowledged as durable, but a plain log would have written them.
+        if !self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            let f = self.file.get_mut().unwrap_or_else(|e| e.into_inner());
+            let data = std::mem::take(self.pending.get_mut().unwrap_or_else(|e| e.into_inner()));
+            if !data.is_empty() {
+                let _ = f.append(&data);
+            }
+        }
+    }
+}
+
+/// Queue-while-syncing wrapper for a log (see [`BufferedLog`]).
+pub fn buffered(file: Box<dyn VFile>) -> Box<dyn VFile> {
+    let len = file.len().unwrap_or(0);
+    Box::new(BufferedLog {
+        shared: std::sync::Arc::new(Shared {
+            file: std::sync::Mutex::new(file),
+            pending: std::sync::Mutex::new(Vec::new()),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        len,
+    })
+}
+
+impl VFile for BufferedLog {
+    fn len(&self) -> Result<u64> {
+        Ok(self.len)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        self.shared.write_and_sync(false)?;
+        self.shared.file.lock().unwrap_or_else(|e| e.into_inner()).read_at(off, buf)
+    }
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        use std::sync::TryLockError;
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.shared.failed.load(SeqCst) {
+            return Err(Shared::failed_error());
+        }
+        match self.shared.file.try_lock() {
+            Ok(mut f) => {
+                let r = self.shared.write_pending(&mut f).and_then(|()| f.append(data));
+                if r.is_err() {
+                    self.shared.failed.store(true, SeqCst);
+                    return r;
+                }
+            }
+            Err(TryLockError::WouldBlock) => self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(data),
+            Err(TryLockError::Poisoned(e)) => {
+                let mut f = e.into_inner();
+                self.shared.write_pending(&mut f).and_then(|()| f.append(data))?;
+            }
+        }
+        self.len += data.len() as u64;
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.shared.write_and_sync(true)
+    }
+    fn syncer(&self) -> Option<crate::vfs::Syncer> {
+        let shared = self.shared.clone();
+        Some(Box::new(move || shared.write_and_sync(true)))
+    }
+    fn preallocate(&mut self, bytes: u64) {
+        self.shared.file.lock().unwrap_or_else(|e| e.into_inner()).preallocate(bytes);
+    }
+    fn seal(&mut self) {
+        // Queued commits that were never written are in a table (the log is being retired
+        // because its memtable was flushed) or were not acknowledged.
+        if self.shared.write_and_sync(false).is_ok() {
+            self.shared.file.lock().unwrap_or_else(|e| e.into_inner()).seal();
+        }
+    }
+    fn truncate(&mut self, len: u64) -> Result<()> {
+        self.shared.write_and_sync(false)?;
+        self.shared.file.lock().unwrap_or_else(|e| e.into_inner()).truncate(len)?;
+        self.len = len;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

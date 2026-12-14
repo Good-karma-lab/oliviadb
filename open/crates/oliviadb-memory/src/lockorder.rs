@@ -67,11 +67,13 @@ impl<G: DerefMut> DerefMut for Ranked<G> {
 
 pub(crate) fn read<T>(l: &RwLock<T>, rank: u8) -> Ranked<RwLockReadGuard<'_, T>> {
     check(rank);
+    let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
     Ranked { g: l.read().unwrap_or_else(|e| e.into_inner()), rank }
 }
 
 pub(crate) fn write<T>(l: &RwLock<T>, rank: u8) -> Ranked<RwLockWriteGuard<'_, T>> {
     check(rank);
+    let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
     Ranked { g: l.write().unwrap_or_else(|e| e.into_inner()), rank }
 }
 

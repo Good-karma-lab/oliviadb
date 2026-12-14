@@ -42,6 +42,7 @@ fn rem(step: &str, text: &str, durability: Durability, claims: &[(&str, &str, &s
 fn open(d: &Path, clock: &Arc<ManualClock>) -> Memory {
     let mut c = Config::new(d, oliviadb_testkit::key("master-7"));
     c.clock = clock.clone();
+    c.allow_format_upgrade = true; // the test copies trees without a mark
     Memory::open(c).unwrap()
 }
 

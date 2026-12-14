@@ -26,11 +26,16 @@ one call, changes it in serializable transactions, and its AI agents use the sam
 field-level grants. Programs written for IMS DL/I run against it unchanged.
 
 * **One read per aggregate.** A customer with its accounts, cards and their latest
-  transactions is one key range: read over the native protocol at twice PostgreSQL's
-  throughput on the same machine ([method and raw records](docs/performance.md)).
+  transactions is one key range: read over the native protocol at 1.78 times PostgreSQL's
+  throughput (operations per second, 16 clients, 10,000 customers, both in containers with TLS
+  and durability on; measured 2026-12-08; [selected workloads, method and raw records](docs/performance.md)).
+* **DL/I in the program's own process.** A DL/I program with `liboliviadb_dli` runs a GU by key 22 to 28 times and a batch update 13 to 15 times as fast as through a DL/I-to-JDBC adapter on PostgreSQL (1 program, 50,000 customers; conditions in [the evidence page](docs/performance.md)).
 * **ACID.** Every write is a serializable transaction; several writes commit all or none.
 * **Your schema is the model.** Aggregates, indexes and access profiles live in one `.olv`
-  file; clients for Rust, Java, TypeScript and Python read typed trees.
+  file; clients for Rust, Java, TypeScript and Python read typed trees. Java transactions can
+  check values and use the result of an atomic add as a later insert key. Java models
+  expose nullable read components with JSpecify. Generated Java
+  builders let you name fields on insert; see [typed clients](docs/typed-clients.md).
 * **Safe for AI agents.** Profiles give each agent the fields and rows it may see, with masks,
   enforced by the server; agent memory and an MCP server are built in.
 * **Bring the mainframe along.** The aggregate is the DBD, the profile is the PSB: COBOL
@@ -45,7 +50,7 @@ field-level grants. Programs written for IMS DL/I run against it unchanged.
 ```sh
 docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 \
   -e OLIVIADB_NATIVE=1 -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
-  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
 docker exec oliviadb cat /data/api-key > api-key        # the generated API key
 docker cp oliviadb:/data/tls/server.pem server.pem       # its certificate, to trust it
 ```

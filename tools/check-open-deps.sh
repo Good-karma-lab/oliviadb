@@ -24,6 +24,17 @@ for p in m["packages"]:
             bad.append(f"{p['name']} -> {d['name']} (path {dp})")
         elif src.startswith("git+"):
             bad.append(f"{p['name']} -> {d['name']} ({src})")
+# A crate that is published (no `publish = false`) names its path dependencies with the version
+# they are published at, which must be the workspace's, as an exact requirement (`=X.Y.Z`): a version bump that misses one fails here,
+# not in the release's `cargo publish`.
+for p in m["packages"]:
+    if not p["manifest_path"].startswith(open_dir) or p.get("publish") == []:
+        continue
+    for d in p["dependencies"]:
+        if d.get("path") is not None and d.get("kind") != "dev" and d["req"] != "=" + p["version"]:
+            bad.append(f"{p['name']} -> {d['name']} (version {d['req']}, the crate is {p['version']}: a published crate's path dependency names the workspace version exactly, version = \"=X.Y.Z\", so the crates only install together)")
+        if d.get("path") is not None and d.get("kind") != "dev" and (m_pub := next((q for q in m["packages"] if q["name"] == d["name"]), None)) and m_pub.get("publish") == []:
+            bad.append(f"{p['name']} -> {d['name']} (the dependency has publish = false, the crate does not)")
 if bad:
     print("open crates depend on code outside open/:\n  " + "\n  ".join(bad), file=sys.stderr)
     sys.exit(1)

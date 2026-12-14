@@ -181,6 +181,19 @@ impl System {
     /// indexes and logical-relationship entries rebuilt, every segment recording its
     /// layout and variant. Returns (database, segment count).
     pub fn load_text(&mut self, inp: impl std::io::BufRead, rt: crate::pcb::Runtime) -> Result<(String, u64)> {
+        let (dbd, n, _) = self.load_text_with(inp, rt, &crate::unload::LoadOptions::default())?;
+        Ok((dbd, n))
+    }
+
+    /// As [`System::load_text`], streaming: the extract is read a line at a time and its
+    /// segments loaded in chunks of `opts.chunk`, so memory does not grow with the extract.
+    /// Also returns what the load held in memory at its largest.
+    pub fn load_text_with(
+        &mut self,
+        inp: impl std::io::BufRead,
+        rt: crate::pcb::Runtime,
+        opts: &crate::unload::LoadOptions,
+    ) -> Result<(String, u64, crate::unload::LoadStats)> {
         let bad = |line: usize, what: String| Error::Invalid(format!("text extract line {line}: {what}"));
         let mut lines = inp.lines().enumerate();
         let (_, first) = lines.next().ok_or_else(|| Error::Invalid("text extract: empty".into()))?;
@@ -191,10 +204,13 @@ impl System {
         }
         let dbd = h.get("dbd").and_then(|v| v.as_str()).ok_or_else(|| bad(1, "no dbd".into()))?.to_string();
         let st = self.store(&dbd)?;
-        // Layout table (digest, canonical JSON, parsed) and records (level, name, data, layout index, variant).
-        let mut table: Vec<([u8; 32], String, oliviadb_core::layout::Layout)> = vec![];
+        // The layouts the extract defines (registered as they come: a layout already held keeps
+        // its number) and the chunk of segments being gathered.
+        let mut table: Vec<(u32, oliviadb_core::layout::Layout)> = vec![];
         let mut by_id: HashMap<String, usize> = HashMap::new();
-        let mut recs: Vec<u8> = vec![];
+        let mut recs: Vec<(usize, Vec<u8>)> = vec![];
+        let mut metas: Vec<oliviadb_core::meta::Meta> = vec![];
+        let mut ld: Option<crate::unload::Loader> = None;
         let mut count = 0u64;
         for (i, l) in lines {
             let n = i + 1;
@@ -209,8 +225,9 @@ impl System {
                 if layout.id() != id {
                     return Err(bad(n, format!("layout {id}: its definition has digest {}", layout.id())));
                 }
+                let entry = self.register_layout(&dbd, &layout.canonical())?;
                 by_id.insert(id.to_string(), table.len());
-                table.push((layout.digest(), layout.canonical(), layout));
+                table.push((entry.number, layout));
                 continue;
             }
             if j.get("dbd").and_then(|v| v.as_str()) != Some(dbd.as_str()) {
@@ -234,38 +251,36 @@ impl System {
                             _ => BTreeMap::new(),
                         };
                         let len = o.get("length").and_then(|v| v.as_int()).map_or(seg.bytes, |v| v as usize);
-                        crate::decode::encode(&table[x].2, &fields, len).map_err(|e| bad(n, format!("{name}: {e}")))?
+                        crate::decode::encode(&table[x].1, &fields, len).map_err(|e| bad(n, format!("{name}: {e}")))?
                     }
                     (None, None) => return Err(bad(n, format!("{name}: neither a layout nor data"))),
                 };
-                recs.push(seg.level);
-                recs.push(name.len() as u8);
-                recs.extend_from_slice(name.as_bytes());
-                recs.extend_from_slice(&(data.len() as u32).to_be_bytes());
-                recs.extend_from_slice(&data);
-                recs.extend_from_slice(&lix.map_or(0, |x| x as u32 + 1).to_be_bytes());
-                recs.extend_from_slice(&variant.to_be_bytes());
+                recs.push((si, data));
+                metas.push(oliviadb_core::meta::Meta { layout: lix.map_or(0, |x| table[x].0), variant: (variant != 0).then_some(variant) });
                 count += 1;
                 if let Some(Json::Arr(c)) = o.get("children") {
                     stack.extend(c.iter().rev());
                 }
             }
+            // A chunk is closed between database records, so a root's whole record is in one.
+            if recs.len() >= opts.chunk.max(1) {
+                let l = match &mut ld {
+                    Some(l) => l,
+                    None => ld.insert(self.loader(&st, rt, opts)?),
+                };
+                self.load_chunk(l, std::mem::take(&mut recs), Some(std::mem::take(&mut metas)))?;
+            }
         }
-        recs.push(0);
-        let mut unl = crate::unload::MAGIC2.to_vec();
-        unl.extend_from_slice(&(dbd.len() as u16).to_be_bytes());
-        unl.extend_from_slice(dbd.as_bytes());
-        unl.extend_from_slice(&(table.len() as u32).to_be_bytes());
-        for (d, j, _) in &table {
-            unl.extend_from_slice(d);
-            unl.extend_from_slice(&(j.len() as u32).to_be_bytes());
-            unl.extend_from_slice(j.as_bytes());
-        }
-        unl.extend_from_slice(&recs);
-        let n = self.import_database(&dbd, &mut &unl[..], rt)?;
+        let mut l = match ld {
+            Some(l) => l,
+            None => self.loader(&st, rt, opts)?,
+        };
+        self.load_chunk(&mut l, recs, Some(metas))?;
+        let stats = l.stats().clone();
+        let n = self.finish_load(l)?;
         if n != count {
             return Err(Error::Invalid(format!("text extract: {count} segments read, {n} loaded")));
         }
-        Ok((dbd, n))
+        Ok((dbd, n, stats))
     }
 }

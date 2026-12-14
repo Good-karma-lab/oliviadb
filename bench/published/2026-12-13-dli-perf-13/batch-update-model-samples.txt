@@ -1,0 +1,21 @@
+# batch-update host model, samples per function (macOS sample, 1 ms, 12 s; host load 130-215; not a result)
+# before: lock.rs park_ahead rebuilt every lock set beyond the position at each REPL
+## before (sample.txt of the profile, REPL inside the read-ahead)
+park_ahead 600-775 unpark_ahead 186-213 pause_ahead(own) ~170 Program4repl 183 read_ahead_with 1304 run_call 272
+## after
+Engine8run_call 255
+Engine7attempt 214
+LockManager5moved 1
+Engine6commit 903
+Engine6settle 857
+read_ahead_with 1359
+attempt_shared 1271
+Program3get 1253
+read_ahead_mark 20
+Program4repl 179
+Engine11pause_ahead 106
+park_ahead 72
+drop_share 1
+read_ahead_move 36
+Engine12resume_ahead 53
+unpark_ahead 16

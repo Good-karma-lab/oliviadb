@@ -221,7 +221,7 @@ fn catalog(db: &oliviadb_core::Db, at: u64) -> Result<BTreeMap<u16, (String, u64
         let v = it.value();
         // Other catalog records: the layout registry (L/), multi-store commit markers and
         // decisions, header flags, HALDB partitions, the namespace counter.
-        let other = ["L/", "xtx:", "xdc:", "meta:", "part:", "next-ns", "uow:"];
+        let other = ["L/", "xtx:", "xdc:", "meta:", "kchk:", "knonplain:", "part:", "next-ns", "uow:", "bulk:"];
         if v.len() == 10 && !other.iter().any(|k| name.starts_with(k)) {
             let ns = u16::from_be_bytes([v[0], v[1]]);
             out.insert(ns, (name, u64::from_le_bytes(v[2..10].try_into().unwrap())));

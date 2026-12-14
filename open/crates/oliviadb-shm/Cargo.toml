@@ -1,15 +1,14 @@
 [package]
 name = "oliviadb-shm"
-description = "OliviaDB: the shared-memory call slot between a program and the local DL/I server"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB: the shared-memory call slot between a program and the local DL/I server"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
 
 # mmap/dlopen: Unix only (elsewhere the functions fail saying so).
 [target.'cfg(unix)'.dependencies]

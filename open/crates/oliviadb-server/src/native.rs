@@ -31,6 +31,7 @@
 //! (`fields(...)`, `except`), rows (`rows ... where`, with the caller's attributes), masks
 //! (`mask`, `pii masked`), consistency, as-of reads and the quota.
 
+pub(crate) mod bulk;
 mod fast;
 pub mod index;
 pub mod keys;
@@ -38,8 +39,10 @@ pub mod maint;
 #[cfg(test)]
 mod probe;
 pub mod propose;
+mod query;
 #[doc(hidden)]
 pub mod rows;
+pub(crate) mod stats;
 pub mod store;
 pub(crate) mod vector;
 pub mod write;
@@ -57,7 +60,7 @@ use oliviadb_memory::Memory;
 use oliviadb_memory::state::{NATIVE, NATIVE_JOURNAL, NATIVE_LAYOUTS};
 use oliviadb_schema::codec::{Codec, layout_json};
 use oliviadb_schema::guard::{Access, Decision, Guard};
-use oliviadb_schema::ir::{KeyPart, MaskHow, NodeType, OnDelete, RowCond, RowOp, Schema, Type};
+use oliviadb_schema::ir::{KeyPart, MaskHow, NodeType, OnDelete, RowCond, RowOp, Schema, Type, Verb};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -69,6 +72,9 @@ pub const MAX_LIST: usize = 1000;
 pub const DEFAULT_LIST: usize = 100;
 /// Largest tree (`?tree=true`) one get returns.
 pub const MAX_TREE: usize = 1000;
+/// Paths of one `batchGet`, and with `tree`.
+pub const MAX_BATCH: usize = 100;
+pub const MAX_BATCH_TREE: usize = 10;
 /// History kept at least, whatever the aggregates' `history` says: change-stream
 /// consumers resume within it.
 pub const MIN_HISTORY_MS: u64 = 86_400_000;
@@ -84,6 +90,14 @@ pub(crate) struct RefInfo {
     /// The type names below the start, each a level of the value.
     pub types: Vec<String>,
     pub on_delete: OnDelete,
+}
+
+#[derive(Default)]
+struct ReadPlan {
+    path: String,
+    access: &'static str,
+    index: &'static str,
+    visited: usize,
 }
 
 pub(crate) struct TypeInfo {
@@ -167,6 +181,9 @@ pub struct Native {
     /// the registry holds it: the first write records it in its transaction.
     deployed: Vec<u8>,
     deployed_recorded: std::sync::atomic::AtomicBool,
+    /// Name and version of the schema served (the deployed one), shown by the catalog.
+    schema_name: String,
+    schema_version: i64,
 }
 
 /// The fields a node shows a caller, by name: masked text, or the value.
@@ -362,6 +379,9 @@ impl Reply {
 
 pub(crate) fn text_of(x: &Json) -> String {
     match x {
+        // An absent value is masked as the empty text, so that a mask does not tell whether
+        // the field has a value (spec/schema.md 3).
+        Json::Null => String::new(),
         Json::Str(s) | Json::Num(s) => s.clone(),
         Json::Int(i) => i.to_string(),
         Json::Bool(b) => b.to_string(),
@@ -378,6 +398,9 @@ pub(crate) struct View<'a> {
     pub guard: Arc<Guard>,
     pub caller: &'a Caller,
     pub tkey: [u8; 32],
+    /// A write applying an approved proposal: its id, who approved it and with what reason
+    /// (the audit line of the transaction names them, issue 131).
+    pub via: Option<(String, String, String)>,
 }
 
 impl View<'_> {
@@ -388,9 +411,20 @@ impl View<'_> {
 
 /// A failed native transaction: refused before it was done (503, retryable), done but
 /// not confirmed (504, outcome unknown: not safe to resend blindly), or an internal error.
+/// A query parameter the route does not take is refused by name (400), not ignored: a
+/// misspelled `offset` or `limt` must not look like a read that worked (issue 173).
+pub(crate) fn refuse_unknown_params(q: &BTreeMap<String, String>, route: &str, accepted: &[&str]) -> Result<(), Problem> {
+    match q.keys().find(|k| !accepted.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => Err(Problem::new(400, "invalid-request", format!("unknown query parameter {k:?} for {route} (it takes: {})", accepted.join(", ")))
+            .with("parameter", k.as_str())),
+    }
+}
+
 pub(crate) fn state_problem(e: oliviadb_memory::state::StateError) -> Problem {
     use oliviadb_memory::state::StateError;
     match e {
+        StateError::Unavailable(m) if Problem::model_refused(&m).is_some() => Problem::model_refused(&m).unwrap(),
         StateError::Unavailable(m) => {
             let mut p = Problem::new(503, "unavailable", format!("unavailable (retryable): {m}"));
             p.retryable = true;
@@ -411,6 +445,14 @@ pub(crate) fn problem_of(d: &Decision) -> Problem {
     p.retryable = d.status == 429 || d.status == 503;
     if let Some((grant, limit)) = &d.limit {
         p = p.with("grant", grant.as_str()).with("limit", *limit);
+    }
+    // A transaction that crossed the profile's scope: which scope, and the records it crossed
+    // (issue 94): a service tells "switch to a saga or `txn scope cross`" from "not granted".
+    if let Some((scope, records)) = &d.txn {
+        p = p.with("scope", scope.as_str());
+        if !records.is_empty() {
+            p = p.with("records", json!(records));
+        }
     }
     p
 }
@@ -638,6 +680,8 @@ impl Native {
             min_history_ms: AtomicU64::new(MIN_HISTORY_MS),
             deployed,
             deployed_recorded,
+            schema_name: schema.name.clone(),
+            schema_version: schema.version,
         };
         // The schema a server first serves is the deployed one from then on, written or not:
         // clients generated from it may already run, so a later schema is checked against it.
@@ -794,12 +838,27 @@ impl Native {
     /// layout (with the defaults of fields the type's current layout adds when
     /// `defaults`), and the layout id; or the erasure of its subject.
     pub(crate) fn open_value(&self, src: &mut dyn Src, agg: &Agg, tenant: &str, key: &[u8], stored: &[u8], defaults: bool) -> Result<Opened, Problem> {
+        let steps = agg.steps_of(&key[agg.ns(tenant).len()..])?;
+        self.open_value_steps(src, agg, tenant, key, &steps, stored, defaults)
+    }
+
+    /// [`Native::open_value`] when the caller has already decoded `steps` of `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_value_steps(
+        &self,
+        src: &mut dyn Src,
+        agg: &Agg,
+        tenant: &str,
+        key: &[u8],
+        steps: &[Step],
+        stored: &[u8],
+        defaults: bool,
+    ) -> Result<Opened, Problem> {
         let (m, n) = Meta::decode(stored).ok_or_else(|| internal("a native node without a version header"))?;
         if m.layout == 0 {
             return Err(internal("a native node without a writer layout"));
         }
         let c = self.codec(src, m.layout)?;
-        let steps = agg.steps_of(&key[agg.ns(tenant).len()..])?;
         let plain;
         let data = if agg.subject {
             let id = Self::subject_kek(agg, tenant, &steps[0]);
@@ -810,9 +869,12 @@ impl Native {
             &stored[n..]
         };
         let mut f = c.decode(data).map_err(internal)?;
-        if defaults {
-            let cur = &agg.types[steps.last().unwrap().ty].codec;
-            if cur.id != c.id {
+        let cur = &agg.types[steps.last().unwrap().ty].codec;
+        if cur.id != c.id {
+            // A field that was optional and is required now with a `backfill` reads it where the
+            // version holds no value (spec/schema.md 9).
+            cur.backfill_fields(&mut f);
+            if defaults {
                 f.extend(cur.defaults_since(&c));
             }
         }
@@ -836,7 +898,45 @@ impl Native {
             return Err(Problem::new(403, "forbidden", "no tenant"));
         }
         let tkey = self.mem.keys.kek(&format!("k:{}", caller.identity.tenant), true).map_err(|e| internal(format!("key store: {e}")))?;
-        Ok(View { guard: ap.guard(&caller.identity.principal), caller, tkey })
+        Ok(View { guard: ap.guard(&caller.identity.principal), caller, tkey, via: None })
+    }
+
+    /// The aggregates the caller's profile can read, with their types, for the web console's
+    /// catalog (`GET /v1/data/catalog`): an aggregate with a `get`, `list` or `range` grant.
+    /// A caller without an access profile sees none.
+    pub(crate) fn schema_name(&self) -> &str {
+        &self.schema_name
+    }
+
+    pub(crate) fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    pub(crate) fn console_catalog(&self, app: &App, caller: &Caller) -> Vec<Value> {
+        let Ok(v) = self.view(app, caller) else { return vec![] };
+        self.aggs
+            .values()
+            .filter(|a| {
+                v.guard
+                    .profile
+                    .grants
+                    .iter()
+                    .any(|g| matches!(g.verb, Verb::Get | Verb::List | Verb::Range) && g.path.split('/').next() == Some(a.name.as_str()))
+            })
+            .map(|a| {
+                // `layout` is the id of the type's current layout, as `GET /v1/layouts/{id}` and the
+                // native protocol's descriptors name it: a client compares it with its own.
+                let types: Vec<Value> = a
+                    .types
+                    .iter()
+                    .map(|t| {
+                        let layout = format!("sha256:{}", t.layout_def.digest().iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        json!({"name": t.name, "parent": t.parent.map(|p| a.types[p].name.clone()), "layout": layout})
+                    })
+                    .collect();
+                json!({"name": a.name, "types": types})
+            })
+            .collect()
     }
 
     pub(crate) fn observe(app: &App, v: &View, path: &str, d: &Decision) {
@@ -870,12 +970,17 @@ impl Native {
     pub(crate) fn admits(&self, v: &View, ty: &TypeInfo, fields: &[(String, Json)]) -> bool {
         v.guard.profile.rows.iter().filter(|r| r.on == ty.tpath).all(|r| {
             let Some(c) = &r.cond else { return true };
-            let have = fields.iter().find(|(k, _)| *k == c.field).map(|(_, x)| text_of(x));
+            // A node whose field is absent satisfies no predicate on it (spec/schema.md 3).
+            if fields.iter().any(|(k, x)| *k == c.field && matches!(x, Json::Null)) {
+                return false;
+            }
+            // An absent field is neither equal nor unequal to anything (SQL's NULL comparison).
+            let have = fields.iter().find(|(k, _)| *k == c.field).filter(|(_, x)| !matches!(x, Json::Null)).map(|(_, x)| text_of(x));
             row_holds(c, have.as_deref(), &v.caller.attrs)
         })
     }
 
-    fn has_rows(v: &View, ty: &TypeInfo) -> bool {
+    pub(crate) fn has_rows(v: &View, ty: &TypeInfo) -> bool {
         v.guard.profile.rows.iter().any(|r| r.on == ty.tpath)
     }
 
@@ -1021,15 +1126,87 @@ impl Native {
 
     /// `GET /v1/aggregates/<path>`.
     fn get(&self, app: &App, caller: &Caller, p: &str, q: &BTreeMap<String, String>) -> Result<Reply, Problem> {
-        self.get_as(app, caller, p, q, None)
+        let Some(mode) = crate::observability::profile_mode(caller, q)? else { return self.get_as(app, caller, p, q, None) };
+        let mut plan = ReadPlan::default();
+        let (reply, stats) = oliviadb_observe::profile(|| self.get_with(app, caller, p, q, None, None, Some(&mut plan), None));
+        Ok(crate::observability::profiled_reply(
+            mode,
+            json!({
+                "path": plan.path, "access": plan.access, "index": plan.index, "segments_visited": plan.visited
+            }),
+            &stats,
+            reply?,
+        ))
     }
 
     /// [`Native::get`], or in row form into `rows` (the native protocol; the answer is then
     /// in `rows`, the returned reply empty).
     pub(crate) fn get_as(&self, app: &App, caller: &Caller, p: &str, q: &BTreeMap<String, String>, rows: Option<&mut rows::RowsOut>) -> Result<Reply, Problem> {
-        self.get_with(app, caller, p, q, rows, None)
+        self.get_with(app, caller, p, q, rows, None, None, None)
     }
 
+    /// `POST /v1/aggregates:batchGet` (`spec/native-protocol.md` 4.4): the nodes of `paths`,
+    /// every one read as `GET /v1/aggregates/<path>` would, in one snapshot. A path the caller
+    /// may not read or that is not there fails alone, as an item with its problem.
+    fn batch_get(&self, app: &App, caller: &Caller, o: &BTreeMap<String, Json>) -> Result<Value, Problem> {
+        for k in o.keys() {
+            if !matches!(k.as_str(), "paths" | "tree" | "each" | "as_of") {
+                return Err(inv(format!("{k}: not a member of a batchGet request (paths, tree, each, as_of)")));
+            }
+        }
+        let Some(Json::Arr(paths)) = o.get("paths") else { return Err(inv("paths: an array of node paths")) };
+        let tree = match o.get("tree") {
+            None => false,
+            Some(Json::Bool(b)) => *b,
+            Some(_) => return Err(inv("tree: a boolean")),
+        };
+        let max = if tree { MAX_BATCH_TREE } else { MAX_BATCH };
+        if paths.is_empty() || paths.len() > max {
+            return Err(inv(format!("paths: 1 to {max}{}", if tree { " with tree" } else { "" })));
+        }
+        let mut q = BTreeMap::new();
+        if tree {
+            q.insert("tree".to_string(), "true".to_string());
+        }
+        for key in ["each", "as_of"] {
+            match o.get(key) {
+                None => {}
+                Some(Json::Int(i)) if *i >= 0 => {
+                    q.insert(key.to_string(), i.to_string());
+                }
+                Some(Json::Num(s) | Json::Str(s)) if s.parse::<u64>().is_ok() => {
+                    q.insert(key.to_string(), s.clone());
+                }
+                Some(_) => return Err(inv(format!("{key}: a number"))),
+            }
+        }
+        if q.contains_key("each") && !tree {
+            return Err(inv("each: only with tree=true"));
+        }
+        let mut names = Vec::with_capacity(paths.len());
+        for x in paths {
+            let Json::Str(s) = x else { return Err(inv("paths[]: strings")) };
+            names.push(s.as_str());
+        }
+        let as_of = q.get("as_of").and_then(|a| a.parse::<u64>().ok());
+        self.read_at(as_of, |mut src, ts| {
+            let mut results = Vec::with_capacity(names.len());
+            for p in &names {
+                let one = if p.trim_matches('/').split('/').count() % 2 == 1 {
+                    Err(inv(format!("{p}: a node path (ending with a key), not a listing")))
+                } else {
+                    self.get_with(app, caller, p, &q, None, None, None, Some((&mut src, ts))).map(Reply::into_value)
+                };
+                results.push(match one {
+                    Ok(node) => json!({"path": p, "status": 200, "node": node}),
+                    Err(e) => json!({"path": p, "status": e.status, "error": e.json()}),
+                });
+            }
+            Ok(json!({"results": results, "version": ts}))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn get_with(
         &self,
         app: &App,
@@ -1038,9 +1215,16 @@ impl Native {
         q: &BTreeMap<String, String>,
         mut rows: Option<&mut rows::RowsOut>,
         transaction: Option<&mut dyn Transaction>,
+        mut plan: Option<&mut ReadPlan>,
+        shared: Option<(&mut dyn Src, u64)>,
     ) -> Result<Reply, Problem> {
         let v = self.view(app, caller)?;
         let (agg, psteps, list) = self.parse(p, false)?;
+        refuse_unknown_params(
+            q,
+            "GET /v1/aggregates/<path>",
+            &["as_of", "limit", "after", "each", "tree", "count", "aggregate", "where", "from", "to", "prefix", "profile", "traceparent"],
+        )?;
         let tenant = caller.identity.tenant.clone();
         let as_of = q.get("as_of").map(|x| x.parse::<u64>().map_err(|_| Problem::new(400, "invalid-request", "as_of: a version"))).transpose()?;
         let limit = q
@@ -1062,6 +1246,42 @@ impl Native {
             .transpose()?;
         let access = if list.is_some() { Access::List { limit: Some(limit as u64) } } else { Access::Get };
         let d = self.admit(app, &v, &agg.guard_path(&psteps, list), access, Some(as_of.is_some()))?;
+        let tree = match q.get("tree").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(Problem::new(422, "invalid-request", "tree: expected true or false")),
+        };
+        // `count` and `where` (spec/native-protocol.md 4.5): a listing's matches or their number, over
+        // at most `limit` nodes examined.
+        // `aggregate` (4.7) answers like `count` and adds the aggregate of a field.
+        let counting = match q.get("count").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(Problem::new(422, "invalid-request", "count: expected true or false")),
+        } || q.contains_key("aggregate");
+        if (counting || q.contains_key("where")) && (list.is_none() || tree) {
+            return Err(Problem::new(
+                422,
+                "invalid-request",
+                "count, aggregate and where apply to a listing (a path ending with a type), not to a node or a tree",
+            ));
+        }
+        if counting && rows.is_some() {
+            return Err(internal("count has no row form"));
+        }
+        let hot = app.hot.as_ref().filter(|_| transaction.is_none());
+        if let Some(p) = plan.as_deref_mut() {
+            let ty = list.unwrap_or_else(|| psteps.last().expect("point read").ty);
+            p.path.clone_from(&agg.types[ty].tpath);
+            (p.access, p.index) = match (list, tree) {
+                (Some(_), _) if q.contains_key("aggregate") => ("key_range_aggregate", "primary"),
+                (Some(_), _) if counting => ("key_range_count", "primary"),
+                (Some(_), _) if q.contains_key("where") => ("key_range_filter", "primary"),
+                (Some(_), _) => ("key_range", "primary"),
+                (None, true) => ("subtree", "primary"),
+                _ => ("point", "primary"),
+            };
+        }
         let mut read = |mut src: ReadView<'_>, ts| -> Result<Reply, Problem> {
             let hidden = || Problem::new(404, "not-found", format!("{p}: not found"));
             let (steps, _) = agg.resolve(&mut src, &tenant, &psteps, false)?;
@@ -1073,10 +1293,12 @@ impl Native {
                     }
                     let k = agg.key(&tenant, &steps)?;
                     let stored = src.get(&k)?.ok_or_else(hidden)?;
+                    if let Some(p) = plan.as_deref_mut() {
+                        p.visited += 1;
+                    }
                     let mut out = Vec::with_capacity(512);
                     if let Some(r) = rows.as_deref_mut() {
                         r.base(if steps.len() > 1 { agg.path_text(&steps[..steps.len() - 1]) } else { String::new() });
-                        let tree = q.get("tree").is_some_and(|x| x == "true");
                         if each.is_some() && !tree {
                             return Err(Problem::new(400, "invalid-request", "each: only with tree=true"));
                         }
@@ -1091,13 +1313,20 @@ impl Native {
                             return Err(hidden());
                         }
                         r.finish(Some(ts), None);
+                        if let Some(h) = hot {
+                            h.note(&tenant, &agg.name, Some(&k));
+                        }
                         return Ok(Reply::Json(Value::Null));
                     }
                     let mut plans = fast::Plans::default();
-                    let shown = if q.get("tree").is_some_and(|x| x == "true") {
+                    let shown = if tree {
                         let mut budget = MAX_TREE;
                         let path = agg.path_text(&steps);
-                        self.tree_into(&mut out, &v, &mut src, agg, &mut steps, &path, &k, &stored, &d, Some(ts), &mut budget, each, &mut plans)?
+                        let shown = self.tree_into(&mut out, &v, &mut src, agg, &mut steps, &path, &k, &stored, &d, Some(ts), &mut budget, each, &mut plans)?;
+                        if let Some(p) = plan.as_deref_mut() {
+                            p.visited += MAX_TREE - budget;
+                        }
+                        shown
                     } else {
                         if each.is_some() {
                             return Err(Problem::new(400, "invalid-request", "each: only with tree=true"));
@@ -1126,6 +1355,9 @@ impl Native {
                         let at = out.windows(8).rposition(|w| w == b",\"path\":").map(|i| i + 1).ok_or_else(|| internal("a tree without a path"))?;
                         out.splice(at..at, m);
                     }
+                    if let Some(h) = hot {
+                        h.note(&tenant, &agg.name, Some(&k));
+                    }
                     Ok(Reply::Raw(out))
                 }
                 Some(ty) => {
@@ -1152,13 +1384,20 @@ impl Native {
                         }
                     };
                     let prefix = parts_of("prefix")?;
+                    let filter = self.parse_filter(&v, agg, tinfo, &d, q)?;
+                    let mut aggregate = self.parse_aggregate(&v, agg, tinfo, &d, q)?;
+                    // With `where` or `count` the page is `limit` nodes examined, whatever they
+                    // match, and `next` continues after the last one examined.
+                    let single = filter.is_some() || counting;
                     // `to`: the listing goes through the nodes whose first key parts equal these
                     // and ends before the first that sorts after them (listing order).
                     let to = parts_of("to")?;
                     let to_end =
                         if q.contains_key("to") { oliviadb_core::pathkey::prefix_successor(&agg.level_prefix(&tenant, &steps, ty, &to)?) } else { None };
                     let mut after = match q.get("after") {
+                        // An empty `after` is the `next` of a listing a cut tree never started.
                         None => None,
+                        Some(x) if x.is_empty() => None,
                         Some(x) => {
                             let ps = agg.parse_seg(ty, x, false)?;
                             let mut s = steps.clone();
@@ -1174,6 +1413,7 @@ impl Native {
                     let mut out = Vec::with_capacity(256 * limit.min(64) + 64);
                     out.extend_from_slice(b"{\"nodes\":[");
                     let mut count = 0;
+                    let mut scanned = 0usize;
                     let mut last: Option<Step> = None;
                     let mut plans = fast::Plans::default();
                     let parent_len = if steps.is_empty() { 0 } else { agg.key(&tenant, &steps)?.len() - ns };
@@ -1188,15 +1428,20 @@ impl Native {
                         .listing
                         .as_ref()
                         .filter(|l| !l.include.is_empty() && listing_covers(&v, &d, tinfo, l))
-                        .filter(|_| !LISTING_INDEX_OFF.load(std::sync::atomic::Ordering::Relaxed))
+                        .filter(|_| !single && !LISTING_INDEX_OFF.load(std::sync::atomic::Ordering::Relaxed))
                         .filter(|l| self.listing_built(&mut src, agg, ty, l))
                         .map(|_| index::listing_prefix(&tenant, &agg.name, agg.core.types[ty].code));
+                    if let Some(p) = plan.as_deref_mut()
+                        && listing_from.is_some()
+                    {
+                        p.index = "listing";
+                    }
                     if listing_from.is_some() {
                         LISTING_INDEX_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // Rows may hide nodes: read on until the page is full or the type ends.
                     loop {
-                        let want = limit - count;
+                        let want = if single { limit } else { limit - count };
                         let page = match &listing_from {
                             // The type's listing index carries every field this read needs.
                             Some(lp) => keys::listing_entries(&mut src, lp, ns, &base, to_end.as_deref(), after.as_deref(), want)?,
@@ -1205,8 +1450,30 @@ impl Native {
                             }
                         };
                         charge(page.len())?;
+                        if let Some(p) = plan.as_deref_mut() {
+                            p.visited += page.len();
+                        }
                         let full = page.len() == want;
                         for (k, val) in &page {
+                            if single {
+                                scanned += 1;
+                                let hit = match self.open_value(&mut src, agg, &tenant, k, val, true)? {
+                                    Opened::Fields(f, _) => {
+                                        let hit = self.admits(&v, tinfo, &f) && filter.as_ref().map_or(Ok(true), |x| x.matches(&f))?;
+                                        if let (true, Some(a)) = (hit, aggregate.as_mut()) {
+                                            a.add(&f)?;
+                                        }
+                                        hit
+                                    }
+                                    Opened::Erased => false,
+                                };
+                                if counting {
+                                    count += usize::from(hit);
+                                }
+                                if counting || !hit {
+                                    continue;
+                                }
+                            }
                             // The parent's levels and path text are known: decode the child's
                             // level only (in row form its type only; the subject key of a
                             // sealed aggregate comes from the root's step, already decoded).
@@ -1236,7 +1503,21 @@ impl Native {
                         if let Some((k, _)) = page.last() {
                             after = Some(k.clone());
                         }
-                        if (!full || count == limit)
+                        let next_text = match (full, page.last()) {
+                            (true, Some((k, _))) if single => Some(agg.seg_text(&agg.child_step(&k[ns..], parent_len, steps.last().map(|s| s.ty))?)),
+                            _ => None,
+                        };
+                        if counting {
+                            if let Some(h) = hot {
+                                h.note(&tenant, &agg.name, None);
+                            }
+                            let mut answer = json!({"count": count, "next": next_text, "scanned": scanned, "version": big(ts)});
+                            if let Some(a) = &aggregate {
+                                answer["aggregate"] = a.answer();
+                            }
+                            return Ok(Reply::Json(answer));
+                        }
+                        if (!full || count == limit || single)
                             && let Some(r) = rows.as_deref_mut()
                         {
                             // `next`: the last child's level, its key values decoded now.
@@ -1245,28 +1526,37 @@ impl Native {
                                 _ => None,
                             };
                             r.finish(Some(ts), next.as_deref());
+                            if let Some(h) = hot {
+                                h.note(&tenant, &agg.name, None);
+                            }
                             return Ok(Reply::Json(Value::Null));
                         }
-                        if !full || count == limit {
+                        if !full || count == limit || single {
                             // "next" sorts before "nodes": the object is put together around them.
                             let mut head = Vec::with_capacity(out.len() + 64);
                             head.extend_from_slice(b"{\"next\":");
-                            match last.filter(|_| full) {
-                                Some(l) => write_str(&mut head, &agg.seg_text(&l)),
-                                None => head.extend_from_slice(b"null"),
+                            match (&next_text, last.filter(|_| full && !single)) {
+                                (Some(t), _) => write_str(&mut head, t),
+                                (None, Some(l)) => write_str(&mut head, &agg.seg_text(&l)),
+                                (None, None) => head.extend_from_slice(b"null"),
                             }
                             head.push(b',');
                             head.extend_from_slice(&out[1..]);
                             head.extend_from_slice(b"],\"version\":");
                             write_big(&mut head, ts);
                             head.push(b'}');
+                            if let Some(h) = hot {
+                                h.note(&tenant, &agg.name, None);
+                            }
                             return Ok(Reply::Raw(head));
                         }
                     }
                 }
             }
         };
-        if let Some(tx) = transaction {
+        if let Some((src, ts)) = shared {
+            read(ReadView::External(src), ts)
+        } else if let Some(tx) = transaction {
             let ts = tx.read_ts();
             read(ReadView::External(tx), ts)
         } else {
@@ -1419,6 +1709,7 @@ impl Native {
                     out.extend_from_slice(b":[");
                     top.next = li + 1;
                     top.cur = Some((li, 0, 0));
+                    top.last = None;
                 }
                 let (_, read, shown) = top.cur.as_mut().unwrap();
                 if each.is_some_and(|e| *read >= e) {
@@ -1431,14 +1722,18 @@ impl Native {
                     continue;
                 }
                 if *budget == 0 {
-                    return Err(inv(format!("the tree has more than {MAX_TREE} nodes: list its children instead")));
+                    // The tree has used its nodes: the listing is cut after the last child shown
+                    // (an empty `next` when it showed none: list it from its start).
+                    let n = top.last.take().unwrap_or_default();
+                    plans.1.push((format!("{}/{}", top.path, agg.types[c.ty].name), n));
+                    let p = k[..type_end].to_vec();
+                    seek_past(&mut it, &p)?;
+                    continue;
                 }
                 *budget -= 1;
                 *read += 1;
                 let s = agg.child_step(body, top.key.len() - ns, Some(ptype))?;
-                if each == Some(*read) {
-                    top.last = Some(agg.seg_text(&s));
-                }
+                top.last = Some(agg.seg_text(&s));
                 let cpath = agg.child_path(Some(&top.path), &s);
                 let comma = *shown > 0;
                 let pi = stack.len() - 1;
@@ -1562,14 +1857,13 @@ impl Native {
                     break;
                 }
                 if *budget == 0 {
-                    return Err(inv(format!("the tree has more than {MAX_TREE} nodes: list its children instead")));
+                    plans.1.push((format!("{path}/{}", agg.types[c].name), last.take().unwrap_or_default()));
+                    break;
                 }
                 *budget -= 1;
                 // The parent's levels and path text are known: decode the child's level only.
                 let s = agg.child_step(&k[ns..], key.len() - ns, Some(ty))?;
-                if each == Some(i + 1) {
-                    last = Some(agg.seg_text(&s));
-                }
+                last = Some(agg.seg_text(&s));
                 let cpath = agg.child_path(Some(path), &s);
                 let at = kids.len();
                 if n > 0 {
@@ -1632,6 +1926,13 @@ impl Native {
         let v = self.view(app, caller)?;
         let mut pats = vec![];
         for p in paths {
+            if p.split('/').any(|seg| seg == "**") {
+                return Err(Problem::new(
+                    422,
+                    "invalid-request",
+                    format!("path {p:?}: use a native path prefix or * for a key (for example Customer/*); ** is only a grant pattern"),
+                ));
+            }
             let (agg, steps, list) = self.parse(p, true)?;
             self.admit(app, &v, &agg.guard_path(&steps, list), Access::Watch, None)?;
             pats.push((agg, steps, list));
@@ -1917,6 +2218,11 @@ pub(crate) fn need(caller: &Caller, p: oliviadb_mcp::Profile, what: &str) -> Res
 /// blocking code", https://docs.rs/tokio): a node read is a few microseconds, a listing of 64
 /// nodes tens; a subtree, a longer listing or a search is not bounded so.
 pub fn small_read(app: &App, method: &str, path: &str, q: &BTreeMap<String, String>) -> bool {
+    // One key of agent state (`POST /v1/state/get`, MCP `state_get`): one node of the state
+    // tree, read by its key like an aggregate's node.
+    if method == "POST" && path == "/v1/state/get" {
+        return true;
+    }
     if app.native.as_ref().is_some_and(|n| n.external()) {
         return false;
     }
@@ -1968,10 +2274,14 @@ pub fn listing_index_reads() -> u64 {
     LISTING_INDEX_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(crate) fn record_listing_index_read() {
+    LISTING_INDEX_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether a listing index's entries carry every field a read under `d` needs of the type:
 /// the fields the grant shows (all but `except`, or its `fields(...)`; masked ones among
 /// them) and those the profile's `rows` rules on the type test.
-fn listing_covers(v: &View, d: &Decision, ty: &TypeInfo, l: &Listing) -> bool {
+pub(crate) fn listing_covers(v: &View, d: &Decision, ty: &TypeInfo, l: &Listing) -> bool {
     if l.all {
         return true;
     }
@@ -2092,6 +2402,7 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
         && vector.is_none()
         && layout.is_none()
         && path != "/v1/txn"
+        && path != "/v1/aggregates:batchGet"
         && path != "/v1/admin/aggregates/erase"
     {
         return None;
@@ -2100,10 +2411,18 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
         return Some(Err(Problem::new(404, "not-found", "this server serves no native aggregates (configure a schema that declares some)")));
     };
     let read = "reads need the read scope (oliviadb.read)";
-    Some((|| {
+    let execute = || {
+        // Every route takes only the parameters it names (the list reads and lookups check
+        // their own); `traceparent` and `profile` are read for all of them.
+        let common = ["traceparent", "profile"];
         if proposals {
             if !app.proposals {
                 return Err(Problem::new(404, "not-found", "proposals are switched off on this server (\"proposals\": false)"));
+            }
+            if method == "GET" && path.strip_prefix("/v1/proposals").unwrap_or("").trim_matches('/').is_empty() {
+                refuse_unknown_params(q, "GET /v1/proposals", &["status", "limit", "after", "traceparent", "profile"])?;
+            } else {
+                refuse_unknown_params(q, &format!("{method} {path}"), &common)?;
             }
             let (st, v) = propose::handle(n, app, caller, method, path.strip_prefix("/v1/proposals").unwrap_or(""), q, body)?;
             return Ok((st, Reply::Json(v)));
@@ -2111,6 +2430,11 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
         if let Some(ix) = lookup {
             need(caller, oliviadb_mcp::Profile::Read, read)?;
             return Ok((200, Reply::Json(n.lookup(app, caller, ix, q)?)));
+        }
+        // The routes that check their own parameters: lookup, vector search, a read of an
+        // aggregate path.
+        if lookup.is_none() && vector.is_none() && !(method == "GET" && rest.is_some()) && !proposals {
+            refuse_unknown_params(q, &format!("{method} {path}"), &common)?;
         }
         if let Some(id) = layout {
             need(caller, oliviadb_mcp::Profile::Read, read)?;
@@ -2133,6 +2457,13 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
             need(caller, oliviadb_mcp::Profile::Read, read)?;
             return Ok((200, Reply::Json(n.search(app, caller, a, &body_obj(body)?)?)));
         }
+        if path == "/v1/aggregates:batchGet" {
+            need(caller, oliviadb_mcp::Profile::Read, read)?;
+            if method != "POST" {
+                return Err(Problem::new(405, "method-not-allowed", "batchGet uses POST"));
+            }
+            return Ok((200, Reply::Json(n.batch_get(app, caller, &body_obj(body)?)?)));
+        }
         if path == "/v1/admin/aggregates/erase" {
             need(caller, oliviadb_mcp::Profile::Admin, "erasure needs the admin profile")?;
             let (st, v) = n.erase(app, caller, &body_obj(body)?)?;
@@ -2147,6 +2478,14 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
                 let o = body_obj(body)?;
                 let r = n.write(app, caller, &[write::WriteOp::from_body("insert", p, &o)?])?;
                 Ok((201, Reply::Json(json!({"path": r["results"][0]["path"], "version": r["version"]}))))
+            }
+            ("PUT", Some(p)) => {
+                // The node's whole value: an update when it exists, an insert when not, each under its
+                // own grant (the `put` of POST /v1/txn); 201 when it was inserted.
+                let o = body_obj(body)?;
+                let r = n.write(app, caller, &[write::WriteOp::from_body("put", p, &o)?])?;
+                let st = if r["results"][0]["op"] == "insert" { 201 } else { 200 };
+                Ok((st, Reply::Json(json!({"path": r["results"][0]["path"], "op": r["results"][0]["op"], "version": r["version"]}))))
             }
             ("PATCH", Some(p)) => {
                 let o = body_obj(body)?;
@@ -2171,5 +2510,19 @@ pub fn handle_reply(app: &App, caller: &Caller, method: &str, path: &str, q: &BT
             }
             _ => Err(Problem::new(405, "method-not-allowed", format!("{method} {path}"))),
         }
-    })())
+    };
+    Some(if method == "GET" && rest.is_some() || !q.contains_key("profile") {
+        execute()
+    } else {
+        use crate::observability::{ProfileMode, profile_mode, profiled_reply};
+        (|| match profile_mode(caller, q)? {
+            None => execute(),
+            Some(ProfileMode::Stats) => {
+                let (result, stats) = oliviadb_observe::profile(execute);
+                let (status, reply) = result?;
+                Ok((status, profiled_reply(ProfileMode::Stats, Value::Null, &stats, reply)))
+            }
+            Some(ProfileMode::Explain) => Err(inv("profile=explain: use GET on an aggregate path")),
+        })()
+    })
 }

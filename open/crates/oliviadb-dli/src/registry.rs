@@ -305,6 +305,22 @@ impl System {
         self.registry_commit(0, &vec![(key(&[b"schema"]), Some(canonical.as_bytes().to_vec()))])
     }
 
+    /// The record of a schema step of `oliviadb migrate` (docs/migrations.md): its JSON, kept
+    /// with the deployed schema in the layout registry.
+    pub fn migration_step(&self, name: &str) -> Result<Option<String>> {
+        let v = self.with_registry(0, |db| db.get(&key(&[b"migration/", name.as_bytes()]), u64::MAX))?;
+        v.map(|b| String::from_utf8(b).map_err(|_| Error::Invalid("a migration record is not UTF-8".into()))).transpose()
+    }
+
+    /// Record a schema as deployed and, in the same registry commit, the migration step that
+    /// deployed it: after a crash both are there or neither is, so a step is never half done.
+    pub fn deploy_schema_step(&mut self, canonical: &str, step: &str, record: &str) -> Result<()> {
+        self.registry_commit(
+            0,
+            &vec![(key(&[b"schema"]), Some(canonical.as_bytes().to_vec())), (key(&[b"migration/", step.as_bytes()]), Some(record.as_bytes().to_vec()))],
+        )
+    }
+
     fn layout_store(&mut self, dbd: &str) -> Result<usize> {
         Ok(self.store(dbd)?.db_ix)
     }

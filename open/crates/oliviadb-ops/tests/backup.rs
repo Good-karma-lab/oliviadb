@@ -254,3 +254,74 @@ fn a_backup_that_points_outside_itself_is_refused() {
     backup::restore(&out, &[root.join("r")], None).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn table_of(dir: &Path) -> PathBuf {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("t-")).unwrap()
+}
+
+fn store_with_tables(src: &Path) {
+    let mut db = open(src, Options { memtable_bytes: 4 << 10, ..Options::default() });
+    for n in 0..200u32 {
+        db.commit(&[(format!("k{n:04}").into_bytes(), Some(vec![b'v'; 64]))]).unwrap();
+    }
+    db.flush().unwrap();
+}
+
+/// OliviaDB/oliviadb#156: a backup on the same file system is a copy; a damaged live table
+/// does not reach it. `--link` (`backup_with(.., true)`) is the opt-in for hard links.
+#[cfg(unix)]
+#[test]
+fn a_backup_shares_no_file_with_the_live_store_unless_linked() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tmp("nolink");
+    let src = root.join("s");
+    store_with_tables(&src);
+    let live = table_of(&src);
+    let out = root.join("copy");
+    backup::backup(std::slice::from_ref(&src), &out).unwrap();
+    let copy = out.join("0").join(live.file_name().unwrap());
+    assert_eq!(std::fs::metadata(&copy).unwrap().nlink(), 1, "the backup's table is a file of its own");
+    assert_ne!(std::fs::metadata(&copy).unwrap().ino(), std::fs::metadata(&live).unwrap().ino());
+    // Damage the live table in place: the backup still restores clean.
+    let mut b = std::fs::read(&live).unwrap();
+    b[20] ^= 0x10;
+    std::fs::write(&live, b).unwrap();
+    let r = root.join("r");
+    backup::restore(&out, std::slice::from_ref(&r), None).unwrap();
+    assert!(open(&r, Options::default()).check().problems.is_empty());
+    // Linked on request.
+    let src2 = root.join("s2");
+    store_with_tables(&src2);
+    let out2 = root.join("linked");
+    backup::backup_with(std::slice::from_ref(&src2), &out2, true).unwrap();
+    let t = table_of(&src2);
+    assert_eq!(std::fs::metadata(out2.join("0").join(t.file_name().unwrap())).unwrap().nlink(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// OliviaDB/oliviadb#156: restore reads what it restores; a backup damaged after it was taken
+/// is refused and leaves nothing behind. An incomplete backup says so.
+#[test]
+fn restore_verifies_checksums_and_names_an_incomplete_backup() {
+    let root = tmp("restore-verify");
+    let src = root.join("s");
+    store_with_tables(&src);
+    let out = root.join("bk");
+    let info = backup::backup(std::slice::from_ref(&src), &out).unwrap();
+    assert!(info.problems.is_empty());
+    let t = table_of(&out.join("0"));
+    let mut b = std::fs::read(&t).unwrap();
+    b[20] ^= 0x10;
+    std::fs::write(&t, b).unwrap();
+    let r = root.join("r");
+    let e = backup::restore(&out, std::slice::from_ref(&r), None).unwrap_err();
+    assert!(e.contains("damaged") && e.contains("checksum"), "{e}");
+    assert!(!r.exists(), "a failed restore leaves no directory");
+    // No BACKUP.json: the message names it, not the os error of a path.
+    let half = root.join("half");
+    std::fs::create_dir_all(half.join("0")).unwrap();
+    let e = backup::restore(&half, &[root.join("x")], None).unwrap_err();
+    assert!(e.contains("incomplete backup") && e.contains("BACKUP.json"), "{e}");
+    assert!(!e.contains("os error"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,12 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Build the core image and check it from the outside (docs/docker.md):
-# health, readiness, non-root, TLS only, the console, agent memory, MCP over HTTP,
+# health (the image's own probe, no curl in the image), readiness, non-root, TLS only, the console, agent memory, MCP over HTTP,
 # the SQL projection with a real psql (postgres:16 image, run on the same Docker
 # network), operator reports, data kept across a restart, and the image's packages
 # against docker/packages.txt; its provenance labels (the commit built) and that it holds no
 # setuid or setgid file; the container runs with the hardened flags of docs/docker.md
-# (read-only root file system, no capabilities, no new privileges); aggregate transaction
+# (read-only root file system, no capabilities, no new privileges, Docker's default seccomp
+# filter: the process's own /proc/self/status shows each); aggregate transaction
 # limits and MCP data tools configured by the environment; a server whose embedder is
 # behind a service (OLIVIADB_MODELS_BLOCK, against tools/models-mock.py in a python image,
 # OLIVIADB_PYTHON_IMAGE); a DL/I program through the server's socket on an HDAM database whose
@@ -21,6 +22,9 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE="${OLIVIADB_IMAGE:-oliviadb-allinone:test}"
 PSQL_IMAGE="${OLIVIADB_PSQL_IMAGE:-postgres:16}"
+# The image holds no curl (its health check is `oliviadb-server --health`): HTTP checks come
+# from a container of this image on the same network.
+CURL_IMAGE="${OLIVIADB_CURL_IMAGE:-curlimages/curl:8.11.1}"
 TAG="oliviadbtest$$"
 NET="$TAG-net"
 C="$TAG-oliviadb"
@@ -32,12 +36,14 @@ M="$TAG-models"
 C2="$TAG-oliviadb-models"
 VOL2="$TAG-data-models"
 C3="$TAG-oliviadb-dli"
+C4="$TAG-oliviadb-rotate"
+VOL4="$TAG-data-rotate"
 VOL3="$TAG-data-dli"
 DLI_IMAGE="$TAG-dli-client"
 cleanup() {
-  docker rm -f "$C" "$C2" "$C3" "$M" >/dev/null 2>&1 || true
+  docker rm -f "$C" "$C2" "$C3" "$C4" "$M" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
-  docker volume rm "$VOL" "$VOL2" "$VOL3" >/dev/null 2>&1 || true
+  docker volume rm "$VOL" "$VOL2" "$VOL3" "$VOL4" >/dev/null 2>&1 || true
   docker rmi "$DLI_IMAGE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -54,6 +60,12 @@ if [ "${1:-}" != "--no-build" ]; then
   esac
   ok "labels: revision $REV, source"
 fi
+
+# No tool for fetching or building in the image: no curl, wget, compilers, ssh.
+for T in curl wget gcc cc make ssh scp nc; do
+  docker run --rm --entrypoint sh "$IMAGE" -c "command -v $T" >/dev/null 2>&1 && fail "the image holds $T"
+done
+ok "the image holds no curl, wget, compiler or ssh"
 
 # No setuid or setgid file anywhere in the image.
 SUID=$(docker run --rm --entrypoint find "$IMAGE" / -xdev -type f -perm /6000 2>/dev/null || true)
@@ -85,12 +97,29 @@ start() {
 start
 ok "healthy (HEALTHCHECK on /readyz)"
 [ "$(docker exec "$C" id -u)" = "10001" ] || fail "runs as root"
-ok "runs as uid 10001"
+[ "$(docker exec "$C" id -g)" = "10001" ] || fail "runs with a group other than 10001"
+ok "runs as uid and gid 10001"
+# The hardened flags took effect (/proc/1/status of the server's own container): no effective
+# or permitted capability, no_new_privs set, a seccomp filter active (Docker's default
+# profile; mode 2 is filter mode, proc(5)), and a read-only root file system.
+ST=$(docker exec "$C" cat /proc/1/status)
+printf '%s\n' "$ST" | grep -Eq '^CapEff:[[:space:]]+0+$' || fail "capabilities left (CapEff): $(printf '%s\n' "$ST" | grep CapEff)"
+printf '%s\n' "$ST" | grep -Eq '^CapPrm:[[:space:]]+0+$' || fail "capabilities left (CapPrm)"
+printf '%s\n' "$ST" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || fail "no_new_privs is not set"
+printf '%s\n' "$ST" | grep -Eq '^Seccomp:[[:space:]]+2$' || fail "no seccomp filter: $(printf '%s\n' "$ST" | grep Seccomp:)"
+[ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$C")" = true ] || fail "root file system is writable"
+docker exec "$C" sh -c ': > /usr/local/bin/x' 2>/dev/null && fail "wrote to the root file system"
+docker exec "$C" sh -c ': > /data/x && rm /data/x' || fail "/data is not writable"
+ok "no capabilities, no_new_privs, seccomp filter, read-only root file system"
+# The health check is the image's own probe: it fails against a server that is not there.
+docker exec "$C" oliviadb-server --health 127.0.0.1:1 2>/dev/null && fail "the health probe passed on a closed port"
+docker exec "$C" oliviadb-server --health 127.0.0.1:8443 --tcp 127.0.0.1:5432 || fail "the health probe of the running server"
+ok "oliviadb-server --health: ready on the API port and the SQL port, unhealthy on a closed port"
 KEY=$(docker exec "$C" cat /data/api-key)
 SQLPW=$(docker exec "$C" cat /data/sql-password)
 
-# HTTP from a container on the same network (curl of the image itself).
-curlc() { docker run --rm --network "$NET" --entrypoint curl "$IMAGE" -sk "$@"; }
+# HTTP from a container on the same network (curl of $CURL_IMAGE).
+curlc() { docker run --rm --network "$NET" --entrypoint curl "$CURL_IMAGE" -sk "$@"; }
 [ "$(curlc -o /dev/null -w '%{http_code}' "https://$C:8443/healthz")" = "200" ] || fail "/healthz"
 [ "$(curlc -o /dev/null -w '%{http_code}' "https://$C:8443/readyz")" = "200" ] || fail "/readyz"
 curlc --max-time 5 -o /dev/null "http://$C:8443/healthz" && fail "plain HTTP answered"
@@ -185,10 +214,10 @@ done
 docker exec "$C2" grep -q '"provider": "openai"' /data/server.json || fail "OLIVIADB_MODELS_BLOCK not in server.json"
 KEY2=$(docker exec "$C2" cat /data/api-key)
 BEFORE=$(docker logs "$M" 2>&1 | grep -c embeddings || true)
-docker exec "$C2" curl -sk -H "authorization: Bearer $KEY2" -H 'content-type: application/json' \
+docker run --rm --network "container:$C2" --entrypoint curl "$CURL_IMAGE" -sk -H "authorization: Bearer $KEY2" -H 'content-type: application/json' \
   -d '{"step_id": "m-1", "thread": "t", "text": "Ann lives in Bergen.", "entities": ["Ann"], "facts": [{"entity": "Ann", "attr": "city", "value": "Bergen"}]}' \
   https://127.0.0.1:8443/v1/memory/remember -o /dev/null -w '%{http_code}' | grep -q 200 || fail "remember with the embedder behind a service"
-docker exec "$C2" curl -sk -H "authorization: Bearer $KEY2" -H 'content-type: application/json' -d '{"query": "Ann city", "budget": 300}' \
+docker run --rm --network "container:$C2" --entrypoint curl "$CURL_IMAGE" -sk -H "authorization: Bearer $KEY2" -H 'content-type: application/json' -d '{"query": "Ann city", "budget": 300}' \
   https://127.0.0.1:8443/v1/memory/recall | grep -q Bergen || fail "recall with the embedder behind a service"
 AFTER=$(docker logs "$M" 2>&1 | grep -c embeddings || true)
 [ "$AFTER" -gt "$BEFORE" ] || fail "the embedder behind the service was not asked (requests $BEFORE then $AFTER)"
@@ -250,4 +279,37 @@ printf '%s\n' "$OUT" | grep -q '^GN   GB$' || fail "the end of the database: $OU
 OUT=$(dli_program) || fail "the second DL/I run failed: $OUT"
 [ "$(printf '%s\n' "$OUT" | grep -cE '^ISRT K00[123] II$')" = 3 ] || fail "the second run's inserts: $OUT"
 ok "DL/I program through the server's socket: HDAM roots placed by OLVHASH1 as OLIVIADB_DLI_RANDOMIZERS registers it, kept in the server"
+# API keys replaced and revoked without a restart (docs/docker.md "Your own configuration",
+# docs/operations.md "Rotate keys"): the server runs on a configuration of its own in the
+# volume; the file changes; SIGHUP (docker kill --signal=HUP, forwarded by tini) makes it read
+# the keys again. Only the keys change: the container, the process and its data stay.
+docker volume create "$VOL4" >/dev/null
+hash() { docker run --rm --entrypoint oliviadb-server "$IMAGE" --hash-key "$1"; }
+rotate_conf() { # id key: the configuration with that one key
+  printf '{"dir": "/data/state", "listen": "127.0.0.1:8443", "api_keys": [{"id": "%s", "sha256": "%s", "tenant": "acme", "principal": "app", "profiles": ["read", "memory"]}]}' \
+    "$1" "$(hash "$2")" | docker run --rm -i -v "$VOL4:/data" --entrypoint sh "$IMAGE" -c 'cat > /data/server.json'
+}
+rotate_conf key-2026-q3 old-secret-key
+docker run -d --name "$C4" -v "$VOL4:/data" --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop ALL --security-opt no-new-privileges --entrypoint /usr/bin/tini "$IMAGE" -- oliviadb-server --config /data/server.json >/dev/null
+rotc() { docker run --rm --network "container:$C4" --entrypoint curl "$CURL_IMAGE" -s -o /dev/null -w '%{http_code}' -X POST \
+  -H "authorization: Bearer $1" -H 'content-type: application/json' -d '{"query": "x"}' http://127.0.0.1:8443/v1/memory/recall; }
+i=0
+until [ "$(rotc old-secret-key 2>/dev/null)" = 200 ]; do
+  i=$((i + 1)); [ $i -lt 60 ] || { docker logs "$C4" 2>&1 | tail -10 >&2; fail "the server on its own configuration did not answer"; }
+  sleep 1
+done
+[ "$(rotc new-secret-key)" = 401 ] || fail "the new key was accepted before it was configured"
+STARTED=$(docker inspect -f '{{.State.StartedAt}}' "$C4")
+rotate_conf key-2026-q4 new-secret-key
+docker kill --signal=HUP "$C4" >/dev/null
+i=0
+until [ "$(rotc new-secret-key)" = 200 ] && [ "$(rotc old-secret-key)" = 401 ]; do
+  i=$((i + 1)); [ $i -lt 30 ] || { docker logs "$C4" 2>&1 | tail -10 >&2; fail "SIGHUP did not replace the key"; }
+  sleep 1
+done
+[ "$(docker inspect -f '{{.State.StartedAt}}' "$C4")" = "$STARTED" ] || fail "the container restarted"
+docker logs "$C4" 2>&1 | grep -q 'reload of the API keys (SIGHUP): 1 keys, added \["key-2026-q4"\], removed \["key-2026-q3"\]' || fail "the reload is not in the log"
+if docker logs "$C4" 2>&1 | grep -q -e old-secret-key -e new-secret-key; then fail "a key reached the log"; fi
+ok "SIGHUP: the key replaced and the old one revoked in a running container, by id in the log"
 echo "all checks passed"

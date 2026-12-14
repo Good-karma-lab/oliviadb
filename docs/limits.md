@@ -18,10 +18,11 @@ can be changed in the server's configuration.
 | Limit | Default | Past it, the client gets | Change it |
 |---|---|---|---|
 | Connections to the network API (the listener) | 1,024 in all, 256 from one client address | the connection is closed at once | `http_limits`: `max_connections`, `max_connections_per_address` (0: no limit) |
-| Connections over the native protocol | 1,024 in all, 256 from one client address | TLS socket closed before handshake; plaintext `ERROR 503` if the refusal slot is free | `native_limits` |
-| Time to connect and send a request | TLS handshake 10 s, request head 10 s, body 60 s; a connection idle 60 s is closed (native protocol: handshake 10 s, idle 300 s) | HTTP 408 `request-timeout`, or the connection closed | `http_limits`: `handshake_timeout_ms`, `header_timeout_ms`, `body_timeout_ms`, `idle_timeout_ms`; `native_limits` |
+| Connections over the native protocol | 1,024 in all, 256 from one client address | retryable `ERROR 503` after READY if the one refusal slot is free; otherwise the socket is closed before negotiation | `native_limits` |
+| Time to connect and send a request | TLS handshake 10 s, request head 10 s, body 60 s, idle ceiling 60 s; native handshake and partial frames 10 s, idle 300 s | HTTP 408 `request-timeout`, or the connection closed | `http_limits`: `handshake_timeout_ms`, `header_timeout_ms`, `body_timeout_ms`, `idle_timeout_ms`; `native_limits` |
 | Request rate | 1,000 requests a second from one client address (bursts of 2,000), 500 a second from one caller (bursts of 1,000) | HTTP 429 `rate-limited` with `Retry-After`: wait that long and send again | `http_limits`: `requests_per_second_per_address`, `burst_per_address`, `requests_per_second_per_caller`, `burst_per_caller` (0: no limit) |
-| Requests worked on at a time | 256; a request waits at most 5 s for a place | HTTP 503 `busy`: send again later | `http_limits`: `max_blocking`, `blocking_wait_ms` |
+| Blocking requests worked on at a time, shared by HTTP and native | 256; a request waits at most 5 s for a place | HTTP or native 503 `busy`, retryable: the work did not run | `http_limits`: `max_blocking`, `blocking_wait_ms` |
+| Native requests in flight on one connection | 1,024, advertised as `max_streams` in READY | native `ERROR 429` (`P09`), retryable; the connection stays open | `native_limits.max_streams` |
 | HTTP request body | 1 MiB, including for `POST /v1/txn` and `POST /mcp` | HTTP 413 `body-too-large` | fixed |
 | Incoming native-protocol frame | 1 MiB, including the frame header | native `ERROR 413` (`P08`); connection closed | `native_limits.max_frame` |
 | A page of a list | `limit` 1 to 1,000 entries; `offset` at most 10,000 | HTTP 422 | past 10,000 entries, page on with the cursor: pass the page's `next` as `after` (no depth limit) |
@@ -30,16 +31,54 @@ can be changed in the server's configuration.
 | Context packs of agent memory | kept 24 hours, the newest 256 per principal, 16,384 per server | HTTP 404 on `memory_expand` of a dropped pack | fixed |
 | A DL/I call waiting for a lock (server) | `oliviadb serve`: 30 s; the network server: no limit unless set | `oliviadb serve`: a refusal the client retries; the network server: the program ends with U3310, backed out | `oliviadb serve --lock-wait`; the `dli` section's `programs.lock_timeout_s` |
 
+An HTTP/1 keep-alive connection waiting for its next request is also subject to the
+request-head deadline (10 s by default), so it can close before the idle ceiling.
+
 The aggregate write limits use the same handler for HTTP (including `POST /v1/txn`),
 `TXN` and `WRITE` on the native protocol, MCP's `aggregate_txn`, and Redis facade writes.
 HTTP returns the problem status directly; the native protocol sends it in an `ERROR` frame,
 MCP returns a tool error, and Redis returns `ERR` for a limit violation.
+Use a key with the `memory` scope for writes as well as an access profile granting the
+operation. The scope also covers writes to operational aggregates; it is not limited to
+agent memory.
+
+**Hot keys.** Writes that read and then change the same record (a posting with `check`, `add`
+and an insert under one account) run optimistically: a transaction that finds the record
+changed meanwhile runs again, and after 3 failed attempts it takes locks and runs the
+remaining attempts (up to 10) pessimistically. Every transaction commits, as documented, but
+the price of a hot key is latency, not errors. Measured on a 4-CPU server with 128 threads
+posting to 10 accounts: about 4,300 postings a second, p50 5 ms, p95 155 ms, p99 480 ms, the
+slowest 1.7 s, 2.1 attempts per commit; 10 hot accounts showed a worse tail than one (p99 177
+ms), because transactions on different hot records wait on each other's locks. Plan for
+the tail, not the median: spread a hot key (several counters summed on read, one account per
+worker) or accept p99 in the hundreds of milliseconds above about 100 writers to one key.
+Transactions that wait for the locks of a hot key are served in the order they came (a waiter
+that conflicts with an earlier one waits for it), so the wait of one is bounded by the
+holders ahead of it, not by how often later arrivals overtake it. The figures above were
+measured before this order was kept.
+`GET /v1/admin/stats` has `transactions`: `transactions`, `attempts`, `pessimistic_attempts`
+and `failed` since the start; `attempts` over `transactions` is the retry factor to watch (about
+1 when there is no contention, 2 or more on a hot key), and a `pessimistic_attempts` that grows
+with it says the optimistic attempts lose.
+
+Clients cap their outstanding native requests at the value advertised in READY. To shed
+blocking work sooner, lower `blocking_wait_ms`; reducing the wait does not shorten a
+transaction already running. A native change stream can resume from its last received
+position after a busy poll.
+
 The record count is the number of distinct (aggregate, root key) pairs written, including
 cascades and reference rules. The write-byte count is the sum of buffered storage keys and
 values, including internal writes such as index entries; a delete counts its key. Neither
 count measures the incoming request. An explicit `max N records` above the server ceiling,
 or a service or agent profile with cross scope when `cross_txn` is false, prevents startup.
 Agents cannot directly write across records even with cross scope.
+
+A primary-key listing of roots with children skips each intervening subtree with a seek.
+Page latency can rise as data and table counts grow, even with the same page size. On a type
+whose children are unbounded, consider a [listing index](schema-language.md#indexes). A
+ready index lets the listing walk adjacent entries instead of seeking past subtrees; include
+its displayed and filtered fields if you also want to avoid point reads. Run `oliviadb profile
+check` to find list grants over types with children and no listing index.
 
 The storage engine has a separate, fixed ceiling of 4,294,967,295 bytes (4 GiB minus one byte)
 for the **encoded WAL payload** of a commit. It also applies to DL/I units of work and
@@ -106,8 +145,8 @@ A value that would silently wrap is refused with an error naming it.
 | Depth of a tree (levels) | no separate limit; at most the number of types (254); `level` is a `u8` | `schema.rs`, `open/crates/oliviadb-dli/src/dbd.rs` | the DBD importer does not check IMS's own level limit (to be taken from the DBDGEN manual, not from memory) |
 | Key field length per level | 65 535 bytes (`key_len: u16`); a longer DBD sequence field is refused when the DBD is read, with an error naming the segment and the field | `schema.rs`, `open/crates/oliviadb-dli/src/dbd.rs` (`Dbd::parse`), `store.rs` | |
 | Placement bucket length | 255 bytes (`u8`); HDAM uses 6 | `schema.rs`, `store.rs` (`HDAM_BUCKET`) | |
-| Ordinal (twins without a unique key) | no limit; grows by one byte per 254 appends at one end | `spec/path-keys.md`, `pathkey.rs` | |
-| Path key (HPK) length | native aggregates (format 2): at most 4,096 bytes of encoded key parts per level and 8,192 bytes per path key, refused before anything is written with an error naming the bound (`spec/path-keys.md`, format 2, "Decisions"); DL/I databases (format 1): no limit (lengths are varints in the log and tables) | `oliviadb-server/src/native/keys.rs` (`MAX_KEY_PARTS`, `MAX_PATH_KEY`), `spec/storage-format.md` | a bound for format-1 path keys |
+| Ordinal (twins without a unique key) | at most 1,024 bytes (a new twin past it is refused, 422 with `limit`); grows by one byte per about 250 appends or prepends, and one per about 8 inserts at one fixed place | `spec/path-keys.md`, `pathkey.rs` | |
+| Path key (HPK) length | native aggregates (format 2): at most 4,096 bytes of encoded key parts per level and 8,192 bytes per path key, refused before anything is written with an error naming the bound (`spec/path-keys.md`, format 2, "Decisions"); a new twin whose ordinal would pass 1,024 bytes is refused with 422 and `limit` 1024, so the keys below it keep room; DL/I databases (format 1): no limit (lengths are varints in the log and tables) | `oliviadb-server/src/native/keys.rs` (`MAX_KEY_PARTS`, `MAX_PATH_KEY`), `spec/storage-format.md` | a bound for format-1 path keys |
 | Segment / value size | no limit (DBD `BYTES=` is read as a machine word; values are varint-length) | `dbd.rs`, `spec/storage-format.md` | an explicit bound; values larger than a block are stored but not measured |
 | Unit of work (commit) size | one commit is one write-ahead log record: its payload (8-byte version, varint operation count, and per operation a kind byte, a length-prefixed key and, for puts, a length-prefixed value; both lengths are varints) is at most 4 294 967 295 bytes (`wal::MAX_PAYLOAD`, the `u32` length field). A larger commit is refused before anything is written (`invalid: commit too large ...`); the engine is not poisoned and the commit has no effect. Manifest edit batches have the same bound | `open/crates/oliviadb-core/src/wal.rs`, `manifest.rs`, `db.rs` (`commit_at`) | the unit of work is buffered in memory until commit, so memory can run out well before that; this is a storage-format ceiling, not the aggregate write limit enforced by the server. Recovery need not tell an over-long record from a torn tail: none is ever written |
 | Aggregate write transaction | 4 MiB of buffered keys and values and 256 aggregate records by default, both configurable; profile scope imposes a separate record bound (above) | `open/crates/oliviadb-server/src/native/write.rs` (`Native::write`), `open/crates/oliviadb-core/src/otx.rs` (`OTx::write_bytes`) | |
@@ -124,7 +163,7 @@ A value that would silently wrap is refused with an error naming it.
 | Network API connections and deadlines | 1 024 connections, 256 from one client address (0: none); TLS handshake 10 s, request head 10 s, body 60 s (then 408 `request-timeout`), 60 s without a request in flight; over a connection limit the connection is closed at once. Server configuration `http_limits` (`max_connections`, `max_connections_per_address`, `handshake_timeout_ms`, `header_timeout_ms`, `body_timeout_ms`, `idle_timeout_ms`); the Redis facade takes the connection limits and the handshake deadline | `open/crates/oliviadb-server/src/limits.rs`, spec `server-limits.md` 8 | |
 | Network API request rates and work at a time | 1 000 requests a second from one client address (bursts of 2 000) and 500 of one caller (bursts of 1 000), then 429 `rate-limited` with `Retry-After`; 256 requests worked on at a time, a request waiting more than 5 s for a place gets 503 `busy`. `http_limits` keys `requests_per_second_per_address`, `burst_per_address`, `requests_per_second_per_caller`, `burst_per_caller` (0: no limit), `max_blocking`, `blocking_wait_ms` | `open/crates/oliviadb-server/src/limits.rs`, spec `server-limits.md` 8 | |
 | Context packs and agent state pages | packs kept for `memory_expand`: 24 hours, the newest 256 per principal, 16 384 per server (an expand of a dropped pack is 404); state pages: `limit` 1 to 1000, `offset` at most 10 000 (deeper with the cursor `next` passed as `after`, no depth bound), search vectors at most 4096 components (422 beyond); agent views of the enterprise server: 16 per principal, 1 024 in all | `open/crates/oliviadb-mcp/src/lib.rs` (`MAX_PACKS*`), `open/crates/oliviadb-memory/src/state.rs` (`MAX_PAGE`), spec `server-limits.md` 9 | a ranked search scores every candidate under its prefix for each page; a reversed list reads its namespace from the start to the cursor |
-| Native protocol connections | 1 024 connections, 256 from one client address (0: none). TLS sockets over limit close before handshake; plaintext uses one slot per listener to answer READY then ERROR 503, closing other excess sockets immediately. Handshake 10 s, idle 300 s. Server configuration `native_limits` | `open/crates/oliviadb-server/src/wire.rs`, spec `native-protocol.md` 3 | |
+| Native protocol connections | 1 024 connections, 256 from one client address (0: none). One refusal slot per listener, including TLS, answers READY then retryable ERROR 503; other excess sockets close at once. Handshake 10 s, idle 300 s. Server configuration `native_limits` | `open/crates/oliviadb-server/src/wire.rs`, spec `native-protocol.md` 3 | |
 | Findings listed by `oliviadb check` | 100 per code and database; the rest counted (`suppressed`) | `open/crates/oliviadb-dli/src/check.rs` (`MAX_PER_KIND`) | |
 | Backup copy attempts | 100 per store (the owner replaced files being copied each time); then the backup fails naming the store | `open/crates/oliviadb-ops/src/backup.rs` (`COPY_ATTEMPTS`) | |
 | Restore at an older version | not below a copy's GC watermark (error naming it); the rebuild holds the store's versions in memory | `backup.rs` (`restore`, `cut`) | a streaming rebuild; a log archive for recovery to any point |
@@ -133,8 +172,10 @@ A value that would silently wrap is refused with an error naming it.
 | Sync-point outcome records | one per client session ever seen (session id and a sequence number), never removed | `server.rs` (`uow_key`), `program.rs` (`tag_next_commit`) | removal after a retention period |
 | Exit routines named in a DBD | index maintenance (XDFLD `EXTRTN=`): registered by name (Rust `System::register_index_exit`, C `oliviadb_register_index_exit`), else the database is not opened; segment edit/compression (SEGM `COMPRTN=`): only a routine declared compression-only (`declare_compression_only`), whose segments are stored as programs see them; Data Capture (`EXIT=name`): refused, `EXIT=*` (logging only) accepted; a database naming another is refused when first used, with an error naming the routine | `open/crates/oliviadb-dli/src/system.rs`, `index.rs` | edit routines that change what programs see (COMPRTN=); synchronous Data Capture exit routines (EXIT=name); what IMS does when an index exit returns a code other than 0 or 4 (the manual gives only those two: OliviaDB fails the call with AO and no effect) |
 | IMS catalog import | catalog database records only (`oliviadb_dli::catalog_import`); one version per DBD record (a second DBD segment is refused); data set groups: every DSET becomes a DATASET statement at the top, segments are not assigned to groups | `open/crates/oliviadb-dli/src/catalog_import.rs` | the GUR call's XML documents (schemas not public); the encoding of XDFLD NULLVAL in the catalog (5 bytes, not given in the chapter: a set value is refused); Fast Path (AREA, LCH2IDX), Data Capture (CAPXDBD, CAPXSEGM), alternative field maps (MAP, CASE, CFLD, MAR, CMAR), properties, vendor segments, alternate PCBs, STARTAFT placement; a command that reads catalog records from an unload |
+| `memory_query` statements | `memory_query.scan_rows` (default 100 000 records, 100 to 10 000 000) and `memory_query.timeout_ms` (default 10 000, 100 to 120 000); a value outside the bounds stops the server at start | `open/crates/oliviadb-server/src/config.rs`, `memquery.rs`, `oliviadb-sql/src/memsql.rs` | the statement ends with SQLSTATE 54000 (records) or 57014 (time); a statement of one thread reads that thread's index and still counts against the row limit. Raising it lets one tool call read more of a tenant's memory for longer: size it against `max_blocking` |
 | Agent memory's recall index in memory | `recall_index_mb` (default 256 MiB) of caches; entity tables (one entry per entity and alias) and per-tenant statistics outside it | `open/crates/oliviadb-memory/src/diskix.rs`, spec `memory-index.md` | a tenant whose vectors exceed 60 % of the budget is searched by scanning its sealed vector entries (exact, slow); an approximate on-disk vector index is open |
 | Call statistics | one row per (program, PCB, function) in memory until `--reset`; latency percentiles at most 25 % above the true value | `open/crates/oliviadb-dli/src/stats.rs` | |
+| Native protocol on an HA node (`oliviadb-ha-node --serve`) | not served: the node opens the HTTP API (and `--sql`); `native_listen` in its configuration opens nothing | `oliviadb-ha` (enterprise repository) | a native listener on both nodes, the standby answering 503 retryable naming the primary, so that `NativePool` moves on; until then clients of a pair use HTTP (`docs/ha.md`) |
 
 ## What other systems publish
 

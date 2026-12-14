@@ -91,8 +91,9 @@ fn plan_of(sc: &Schema, g: &Grant) -> (String, bool) {
 }
 
 /// The child types a `get X/{id}/**` grant covers that the same profile also reads in pages (a
-/// `list` or `range` grant): their number is not bounded by the schema, and a tree read of a
-/// record whose subtree holds more than 1000 nodes is refused (docs/network-api.md, Reads).
+/// `list` or `range` grant) or adds nodes to (an `insert` grant: a child type declared without a
+/// bound can only grow, issue 16): their number is not bounded by the schema, and a tree read of a
+/// record whose subtree holds more than 1000 nodes is cut at 1000 (docs/network-api.md, Reads).
 fn unbounded_subtree(sc: &Schema, p: &Profile, g: &Grant) -> Option<String> {
     if g.verb != Verb::Get {
         return None;
@@ -113,16 +114,32 @@ fn unbounded_subtree(sc: &Schema, p: &Profile, g: &Grant) -> Option<String> {
     below(n, &gp.type_path(), &mut all);
     let paged: Vec<String> = all
         .into_iter()
-        .filter(|t| p.grants.iter().any(|o| matches!(o.verb, Verb::List | Verb::Range) && GrantPath::parse(&o.path).is_ok_and(|x| &x.type_path() == t)))
+        .filter(|t| {
+            p.grants.iter().any(|o| matches!(o.verb, Verb::List | Verb::Range | Verb::Insert) && GrantPath::parse(&o.path).is_ok_and(|x| &x.type_path() == t))
+        })
         .map(|t| t[gp.aggregate.len() + 1..].to_string())
         .collect();
     if paged.is_empty() {
         return None;
     }
     Some(format!(
-        "includes {}, which this profile also reads in pages (list or range), so it can grow without a bound: a tree read of a record with more than 1000 nodes is refused; read it with each=N or list it",
+        "includes {}, which this profile also lists, ranges over or inserts into, so it can grow without a bound: a tree read of a record with more than 1000 nodes is cut at 1000; read it with each=N or list it",
         paged.join(", ")
     ))
+}
+
+/// A non-leaf primary-key listing skips a subtree with a seek per row. An index keeps
+/// the listing keys together, which avoids those seeks when the index is ready.
+fn listing_advice(sc: &Schema, g: &Grant) -> Option<String> {
+    if g.verb != Verb::List {
+        return None;
+    }
+    let gp = GrantPath::parse(&g.path).ok()?;
+    let (_, node) = gp.resolve(sc).ok()?;
+    if node.children.is_empty() || node.listing_index.is_some() {
+        return None;
+    }
+    Some(format!("skips a subtree per row; consider a listing index on {} when child counts grow", gp.type_path(),))
 }
 
 /// The plan of every grant of every profile (of `only` when given).
@@ -141,11 +158,29 @@ pub fn check(sc: &Schema, only: Option<&str>) -> Vec<PathPlan> {
             let grant =
                 text.lines().find(|l| l.trim_start().starts_with(g.verb.word()) || l.trim_start().starts_with("propose")).unwrap_or("").trim().to_string();
             let plan = if scans && g.scan { format!("{plan} (declared)") } else { plan };
-            let warn = unbounded_subtree(sc, p, g);
+            let warn = unbounded_subtree(sc, p, g).or_else(|| listing_advice(sc, g));
             out.push(PathPlan { profile: p.name.clone(), grant, plan, scans, fails: scans && !g.scan, warn });
         }
     }
     out
+}
+
+/// The lines of the profiles' scope and approval declarations, which have no path to plan but
+/// which a reviewer of a profile needs to see (issue 129): `scope P: txn scope cross ...` and
+/// `approve P: approve proposals of ...`.
+pub fn declaration_lines(sc: &Schema, only: Option<&str>) -> String {
+    let mut s = String::new();
+    for p in sc.profiles.iter().filter(|p| only.is_none_or(|o| o == p.name)) {
+        if p.cross_aggregate {
+            let on = if p.txn_on.is_empty() { String::new() } else { format!(" on ({})", p.txn_on.join(", ")) };
+            let max = p.txn_max_records.map(|n| format!(" max {n} records")).unwrap_or_default();
+            s.push_str(&format!("scope {}: txn scope cross{on}{max}\n", p.name));
+        }
+        if !p.approves.is_empty() {
+            s.push_str(&format!("approve {}: approve proposals of {}\n", p.name, p.approves.join(", ")));
+        }
+    }
+    s
 }
 
 pub fn to_text(v: &[PathPlan]) -> String {

@@ -17,8 +17,28 @@ pub struct DField {
     pub ty: Type,
     /// Shown as masked text (a string) under the profile.
     pub masked: bool,
-    /// Every read shows it.
+    /// Every read shows it, and it has a value (an optional field is not `required`: its
+    /// type is the language's maybe type, null reads as none).
     pub required: bool,
+    /// The schema declares it `optional` (`spec/schema.md` 3): it may have no value, and a
+    /// patch may clear it.
+    pub optional: bool,
+}
+
+impl DField {
+    /// `min` and `max` of the field over a listing exist (`spec/native-protocol.md` 4.7):
+    /// integer, decimal, float, string, text, date and timestamp fields that the profile shows
+    /// as they are stored. Booleans, enums, bytes and references have no order.
+    pub fn orderable(&self) -> bool {
+        !self.masked
+            && matches!(self.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64 | Type::String { .. } | Type::Text | Type::Date | Type::Timestamp)
+    }
+
+    /// `sum` exists only for integer and decimal fields (a float's sum depends on the order of
+    /// the additions).
+    pub fn summable(&self) -> bool {
+        !self.masked && matches!(self.ty, Type::Int { .. } | Type::Decimal { .. })
+    }
 }
 
 /// A variant case: the discriminator's member and the case's fields.
@@ -73,6 +93,19 @@ pub struct DNode {
 }
 
 impl DNode {
+    /// Whether `put` (an update of a node that exists, an insert of one that does not, in one
+    /// transaction) is generated: the profile grants both, the type has a unique key (a `put`
+    /// names the node), and the update grant may change every field a new node sets (a `put`
+    /// that finds the node sends them all).
+    pub fn can_put(&self) -> bool {
+        if !self.insert || self.unkeyed || self.twin {
+            return false;
+        }
+        let Some(upd) = &self.update else { return false };
+        let new = self.new_fields.iter().chain(self.new_variants.iter().flat_map(|v| v.cases.iter().flat_map(|c| c.fields.iter())));
+        new.into_iter().all(|f| upd.iter().any(|u| u.name == f.name))
+    }
+
     /// The fields the model has, variant cases' fields included, as (number, name, type): the
     /// table by which the runtime reads a node written under another layout of the type
     /// (`spec/sdk-dsl.md` 1). The type is written as type descriptors write it
@@ -98,6 +131,8 @@ pub struct DIndex {
     pub parts: Vec<(String, Type)>,
     /// The aggregate's root node.
     pub root: usize,
+    /// True when the index is declared on the aggregate root itself (not a child type).
+    pub on_root: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +154,25 @@ pub struct Dsl {
     pub skipped: Vec<String>,
     /// Plural overrides of collection steps (`Txn` -> `transactions`).
     pub plurals: BTreeMap<String, String>,
+    /// Java: Jakarta Bean Validation annotations on the components of the new-node records.
+    pub validation: bool,
+    /// Java: emit Spring Data AggregateRepository interfaces and AggregateMapping configuration.
+    pub spring: bool,
+}
+
+/// The constraint of a field's type that the server checks on a write, as the type descriptor
+/// writes it (`string(40)`: UTF-8 bytes; `decimal(18,2)`: digits and fraction digits; `int32`,
+/// `uint8`: the range; `bytes(4)`: hexadecimal of exactly that many bytes). Generated code gives it
+/// to the runtime, which refuses a value before it is sent (the same 422 the server answers).
+/// None for the types that have no limit of this kind (text, dates, enums, floats, booleans).
+pub fn limit_text(t: &Type) -> Option<String> {
+    match t {
+        Type::String { len, .. } => Some(format!("string({len})")),
+        Type::Decimal { precision, scale } => Some(format!("decimal({precision},{scale})")),
+        Type::Int { bits, signed } => Some(format!("{}int{bits}", if *signed { "" } else { "u" })),
+        Type::Bytes(n) => Some(format!("bytes({n})")),
+        _ => None,
+    }
 }
 
 /// How typed code is generated.
@@ -130,6 +184,13 @@ pub struct DslOptions {
     pub package: Option<String>,
     /// `Type=plural` overrides.
     pub plurals: BTreeMap<String, String>,
+    /// Java: Jakarta Bean Validation annotations (`--validation`) on the components of the
+    /// new-node records: `@Size(max = n)` (a UTF-8 byte count is at least the character count, so a
+    /// string it refuses, the server refuses too, not the other way round), `@Digits`, `@Min`/`@Max`,
+    /// `@NotNull` on required fields. They need `jakarta.validation:jakarta.validation-api`.
+    pub validation: bool,
+    /// Java: emit Spring Data AggregateRepository interfaces and AggregateMapping beans (`--spring`).
+    pub spring: bool,
 }
 
 /// The layout id of a node type (`spec/schema.md` 4.1, "Layouts of the schema language").
@@ -153,7 +214,7 @@ pub fn plural(word: &str) -> String {
 }
 
 fn dfield(f: &Field, masked: bool, required: bool) -> DField {
-    DField { number: f.number, name: f.name.clone(), ty: f.ty.clone(), masked, required }
+    DField { number: f.number, name: f.name.clone(), ty: f.ty.clone(), masked, required: required && !f.optional, optional: f.optional }
 }
 
 /// Split a node type's fields into plain fields and variant cases.
@@ -276,7 +337,7 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
             for ix in sc.indexes.iter().filter(|i| i.vector.is_none()) {
                 let agg = ix.on.split('/').next().unwrap_or("");
                 let Some(&root) = b.by.get(agg) else { continue };
-                indexes.push(DIndex { name: ix.name.clone(), unique: ix.unique, parts: index_parts(sc, ix)?, root });
+                indexes.push(DIndex { name: ix.name.clone(), unique: ix.unique, parts: index_parts(sc, ix)?, root, on_root: !ix.on.contains('/') });
             }
         }
         Some(p) => {
@@ -297,6 +358,7 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
                     b.nodes[i].update = Some(n.all_fields().filter(|f| names.contains(f.name.as_str())).map(|f| dfield(f, false, false)).collect());
                 }
             }
+            let mut tree_listings = BTreeSet::new();
             for m in &api.methods {
                 match &m.kind {
                     Kind::Get { node, tree, .. } => {
@@ -315,6 +377,7 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
                                 b.nodes[xi].tree = true;
                                 for (_, c) in api.nodes[x].tree.iter().flatten() {
                                     let ci = b.by[&api.nodes[*c].tpath];
+                                    tree_listings.insert(ci);
                                     if !b.nodes[xi].tree_children.contains(&ci) {
                                         b.nodes[xi].tree_children.push(ci);
                                     }
@@ -337,7 +400,13 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
                     Kind::Update { .. } => {}
                     Kind::Lookup { index, root: Some(r), .. } => {
                         let ix = sc.index(index).unwrap();
-                        indexes.push(DIndex { name: ix.name.clone(), unique: ix.unique, parts: index_parts(sc, ix)?, root: b.by[&api.nodes[*r].tpath] });
+                        indexes.push(DIndex {
+                            name: ix.name.clone(),
+                            unique: ix.unique,
+                            parts: index_parts(sc, ix)?,
+                            root: b.by[&api.nodes[*r].tpath],
+                            on_root: !ix.on.contains('/'),
+                        });
                     }
                     Kind::Lookup { index, root: None, .. } => {
                         skipped.push(format!("lookup {index}: the profile does not show the record's root, which the typed lookup answers"))
@@ -355,6 +424,13 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
                         }
                     }
                 }
+            }
+            // The profile guard already allows these child listings without a grant limit
+            // (the API includes them in a tree only when Access::List { limit: None } succeeds).
+            // Apply this after explicit list/range grants so their order cannot hide the grant.
+            for i in tree_listings {
+                b.nodes[i].list = true;
+                b.nodes[i].list_limit = None;
             }
             skipped.extend(api.skipped.iter().cloned());
         }
@@ -375,6 +451,8 @@ pub fn dsl_model(sc: &Schema, opts: &DslOptions) -> Result<Dsl, String> {
         searches,
         skipped,
         plurals: opts.plurals.clone(),
+        validation: opts.validation,
+        spring: opts.spring,
     })
 }
 
@@ -423,5 +501,55 @@ mod tests {
         assert_eq!(plural("Batch"), "Batches");
         assert_eq!(plural("Policy"), "Policies");
         assert_eq!(plural("Day"), "Days");
+    }
+
+    // OliviaDB/oliviadb#120. The limits are the ones the server's codec enforces on a write
+    // (`codec.rs`: `put_text`, `parse_decimal`, `put_be`), so each is a type descriptor.
+    #[test]
+    fn limits_are_the_types_descriptors() {
+        let t = |s: &str| {
+            limit_text(
+                &crate::parse::parse(&format!("schema t version 1\naggregate A {{ key id: string(8)\n 1 f: {s} }}\n")).unwrap().aggregates[0].root.fields[0].ty,
+            )
+        };
+        assert_eq!(t("string(40)").as_deref(), Some("string(40)"));
+        assert_eq!(t("decimal(18,2)").as_deref(), Some("decimal(18,2)"));
+        assert_eq!(t("int32").as_deref(), Some("int32"));
+        assert_eq!(t("uint8").as_deref(), Some("uint8"));
+        assert_eq!(t("text"), None);
+        assert_eq!(t("bool"), None);
+    }
+
+    const SCHEMA: &str = "schema t version 1\naggregate A {\n key id: string(8)\n 1 name: string(20)\n 2 amount: decimal(18,2)\n 3 n: uint8\n}\n";
+
+    #[test]
+    fn generated_code_carries_the_limits() {
+        let sc = crate::parse::parse(SCHEMA).unwrap();
+        let text = |lang, validation| {
+            let opts = DslOptions { validation, ..Default::default() };
+            generate(&sc, lang, &opts).unwrap().into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n")
+        };
+        let py = text(Lang::Python, false);
+        assert!(py.contains("limit=\"string(20)\"") && py.contains("limit=\"decimal(18,2)\"") && py.contains("limit=\"uint8\""), "{py}");
+        let rs = text(Lang::Rust, false);
+        assert!(rs.contains("(\"name\", \"string(20)\")") && rs.contains("(\"amount\", \"decimal(18,2)\")") && rs.contains("(\"n\", \"uint8\")"), "{rs}");
+        let ts = text(Lang::Ts, false);
+        assert!(ts.contains("limit: \"string(20)\"") && ts.contains("limit: \"decimal(18,2)\""), "{ts}");
+        // A JSON Schema of each new node, with the limits as standard keywords and `x-oliviadb-limit`.
+        assert!(ts.contains("maxLength: 20, \"x-oliviadb-limit\": \"string(20)\"") && ts.contains("minimum: 0, maximum: 255"), "{ts}");
+        assert!(ts.contains("pattern: \"^[+-]?\\\\d+(\\\\.\\\\d{1,2})?$\""), "{ts}");
+        // Python: the limits as `Annotated` metadata of the new classes.
+        assert!(py.contains("Annotated[str, _c.MaxLen(20)]") && py.contains("_c.Digits(18, 2)") && py.contains("_c.Ge(0), _c.Le(255)"), "{py}");
+        // Bean Validation annotations only with the option.
+        assert!(!text(Lang::Java, false).contains("jakarta.validation"));
+        let java = text(Lang::Java, true);
+        for want in [
+            "@jakarta.validation.constraints.Size(max = 20)",
+            "@jakarta.validation.constraints.Digits(integer = 16, fraction = 2)",
+            "@jakarta.validation.constraints.Max(255L)",
+            "@jakarta.validation.constraints.NotNull",
+        ] {
+            assert!(java.contains(want), "{want} in {java}");
+        }
     }
 }

@@ -21,6 +21,22 @@ other containers' CPU before each target in `.load.jsonl`; `compare.py` prints t
 **fails when two targets disagree on any call** (below). A trial: `BENCH_CUSTOMERS=400
 BENCH_OPS=800 BENCH_PROGRAMS="1 4"`.
 
+### Ordered DL/I calls
+
+For an A/B on the same binaries and data, run once with `BENCH_CALL_GROUPS=0` (default)
+then with `BENCH_CALL_GROUPS=1`. The latter needs an ABI 18 JNI library and the Java binding
+with `Pcb.callGroup` and `Pcb.callGroupSync` on `BENCH_DLI_CLASSPATH` (an absolute jar or classes
+directory). With it the online mix's update is GHU, then REPL and the sync point in one request
+(`callGroupSync`: two round trips, not three), and `batch-update` sends the REPL before each of
+its sync points together with the sync point.
+Only `olivia-server` changes: the load sends up to 2,048 prepared ISRTs per request, and
+`batch-update` sends each REPL with the next GHN unless a sync point intervenes. Both statuses
+are counted separately and the CRC still covers the same calls. `call_groups` records the
+number of folded pairs, so `calls - call_groups` is the workload's database-call request
+count for `batch-update` (separate from sync and scheduling frames). The driver prints the
+load duration and number of insert requests on stderr. The online workload still needs the
+GHU result to compute the replacement and has a sync between updates; it uses no groups.
+
 ## The data
 
 `lib/BANKDB.dbd`, a HIDAM database: CUSTOMER (200 bytes, key CUSTNO 10), ACCOUNT under it (120

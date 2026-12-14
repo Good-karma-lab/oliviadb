@@ -2,9 +2,14 @@
 //! Aggregate exact cosine kNN: hand-derived neighbors and distances, independent of the
 //! index results (cosine distance is 1 - the dot product of unit vectors).
 
+#[path = "support/collector.rs"]
+mod collector;
+
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::text::{Embedder, Reranker};
 use oliviadb_memory::{Config, Memory};
+use oliviadb_observe::Protocol;
+use oliviadb_observe::otlp::{Config as OtlpConfig, Otlp, Transport};
 use oliviadb_server::auth::{AuthConfig, Caller};
 use oliviadb_server::native;
 use oliviadb_server::{AccessProfiles, App, MemoryOnly};
@@ -159,6 +164,41 @@ fn maintain(app: &App) -> usize {
 }
 fn paths(v: &Value) -> Vec<&str> {
     v["results"].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn vector_work_spans_only_name_phases() {
+    let dir = Temp::new("observe");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (endpoint, rx) = rt.block_on(collector::start(true));
+    let otlp = Otlp::start(&OtlpConfig { transport: Some(Transport::Http), endpoint: Some(endpoint), metrics: false, ..OtlpConfig::default() }, "vector-test")
+        .unwrap();
+    let db = app(&dir.0, &format!("{BASE}{VECTOR}"), Arc::new(Axes::default()));
+    let edit = caller("edit", "t");
+    post(&db, &edit, "Doc/PRIVATE", json!({"title":"east", "team":"red"}));
+    post(&db, &edit, "Doc/PRIVATE/Note/1", json!({"summary":"west", "private":"north", "topic":"arts"}));
+    let maintenance = otlp.observe.request(Protocol::Native, "vector.maintain", None, false);
+    assert_eq!(maintenance.run(|| maintain(&db)), 1);
+    maintenance.finish(200);
+    let search = otlp.observe.request(Protocol::Native, "vector.search", None, false);
+    let result = search.run(|| knn(&db, &caller("limited", "t"), json!({"query":"east", "rerank":true})));
+    assert_eq!(paths(&result), ["Doc/PRIVATE/Note/1"]);
+    search.finish(200);
+    otlp.flush().unwrap();
+    let (traces, _) = collector::collected(&rx);
+    for (parent, child) in [
+        ("vector.maintain", "index.vector.maintain"),
+        ("index.vector.maintain", "model.embed"),
+        ("vector.search", "model.embed"),
+        ("vector.search", "model.rerank"),
+    ] {
+        assert!(
+            traces.iter().any(|span| span.name == parent && traces.iter().any(|s| s.parent_span_id == span.span_id && s.name == child)),
+            "missing {parent} -> {child}"
+        );
+    }
+    let payload = format!("{traces:?}");
+    assert!(!payload.contains("PRIVATE") && !payload.contains("north") && !payload.contains("east"));
 }
 
 #[test]

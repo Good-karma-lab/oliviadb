@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Core DL/I test-suite mutation ratchet (docs/conformance-mutation.md).
+# Format: <class>  <mutation-id>  <caught|missed>
+# tools/dli-mutation.sh fails if any entry marked `caught` becomes `missed`.
+twin-order        twin-order-first-last              caught
+twin-order        twin-order-here-after              caught
+twin-order        twin-order-here-unpositioned-last  missed
+gnp-parentage     gnp-boundary-leak-one              caught
+gnp-parentage     gnp-boundary-level-eq              caught
+gnp-parentage     gnp-overwrites-parentage           caught
+status-code       status-gb-as-ge                    caught
+status-code       status-ge-as-gb                    caught
+status-code       status-ii-as-ok                    caught
+status-code       status-ga-gk-as-ok                 caught
+kfb-update        kfb-skip-get                       caught
+kfb-update        kfb-skip-isrt                      caught
+kfb-update        kfb-skip-ge                        caught
+unsuccessful-pos  pos-after-gn-ge-unchanged          caught
+unsuccessful-pos  pos-after-gnp-ge-to-end            caught
+unsuccessful-pos  pos-after-ii-unchanged             caught
+hold-and-update   repl-allow-key-change              caught
+hold-and-update   repl-drop-hold                     caught
+hold-and-update   dlet-allow-key-change              missed

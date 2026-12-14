@@ -22,7 +22,7 @@ when you would do this: [Legacy & DL/I](legacy.md).
   you unpacked and put it on `PATH`:
 
     ```sh
-    export OLIVIADB_HOME=$PWD/oliviadb-v0.4.0-x86_64-unknown-linux-gnu
+    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.0-x86_64-unknown-linux-gnu
     export PATH=$OLIVIADB_HOME:$PATH
     ```
 
@@ -308,7 +308,8 @@ cat > config.json <<EOF
                "tenant": "acme", "principal": "batch", "profiles": ["read"]}],
  "dli": {"store": "parts", "library": "lib", "runtime": "ascii-be",
          "views": {"batch": "view.psb"},
-         "programs": {"unix": "dli.sock", "grants": {"batch": ["PARTPSB"]}}}}
+         "programs": {"unix": "dli.sock", "record_prefetch_bytes": 262144, "pattern_bytes": 262144,
+                      "grants": {"batch": ["PARTPSB"]}}}}
 EOF
 oliviadb-server --config config.json >> server.log 2>&1 &
 echo $! > oliviadb.pid
@@ -324,6 +325,9 @@ curl -fsS http://127.0.0.1:8080/readyz
   key). `programs.unix`: a Unix socket for programs on the server's host (no TLS: its file
   permissions guard it; the key is still checked). Programs on other hosts use the native
   protocol over TLS (`native_listen`, port 7655, with `tls` configured).
+* `programs.record_prefetch_bytes`: the most bytes the server sends ahead of a program that
+  reads a whole database record (see "Fewer round trips" below); 262144 is the default, 0 turns it
+  off. `programs.pattern_bytes`: the same for the call patterns of a program ("Patterns" below).
 * `views`: who may read the databases over HTTP, and through which view PSB (step 5).
 * The server holds `parts/` while it runs: in-process programs cannot open it until it stops.
 
@@ -410,8 +414,8 @@ The exit code says the result: 0 clean, 1 warnings, 2 errors, 3 the check could 
 ## 6. Extract and load
 
 Moving data between stores, and into OliviaDB from IMS, is a load. `oliviadb extract`
-writes a database as OliviaDB's text extract (one JSON line per segment, in hierarchic
-sequence, the bytes kept); `oliviadb load` loads it into a store, here a new one:
+writes a database as OliviaDB's text extract (one JSON line per database record, with
+its segments nested under `children` in hierarchic sequence, the bytes kept); `oliviadb load` loads it into a store, here a new one:
 
 <!-- test: guide-dli/08-extract-load.sh -->
 ```sh
@@ -446,6 +450,83 @@ When you are done, stop the server: `kill $(cat oliviadb.pid)`.
     difference.
     ```
 
+## Fewer round trips: read-ahead and the whole record
+
+Through a server every DL/I call is a round trip. Two things cut them down without changing what
+a program sees: the same calls, the same statuses, the same data, the same locks as when each
+call is made alone (`spec/dli-programs.md` 3.6).
+
+**Read-ahead of a walk.** After a GN, GNP, GHN or GHNP that returned a segment, the server runs
+the same call again and sends the results with the answer; the program's next identical calls
+are answered from them. How many calls the library asks for follows the program, separately for
+each PCB: it starts at 4, doubles while the program takes every result (a sweep of 3,000 roots
+takes ten requests), and after a walk that stopped early it becomes the length of that walk, so a
+program that reads ten roots at a time is sent about one result it does not use per walk, not a
+thousand. A result the program is not given costs it nothing: its locks go (for GHN too) when the
+program makes any other call, and another program that needs the record is not made to wait.
+
+**The whole record after a GU.** A program that reads a segment and then its dependents (a GU of
+a customer, then GNP until GE) is given the GU and its GNPs in one answer. The library asks for
+them once it has seen the program make a GU and then at once an unqualified GNP on a PCB; the
+server runs the GNPs under the segment the GU found, up to `programs.record_prefetch_bytes`
+bytes (256 KiB by default) and 1,024 calls, and not at all when the PCB is sensitive to one
+segment type only. The record is one range of keys, so it is read in one pass. A record the
+limit cuts is read on by the walk's read-ahead.
+
+**Patterns: a dossier of several kinds of segment in one request.** The two read-aheads above
+only cover calls that repeat unchanged. A program that reads a customer by GU, then its `ACCT`
+segments by `GNP` with an SSA, then its `TXN` segments by `GNP` with another, makes calls the
+server cannot guess. The library learns them instead: it watches the retrieval calls (GU, GN
+and GNP) a program makes on one database PCB. When a call comes again that has the shape of the
+one that began the repetition before (a GU of any customer has the same shape), the calls between
+are one repetition: each call with its SSAs and the length of its I/O area, and a run of identical
+calls (the GNPs of one type until GE) counted as one step that goes on while it succeeds. From the
+next repetition on, the first call carries that pattern, the server runs the steps after it, and
+its answer holds the results. A pattern that ends where the next call is the first one again (a
+walk by GN) goes round and round, up to the window the library asks for, and ends at GB.
+
+Nothing else about the program changes. A result is given to the program only when its next call
+is exactly the one the pattern predicted (same function, same SSAs, same I/O area length, same
+PCB mask); at the first call that differs the rest is dropped, the server puts the program back
+where its own calls would have left it and its locks go, and the call is made as if there had
+been no pattern. A GE in the middle goes on to the next step, a GB or any other status ends the
+run, and the server never runs a hold call (GHU, GHN, GHNP) or an update ahead: a pattern that
+contains one is not run. The locks a program holds and what it reads of another program's
+changes are those of calls made one by one, as for the read-aheads above.
+
+When it does not apply: SSAs whose values change from one repetition to the next (a GNP
+qualified on a key the program computes) end the pattern at that call, so that part is
+read call by call; calls on another PCB, any update or hold call, or a different order break the
+repetition in progress and nothing is learned from it; a pattern is kept per program and PCB for
+as long as the program runs (a new program starts without one); a PCB with PROCOPT GO, a
+Fast Path or GSAM PCB is not run ahead; and the answer stops at `programs.pattern_bytes` and at
+the window, which follows the program as the walk's does.
+
+| Switch | Where | Effect |
+|---|---|---|
+| `OLIVIADB_DLI_PATTERN=0` | library (also the connect option `pattern`) | learn no patterns and send none |
+| `programs.pattern_bytes` | server configuration | the most bytes of one pattern's results sent ahead; `0` turns it off and the server does not offer it |
+
+The admin statistics count `pattern_learned` (patterns the server was sent that differ from the
+last one on the PCB), `pattern_aheads`, `pattern_hits` (a pattern's results given in full),
+`pattern_misses` (some left) and `pattern_unused` (the results left). The test
+`a_repeated_dossier_is_read_in_one_request_after_its_pattern_is_learned` reads 60 customers and
+their accounts with and without it; the numbers are in the [benchmarks](benchmarks.md).
+
+For DL/I programs run in their own process, measured against a DL/I-to-JDBC adapter on PostgreSQL, see [the evidence page](performance.md).
+
+| Switch | Where | Effect |
+|---|---|---|
+| `OLIVIADB_DLI_READ_AHEAD=N` | library | the most calls asked for at once, 1024 by default; `0`: no read-ahead of any kind |
+| `OLIVIADB_DLI_RECORD_PREFETCH=0` | library (also the connect option `record_prefetch`) | never ask for the record after a GU; walks are still read ahead |
+| `programs.record_prefetch_bytes` | server configuration | the most bytes of one record sent ahead; `0` turns the server's side off |
+
+Both are on by default; set the switches to see what a program does without them. The server's
+admin statistics (`GET /v1/admin/stats`, section `dli_server`) count `requests` (round trips),
+`read_aheads`, `ahead_results` and `ahead_unused` (results sent and not used), so the round trips
+of a dossier are the difference of `requests` over the dossiers read. The settings above are in
+the table below, and the `programs.record_prefetch_bytes` key is in the configuration of step 4.
+
 ## Every setting
 
 **The library** (`liboliviadb_dli`, and the Rust, Java and Python bindings that load it):
@@ -458,11 +539,14 @@ When you are done, stop the server: `kill $(cat oliviadb.pid)`.
 | `OLIVIADB_DLI_CA_FILE` | the platform's roots | a CA file for the server's certificate | unset |
 | `OLIVIADB_DLI_SERVER_NAME` | the host of `OLIVIADB_DLI_SERVER` | the name the server's certificate must carry | unset |
 | `OLIVIADB_DLI_STORE` | the server's default store | the store, when the server serves several | unset |
+| `OLIVIADB_DLI_READ_AHEAD` | 1024 | the most calls asked of the server to run ahead of a GN, GNP, GHN, GHNP or after a GU; the window follows the program (above) | `0` |
+| `OLIVIADB_DLI_RECORD_PREFETCH` | on | the database record after a GU in the GU's answer, when the program was seen to read it | `0` |
+| `OLIVIADB_DLI_PATTERN` | on | the call patterns of a program, learned and sent with its first call of a repetition (above) | `0` |
 | `OLIVIADB_DLI_LIB` | the system's library search path (Rust); the copy in the wheel (Python) | the `liboliviadb_dli` file the Rust and Python bindings load | unset |
 | `OLIVIADB_JNI_LIB`, system property `oliviadb.jni.lib` | the copy in the jar | the JNI library the Java binding loads | unset |
 
 A host can give the same settings in code: `oliviadb_connect(address, options)` with a JSON
-object (`key`, `key_file`, `ca_file`, `server_name`, `store`). A server that cannot be reached
+object (`key`, `key_file`, `ca_file`, `server_name`, `store`, `read_ahead`, `record_prefetch`, `pattern`). A server that cannot be reached
 or refuses the key fails the open with the reason in `oliviadb_last_error()`; the library
 never opens the store itself instead.
 
@@ -479,6 +563,7 @@ API](network-api.md#dli-programs)):
 | `randomizers` | none: an HDAM or PHDAM database is refused, naming its module | the installation's randomizing modules: `{"MODULE": "lib.so"}` (the module name of the DBD's `RMNAME=`, or `*` for every module not named, to a shared library that exports `oliviadb_randomizer`), or `"OLVHASH1"` for OliviaDB's own; see [HDAM and PHDAM root order](integration.md#hdam-and-phdam-root-order-your-own-randomizing-routine) |
 | `programs.grants` | required with `programs` | `{"principal": ["PSB", ...]}`: who may schedule which PSB |
 | `programs.unix` | none | a Unix socket for programs on the server's host |
+| `programs.record_prefetch_bytes` | 262144 | the most bytes of a database record sent with the answer of a GU (0: none) |
 | `programs.lock_timeout_s` | off: wait until granted or a deadlock is found | a call that waited this long ends its program with U3310, backed out |
 
 At least one of `views` and `programs` is required. In the container image the same keys are
@@ -496,7 +581,7 @@ A deadlock ends one program with BC (when it issued INIT STATUS GROUPB) or U0777
 modes. A program whose connection ends is backed out to its last commit point; after a
 lost commit (`OLIVIADB_LOST`, -5) `oliviadb_outcome` says whether it committed.
 
-**The C ABI version.** `oliviadb_abi_version()` returns 16 in this release. Each version
+**The C ABI version.** `oliviadb_abi_version()` returns 18 in this build. Each version
 only added functions; a program built for an older version keeps working. What each version
 added: [embedding the DL/I layer](integration.md#c-abi-versions).
 
@@ -636,8 +721,18 @@ prints.
 <dependency>
   <groupId>com.olivia-db</groupId>
   <artifactId>oliviadb-dli</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
 </dependency>
+```
+
+That jar is about 23 MB because it holds all four platforms. To ship one platform, depend on the
+classes alone and on that platform's library, each its own classifier of the same artifact
+(`slim`; `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`); the loader finds the
+library on the class path whichever jar holds it:
+
+```xml
+<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.0</version><classifier>slim</classifier></dependency>
+<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.0</version><classifier>linux-x86_64</classifier></dependency>
 ```
 
 <!-- test: dli-java/Main.java -->

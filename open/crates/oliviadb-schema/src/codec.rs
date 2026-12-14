@@ -19,6 +19,10 @@
 //! | `text` | in the tail: varint length, UTF-8 | variable | string |
 //! | `ref` | in the tail: varint length, the target's path | variable | string |
 //!
+//! A node type with optional fields has presence bytes at the end of the fixed area (a set bit:
+//! the field has a value; `spec/schema.md` 4.1); an absent field's slot holds the type's default
+//! bytes and a `text` or `ref` has the empty tail entry.
+//!
 //! The fixed fields come first; then, for each `variant on`, an area as long as its
 //! longest case, where the fields of the case the discriminator selects lie (zeros
 //! otherwise); then the tail of `text` fields, each a varint length and its bytes. Each
@@ -62,7 +66,7 @@ fn shape(t: &Type) -> Result<Option<Shape>, String> {
 /// The shape of a fixed field: (length, encoding, scale, signed).
 type Shape = (usize, String, u32, bool);
 
-fn field_json(number: u32, name: &str, ty: &Type, offset: usize, (len, enc, scale, signed): Shape) -> Json {
+fn field_json(number: u32, name: &str, ty: &Type, offset: usize, (len, enc, scale, signed): Shape, bit: Option<usize>) -> Json {
     let mut o: Obj = BTreeMap::new();
     o.insert("number".into(), Json::Int(number as i64));
     o.insert("name".into(), Json::Str(name.into()));
@@ -77,6 +81,10 @@ fn field_json(number: u32, name: &str, ty: &Type, offset: usize, (len, enc, scal
         o.insert("signed".into(), Json::Bool(false));
     }
     o.insert("type".into(), type_json(ty));
+    if let Some(b) = bit {
+        o.insert("optional".into(), Json::Bool(true));
+        o.insert("bit".into(), Json::Int(b as i64));
+    }
     Json::Obj(o)
 }
 
@@ -88,14 +96,16 @@ pub fn layout_json(n: &NodeType) -> Result<Json, String> {
     let mut off = 0usize;
     let mut common: Vec<_> = n.fields.iter().collect();
     common.sort_by_key(|f| f.number);
+    // The optional fields take the bits of the presence bytes in field-number order.
+    let bits: BTreeMap<u32, usize> = common.iter().filter(|f| f.optional).enumerate().map(|(i, f)| (f.number, i)).collect();
     for f in common {
         match shape(&f.ty).map_err(|e| format!("{}.{}: {e}", n.name, f.name))? {
             Some(sh) => {
                 let len = sh.0;
-                fields.push(field_json(f.number, &f.name, &f.ty, off, sh));
+                fields.push(field_json(f.number, &f.name, &f.ty, off, sh, bits.get(&f.number).copied()));
                 off += len;
             }
-            None => tail.push(tail_json(f, None)),
+            None => tail.push(tail_json(f, None, bits.get(&f.number).copied())),
         }
     }
     let mut variants = vec![];
@@ -111,11 +121,11 @@ pub fn layout_json(n: &NodeType) -> Result<Json, String> {
             for f in cf {
                 let Some(sh) = shape(&f.ty).map_err(|e| format!("{}.{}: {e}", n.name, f.name))? else {
                     // In the tail, present when the case is selected.
-                    case_tail.push(tail_json(f, Some((v.discriminator, &c.values))));
+                    case_tail.push(tail_json(f, Some((v.discriminator, &c.values)), None));
                     continue;
                 };
                 let len = sh.0;
-                fs.push(field_json(f.number, &f.name, &f.ty, o, sh));
+                fs.push(field_json(f.number, &f.name, &f.ty, o, sh, None));
                 o += len;
             }
             area = area.max(o - base);
@@ -128,7 +138,15 @@ pub fn layout_json(n: &NodeType) -> Result<Json, String> {
         off += area;
     }
     tail.extend(case_tail);
+    let presence = (!bits.is_empty()).then(|| {
+        let p = obj(vec![("offset", Json::Int(off as i64)), ("length", Json::Int(bits.len().div_ceil(8) as i64))]);
+        off += bits.len().div_ceil(8);
+        p
+    });
     let mut o: Obj = BTreeMap::new();
+    if let Some(p) = presence {
+        o.insert("presence".into(), p);
+    }
     o.insert("node_type".into(), Json::Str(n.name.clone()));
     o.insert("length".into(), Json::Int(off as i64));
     o.insert("fields".into(), Json::Arr(fields));
@@ -139,7 +157,7 @@ pub fn layout_json(n: &NodeType) -> Result<Json, String> {
     Ok(Json::Obj(o))
 }
 
-fn tail_json(f: &crate::ir::Field, when: Option<(u32, &[String])>) -> Json {
+fn tail_json(f: &crate::ir::Field, when: Option<(u32, &[String])>, bit: Option<usize>) -> Json {
     let mut v = vec![
         ("number", Json::Int(f.number as i64)),
         ("name", Json::Str(f.name.clone())),
@@ -149,6 +167,10 @@ fn tail_json(f: &crate::ir::Field, when: Option<(u32, &[String])>) -> Json {
     if let Some((d, values)) = when {
         v.push(("discriminator", Json::Int(d as i64)));
         v.push(("values", Json::Arr(values.iter().map(|x| Json::Str(x.clone())).collect())));
+    }
+    if let Some(b) = bit {
+        v.push(("optional", Json::Bool(true)));
+        v.push(("bit", Json::Int(b as i64)));
     }
     obj(v)
 }
@@ -166,6 +188,8 @@ struct Slot {
     length: usize,
     scale: u32,
     ty: Type,
+    /// The bit of the presence bytes of an optional field.
+    bit: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +209,12 @@ pub struct Codec {
     fixed: Vec<Slot>,
     cases: Vec<Case>,
     tail: Vec<Tail>,
+    /// The presence bytes: offset in the fixed area and length.
+    presence: Option<(usize, usize)>,
+    /// The `backfill` values of the type's required fields (only [`Codec::of`] knows them: a
+    /// backfill is not part of a layout): what a version written while a field was optional reads
+    /// as when it has no value.
+    backfills: Vec<(String, Json)>,
     placed: OnceLock<(Vec<Placed>, Vec<PlacedCase>)>,
 }
 
@@ -196,6 +226,7 @@ struct Tail {
     name: String,
     ty: Type,
     when: Option<(u32, Vec<String>)>,
+    bit: Option<usize>,
 }
 
 /// A field of a layout, as [`Codec::fields`] lists them.
@@ -206,6 +237,8 @@ pub struct FieldInfo {
     pub ty: Type,
     /// The field belongs to a variant case.
     pub in_case: bool,
+    /// The field may have no value.
+    pub optional: bool,
 }
 
 fn slot(j: &Json, f: &oliviadb_core::layout::Field) -> Result<Slot, String> {
@@ -215,7 +248,11 @@ fn slot(j: &Json, f: &oliviadb_core::layout::Field) -> Result<Slot, String> {
     if want.0 != f.length || want.2 != f.scale {
         return Err(format!("field {}: its length or scale does not fit its type", f.name));
     }
-    Ok(Slot { number: f.number, name: f.name.clone(), offset: f.offset, length: f.length, scale: f.scale, ty })
+    let bit = j.get("bit").and_then(|v| v.as_int()).map(|b| b as usize);
+    if j.get("optional").and_then(|v| v.as_bool()) == Some(true) && bit.is_none() {
+        return Err(format!("field {}: optional without a presence bit", f.name));
+    }
+    Ok(Slot { number: f.number, name: f.name.clone(), offset: f.offset, length: f.length, scale: f.scale, ty, bit })
 }
 
 impl Codec {
@@ -241,15 +278,80 @@ impl Codec {
             }
             let values = || t.get("values").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|x| x.as_str().map(String::from)).collect();
             let when = t.get("discriminator").and_then(|v| v.as_int()).map(|d| (d as u32, values()));
-            tail.push(Tail { number: n as u32, name: name.to_string(), ty, when });
+            let bit = t.get("bit").and_then(|v| v.as_int()).map(|b| b as usize);
+            tail.push(Tail { number: n as u32, name: name.to_string(), ty, when, bit });
         }
-        Ok(Codec { node_type: l.node_type.clone(), id: l.id(), length: l.length, fixed, cases, tail, placed: OnceLock::new() })
+        let presence = match cj.get("presence") {
+            None => None,
+            Some(p) => {
+                let off = p.get("offset").and_then(|v| v.as_int()).ok_or("presence without offset")? as usize;
+                let len = p.get("length").and_then(|v| v.as_int()).ok_or("presence without length")? as usize;
+                if off + len > l.length {
+                    return Err("the presence bytes lie outside the fixed area".into());
+                }
+                Some((off, len))
+            }
+        };
+        let bits = fixed.iter().filter_map(|s| s.bit).chain(tail.iter().filter_map(|t| t.bit));
+        if bits.clone().max().is_some_and(|m| presence.is_none_or(|(_, len)| m >= len * 8)) {
+            return Err("an optional field's presence bit lies outside the presence bytes".into());
+        }
+        Ok(Codec { node_type: l.node_type.clone(), id: l.id(), length: l.length, fixed, cases, tail, presence, backfills: vec![], placed: OnceLock::new() })
     }
 
     /// The codec of a node type's current layout.
     pub fn of(n: &NodeType) -> Result<Codec, String> {
         let (l, _) = Layout::from_json(&layout_json(n)?).map_err(|e| e.to_string())?;
-        Codec::new(&l)
+        let mut c = Codec::new(&l)?;
+        for f in n.all_fields() {
+            if let Some(b) = &f.backfill {
+                c.backfills.push((f.name.clone(), backfill_value(&f.ty, b).map_err(|e| format!("{}.{}: backfill {b:?}: {e}", n.name, f.name))?));
+            }
+        }
+        Ok(c)
+    }
+
+    /// Whether a version written with `older` can hold no value for a field that is required
+    /// under this layout and has a `backfill`: the field is optional in `older`.
+    pub fn backfills_over(&self, older: &Codec) -> bool {
+        older.fixed.iter().any(|s| s.bit.is_some() && self.backfills.iter().any(|(n, _)| *n == s.name))
+    }
+
+    /// The fields a version written with an older layout read as under this one: a null of a
+    /// field that is required here and has a `backfill` becomes the backfill value.
+    pub fn backfill_fields(&self, fields: &mut [(String, Json)]) {
+        for (k, v) in fields.iter_mut() {
+            if matches!(v, Json::Null)
+                && let Some((_, b)) = self.backfills.iter().find(|(n, _)| n == k)
+            {
+                *v = b.clone();
+            }
+        }
+    }
+
+    /// `data` (written with this layout) with the backfill value of `cur` in every field that is
+    /// absent and required under `cur`, its presence bit set; `None` when nothing is absent.
+    pub fn backfill_bytes(&self, cur: &Codec, data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let Some((off, _)) = self.presence else { return Ok(None) };
+        let mut out: Option<Vec<u8>> = None;
+        for s in &self.fixed {
+            let (Some(b), Some((_, v))) = (s.bit, cur.backfills.iter().find(|(n, _)| *n == s.name)) else { continue };
+            if self.present(data, Some(b)) {
+                continue;
+            }
+            let d = out.get_or_insert_with(|| data.to_vec());
+            encode_value(&s.ty, s.scale, v, &mut d[s.offset..s.offset + s.length]).map_err(|e| format!("{}.{}: backfill: {e}", self.node_type, s.name))?;
+            d[off + b / 8] |= 1 << (b % 8);
+        }
+        Ok(out)
+    }
+
+    /// Whether an optional field has a value in `data` (a required field always has one).
+    fn present(&self, data: &[u8], bit: Option<usize>) -> bool {
+        match (bit, self.presence) {
+            (Some(b), Some((off, _))) => data.get(off + b / 8).is_some_and(|x| x >> (b % 8) & 1 == 1),
+            _ => true,
+        }
     }
 
     /// Whether a conditional tail field's case is selected by `data`'s fixed area.
@@ -281,6 +383,10 @@ impl Codec {
         }
         let mut out = vec![];
         for s in &self.fixed {
+            if !self.present(data, s.bit) {
+                out.push((s.name.clone(), Json::Null));
+                continue;
+            }
             out.push((s.name.clone(), decode_value(&s.ty, s.scale, &data[s.offset..s.offset + s.length]).map_err(|e| bad(format!("{}: {e}", s.name)))?));
         }
         for c in self.selected(data).map_err(bad)? {
@@ -296,7 +402,11 @@ impl Codec {
             let name = &t.name;
             let n = oliviadb_core::codec::get_varint(data, &mut p).map_err(|_| bad(format!("{name}: truncated")))? as usize;
             let b = data.get(p..p.saturating_add(n)).ok_or_else(|| bad(format!("{name}: truncated")))?;
-            out.push((name.clone(), Json::Str(String::from_utf8(b.to_vec()).map_err(|_| bad(format!("{name}: not UTF-8")))?)));
+            if !self.present(data, t.bit) {
+                out.push((name.clone(), Json::Null));
+            } else {
+                out.push((name.clone(), Json::Str(String::from_utf8(b.to_vec()).map_err(|_| bad(format!("{name}: not UTF-8")))?)));
+            }
             p += n;
         }
         if p != data.len() {
@@ -311,8 +421,29 @@ impl Codec {
         let mut data = vec![0u8; self.length];
         let mut used = 0;
         let get = |name: &str| fields.get(name).ok_or_else(|| format!("{}: field {name} missing", self.node_type));
+        let mut set_bits: Vec<usize> = vec![];
         for s in &self.fixed {
-            encode_value(&s.ty, s.scale, get(&s.name)?, &mut data[s.offset..s.offset + s.length]).map_err(|e| format!("{}.{}: {e}", self.node_type, s.name))?;
+            let slot = &mut data[s.offset..s.offset + s.length];
+            if let Some(b) = s.bit {
+                // An optional field: missing or null is absent (its slot holds the type's default).
+                match fields.get(&s.name) {
+                    None | Some(Json::Null) => {
+                        used += usize::from(fields.contains_key(&s.name));
+                        encode_value(&s.ty, s.scale, &default_value(&s.ty), slot).map_err(|e| format!("{}.{}: {e}", self.node_type, s.name))?;
+                    }
+                    Some(v) => {
+                        encode_value(&s.ty, s.scale, v, slot).map_err(|e| format!("{}.{}: {e}", self.node_type, s.name))?;
+                        set_bits.push(b);
+                        used += 1;
+                    }
+                }
+                continue;
+            }
+            let v = get(&s.name)?;
+            if matches!(v, Json::Null) {
+                return Err(format!("{}.{}: the field is required; null is not a value of it", self.node_type, s.name));
+            }
+            encode_value(&s.ty, s.scale, v, slot).map_err(|e| format!("{}.{}: {e}", self.node_type, s.name))?;
             used += 1;
         }
         for c in self.selected(&data)? {
@@ -327,17 +458,47 @@ impl Codec {
                 continue;
             }
             let name = &t.name;
-            let Json::Str(t) = get(name)? else { return Err(format!("{}.{name}: a string expected", self.node_type)) };
+            if let Some(b) = t.bit {
+                match fields.get(name) {
+                    None | Some(Json::Null) => {
+                        used += usize::from(fields.contains_key(name));
+                        oliviadb_core::codec::put_varint(&mut data, 0);
+                        continue;
+                    }
+                    Some(_) => set_bits.push(b),
+                }
+            }
+            let v = get(name)?;
+            if matches!(v, Json::Null) {
+                return Err(format!("{}.{name}: the field is required; null is not a value of it", self.node_type));
+            }
+            let Json::Str(t) = v else { return Err(format!("{}.{name}: a string expected", self.node_type)) };
             oliviadb_core::codec::put_varint(&mut data, t.len() as u64);
             data.extend_from_slice(t.as_bytes());
             used += 1;
+        }
+        if let Some((off, _)) = self.presence {
+            for b in set_bits {
+                data[off + b / 8] |= 1 << (b % 8);
+            }
         }
         if used != fields.len() {
             let known: Vec<&str> = self.names().collect();
             if let Some(x) = fields.keys().find(|k| !known.contains(&k.as_str())) {
                 return Err(format!("{}: no field {x}", self.node_type));
             }
-            let x = fields.keys().find(|k| !self.fixed.iter().any(|s| s.name == **k) && !self.tail.iter().any(|t| t.name == **k && t.when.is_none())).unwrap();
+            // The given field that no selected case holds: the one that is wrong (not the first
+            // field of any case, which may be the right one).
+            let mut chosen: Vec<&str> = self.fixed.iter().map(|s| s.name.as_str()).collect();
+            for c in self.selected(&data)? {
+                chosen.extend(c.fields.iter().map(|s| s.name.as_str()));
+            }
+            for t in &self.tail {
+                if self.tail_selected(t, &data[..self.length])? {
+                    chosen.push(t.name.as_str());
+                }
+            }
+            let x = fields.keys().find(|k| !chosen.contains(&k.as_str())).unwrap_or_else(|| fields.keys().next().unwrap());
             return Err(format!("{}: field {x} belongs to a variant case the discriminator does not select", self.node_type));
         }
         Ok(data)
@@ -354,20 +515,31 @@ impl Codec {
 
     /// Every field of the layout with its number and type.
     pub fn fields(&self) -> Vec<FieldInfo> {
-        let mut v: Vec<FieldInfo> = self.fixed.iter().map(|s| FieldInfo { number: s.number, name: s.name.clone(), ty: s.ty.clone(), in_case: false }).collect();
-        v.extend(
-            self.cases.iter().flat_map(|c| c.fields.iter().map(|s| FieldInfo { number: s.number, name: s.name.clone(), ty: s.ty.clone(), in_case: true })),
-        );
-        v.extend(self.tail.iter().map(|t| FieldInfo { number: t.number, name: t.name.clone(), ty: t.ty.clone(), in_case: t.when.is_some() }));
+        let mut v: Vec<FieldInfo> = self
+            .fixed
+            .iter()
+            .map(|s| FieldInfo { number: s.number, name: s.name.clone(), ty: s.ty.clone(), in_case: false, optional: s.bit.is_some() })
+            .collect();
+        v.extend(self.cases.iter().flat_map(|c| {
+            c.fields.iter().map(|s| FieldInfo { number: s.number, name: s.name.clone(), ty: s.ty.clone(), in_case: true, optional: s.bit.is_some() })
+        }));
+        v.extend(self.tail.iter().map(|t| FieldInfo {
+            number: t.number,
+            name: t.name.clone(),
+            ty: t.ty.clone(),
+            in_case: t.when.is_some(),
+            optional: t.bit.is_some(),
+        }));
         v
     }
 
     /// The fields of this layout that `older` (an earlier layout of the type) does not
-    /// have, each with its type's default ([`default_value`]): what a version written
-    /// with `older` reads as under this layout, and what a change of it adds.
+    /// have, each with its type's default ([`default_value`]), or null when it is optional:
+    /// what a version written with `older` reads as under this layout, and what a change of it
+    /// adds.
     pub fn defaults_since(&self, older: &Codec) -> Vec<(String, Json)> {
         let had: Vec<u32> = older.fields().iter().map(|f| f.number).collect();
-        self.fields().into_iter().filter(|f| !had.contains(&f.number)).map(|f| (f.name, default_value(&f.ty))).collect()
+        self.fields().into_iter().filter(|f| !had.contains(&f.number)).map(|f| (f.name, if f.optional { Json::Null } else { default_value(&f.ty) })).collect()
     }
 }
 
@@ -386,6 +558,29 @@ pub fn default_value(t: &Type) -> Json {
         Type::Float64 => Json::Num("0.0".into()),
         Type::Enum(v) => Json::Str(v.first().map(|x| x.name.clone()).unwrap_or_default()),
     }
+}
+
+/// A `backfill` (the value's text form, `spec/schema.md` 7) as the JSON value of its type, or
+/// why it is not one: `"0"` for an integer, `"12.50"` for a decimal, `"2000-01-01"` for a date,
+/// `"false"` for a bool, a member's name for an enum. Checked against the type's encoder.
+pub fn backfill_value(ty: &Type, text: &str) -> Result<Json, String> {
+    let v = match ty {
+        Type::Int { .. } => int_json(text.parse::<i128>().map_err(|_| format!("{text:?} is not an integer"))?),
+        Type::Bool => match text {
+            "true" => Json::Bool(true),
+            "false" => Json::Bool(false),
+            _ => return Err(format!("{text:?} is not true or false")),
+        },
+        Type::Float64 => {
+            text.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(|| format!("{text:?} is not a number"))?;
+            Json::Num(text.to_string())
+        }
+        _ => Json::Str(text.to_string()),
+    };
+    if let Some((len, _, scale, _)) = shape(ty)? {
+        encode_value(ty, scale, &v, &mut vec![0u8; len])?;
+    }
+    Ok(v)
 }
 
 fn raw_text(b: &[u8]) -> Result<String, String> {
@@ -465,7 +660,7 @@ pub fn compare_value(ty: &Type, a: &Json, b: &Json) -> Result<(bool, Option<std:
     Ok((ord == Some(std::cmp::Ordering::Equal), ord))
 }
 
-fn decimal_text(unscaled: i128, scale: u32) -> String {
+pub fn decimal_text(unscaled: i128, scale: u32) -> String {
     let neg = unscaled < 0;
     let digits = unscaled.unsigned_abs().to_string();
     let s = scale as usize;
@@ -620,7 +815,14 @@ pub fn parse_timestamp(s: &str) -> Result<i64, String> {
         }
         _ => return Err(bad()),
     };
-    Ok(days * 86_400_000_000 + ((h * 60 + mi) * 60 + sec) * 1_000_000 + frac - offset)
+    let micros = days * 86_400_000_000 + ((h * 60 + mi) * 60 + sec) * 1_000_000 + frac - offset;
+    // Normalised to UTC the value must still be a year the text form writes with four digits
+    // (0001..9999): a value the server returns can then be written back (issue 125).
+    let (lo, hi) = (parse_date("0001-01-01").map_err(|_| bad())? * 86_400_000_000, (parse_date("9999-12-31").map_err(|_| bad())? + 1) * 86_400_000_000 - 1);
+    if micros < lo || micros > hi {
+        return Err(format!("{s:?} is outside 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z in UTC"));
+    }
+    Ok(micros)
 }
 
 /// A decimal's text (`-12.5`, `3`, `0.25`) as the unscaled integer at `scale`; more
@@ -646,7 +848,7 @@ pub fn parse_decimal(s: &str, precision: u32, scale: u32) -> Result<i128, String
     Ok(if neg { -v } else { v })
 }
 
-fn packed_decode(b: &[u8]) -> Result<i128, String> {
+pub fn packed_decode(b: &[u8]) -> Result<i128, String> {
     let mut v: i128 = 0;
     for (i, &x) in b.iter().enumerate() {
         let (hi, lo) = (x >> 4, x & 15);
@@ -685,7 +887,7 @@ fn packed_encode(v: i128, out: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn be_int(b: &[u8], signed: bool) -> i128 {
+pub fn be_int(b: &[u8], signed: bool) -> i128 {
     let mut v: i128 = if signed && b.first().is_some_and(|x| x & 0x80 != 0) { -1 } else { 0 };
     for &x in b {
         v = (v << 8) | x as i128;
@@ -930,10 +1132,25 @@ pub fn unservable(a: &crate::ir::Aggregate) -> Option<String> {
 /// Where a field of a plain layout ([`Codec::is_plain`]) lies in a node's data.
 #[derive(Debug, Clone)]
 pub enum FieldAt {
-    /// In the fixed area.
-    Fixed { offset: usize, length: usize, scale: u32, ty: Type },
-    /// The n-th field of the tail (`text`, `ref`).
-    Tail(usize),
+    /// In the fixed area; `presence` for an optional field: the byte of the presence bytes
+    /// and the mask of its bit (a set bit: the field has a value).
+    Fixed { offset: usize, length: usize, scale: u32, ty: Type, presence: Option<(usize, u8)> },
+    /// The n-th field of the tail (`text`, `ref`), with its `presence` as above.
+    Tail(usize, Option<(usize, u8)>),
+}
+
+impl FieldAt {
+    /// The presence byte and mask of an optional field.
+    pub fn presence(&self) -> Option<(usize, u8)> {
+        match self {
+            FieldAt::Fixed { presence, .. } | FieldAt::Tail(_, presence) => *presence,
+        }
+    }
+
+    /// Whether the field has a value in a node's fixed area `data` (a required field always has).
+    pub fn is_present(&self, data: &[u8]) -> bool {
+        self.presence().is_none_or(|(i, m)| data.get(i).is_some_and(|b| b & m != 0))
+    }
 }
 
 impl Codec {
@@ -949,10 +1166,21 @@ impl Codec {
         if !self.is_plain() {
             return None;
         }
-        let mut v: Vec<(String, FieldAt)> =
-            self.fixed.iter().map(|s| (s.name.clone(), FieldAt::Fixed { offset: s.offset, length: s.length, scale: s.scale, ty: s.ty.clone() })).collect();
-        v.extend(self.tail.iter().enumerate().map(|(i, t)| (t.name.clone(), FieldAt::Tail(i))));
+        let mut v: Vec<(String, FieldAt)> = self
+            .fixed
+            .iter()
+            .map(|s| {
+                (s.name.clone(), FieldAt::Fixed { offset: s.offset, length: s.length, scale: s.scale, ty: s.ty.clone(), presence: self.presence_of(s.bit) })
+            })
+            .collect();
+        v.extend(self.tail.iter().enumerate().map(|(i, t)| (t.name.clone(), FieldAt::Tail(i, self.presence_of(t.bit)))));
         Some(v)
+    }
+
+    /// The byte of the presence bytes and the mask of an optional field's bit.
+    fn presence_of(&self, bit: Option<usize>) -> Option<(usize, u8)> {
+        let (b, (off, _)) = (bit?, self.presence?);
+        Some((off + b / 8, 1 << (b % 8)))
     }
 
     /// The tail fields of a plain layout's `data`, in order, into `out` (cleared first);
@@ -979,9 +1207,12 @@ impl Codec {
     /// A field's value as [`Codec::decode`] gives it (`tails` from [`Codec::tail_of`]).
     pub fn decode_at(&self, at: &FieldAt, data: &[u8], tails: &[&[u8]]) -> Result<Json, String> {
         let bad = |m: String| format!("{} ({}): {m}", self.node_type, self.id);
+        if !at.is_present(data) {
+            return Ok(Json::Null);
+        }
         match at {
-            FieldAt::Fixed { offset, length, scale, ty } => decode_value(ty, *scale, &data[*offset..*offset + *length]).map_err(bad),
-            FieldAt::Tail(i) => Ok(Json::Str(String::from_utf8(tails[*i].to_vec()).map_err(|_| bad("a text field that is not UTF-8".into()))?)),
+            FieldAt::Fixed { offset, length, scale, ty, .. } => decode_value(ty, *scale, &data[*offset..*offset + *length]).map_err(bad),
+            FieldAt::Tail(i, _) => Ok(Json::Str(String::from_utf8(tails[*i].to_vec()).map_err(|_| bad("a text field that is not UTF-8".into()))?)),
         }
     }
 
@@ -990,13 +1221,17 @@ impl Codec {
     /// caller writes [`Codec::decode_at`]'s value as it writes any number).
     pub fn write_json(&self, at: &FieldAt, data: &[u8], tails: &[&[u8]], out: &mut Vec<u8>) -> Result<bool, String> {
         let bad = |m: String| format!("{} ({}): {m}", self.node_type, self.id);
+        if !at.is_present(data) {
+            out.extend_from_slice(b"null");
+            return Ok(true);
+        }
         let (ty, scale, b) = match at {
-            FieldAt::Tail(i) => {
+            FieldAt::Tail(i, _) => {
                 let t = std::str::from_utf8(tails[*i]).map_err(|_| bad("a text field that is not UTF-8".into()))?;
                 write_json_str(out, t);
                 return Ok(true);
             }
-            FieldAt::Fixed { offset, length, scale, ty } => (ty, *scale, &data[*offset..*offset + *length]),
+            FieldAt::Fixed { offset, length, scale, ty, .. } => (ty, *scale, &data[*offset..*offset + *length]),
         };
         match ty {
             Type::String { .. } => write_json_str(out, raw_str(b).map_err(bad)?),
@@ -1070,6 +1305,9 @@ pub struct Placed {
     pub offset: usize,
     pub length: usize,
     pub scale: u32,
+    /// An optional field: the byte of the presence bytes in the fixed area and the bit in it
+    /// (0 least significant); a set bit means the field has a value.
+    pub presence: Option<(usize, u8)>,
 }
 
 /// A variant case of a layout: its discriminator field, the stored values that select it,
@@ -1090,8 +1328,16 @@ impl Codec {
     /// Every field with its place: the common fixed fields and the unconditional and
     /// conditional tail fields in order, then the variant cases with their fields.
     pub fn placed(&self) -> (Vec<Placed>, Vec<PlacedCase>) {
-        let slot =
-            |s: &Slot| Placed { number: s.number, name: s.name.clone(), ty: s.ty.clone(), tail: false, offset: s.offset, length: s.length, scale: s.scale };
+        let slot = |s: &Slot| Placed {
+            number: s.number,
+            name: s.name.clone(),
+            ty: s.ty.clone(),
+            tail: false,
+            offset: s.offset,
+            length: s.length,
+            scale: s.scale,
+            presence: self.presence.zip(s.bit).map(|((off, _), b)| (off + b / 8, (b % 8) as u8)),
+        };
         let mut v: Vec<Placed> = self.fixed.iter().map(slot).collect();
         v.extend(self.tail.iter().enumerate().map(|(i, t)| Placed {
             number: t.number,
@@ -1101,6 +1347,7 @@ impl Codec {
             offset: i,
             length: 0,
             scale: 0,
+            presence: self.presence.zip(t.bit).map(|((off, _), b)| (off + b / 8, (b % 8) as u8)),
         }));
         let cases = self
             .cases
@@ -1121,6 +1368,10 @@ impl Codec {
     /// reader of the native protocol's rows decodes like any stored field.
     pub fn default_bytes(&self, number: u32) -> Option<Vec<u8>> {
         let f = self.fields().into_iter().find(|f| f.number == number)?;
+        if f.optional {
+            // Absent: the descriptor's empty default (`spec/native-protocol.md` 5).
+            return Some(vec![]);
+        }
         let v = default_value(&f.ty);
         match shape(&f.ty).ok()? {
             Some((len, _, scale, _)) => {

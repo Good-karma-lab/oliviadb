@@ -214,12 +214,14 @@ async fn bounds_and_grants_inside_a_cross_transaction() {
     assert_eq!(v["type"], "https://olivia-db.com/problems/txn-too-large");
     assert_eq!(v["retryable"], false);
     assert!(v["detail"].as_str().unwrap().ends_with("profile payments: one transaction writes 4 records; its bound is txn scope cross max 3 records"), "{v}");
+    assert_eq!((&v["limit"], &v["scope"], &v["grant"]), (&json!(3), &json!("cross"), &json!("txn scope cross")), "{v}");
     assert_eq!(balance(a, "C4").await, "100.00", "nothing written");
     // on (Customer): a customer with a merchant is 403; the merchant alone is its grant's.
     let m1 = json!({"op": "update", "path": "Merchant/M1", "fields": {"name": "Shop 2"}});
     let (st, v) = call(a, "POST", "/v1/txn", "k-pay", Some(json!({"ops": [credit("C1"), m1.clone()]}))).await;
     assert_eq!(st, 403, "{v}");
     assert!(v["detail"].as_str().unwrap().ends_with("profile payments: one transaction writes Merchant/M1, outside txn scope cross on (Customer)"), "{v}");
+    assert_eq!((&v["scope"], &v["records"]), (&json!("cross"), &json!(["Merchant/M1"])), "{v}");
     assert_eq!(balance(a, "C1").await, "101.00", "nothing written");
     let (st, v) = call(a, "POST", "/v1/txn", "k-pay", Some(json!({"ops": [m1]}))).await;
     assert_eq!(st, 200, "{v}");
@@ -267,6 +269,8 @@ async fn bounds_and_grants_inside_a_cross_transaction() {
         v["detail"].as_str().unwrap().ends_with("profile teller: one transaction writes Customer/C1 and Customer/C2; its scope is one aggregate record"),
         "{v}"
     );
+    // Issue 94: a service tells this 403 from "not granted" by its members.
+    assert_eq!((&v["scope"], &v["records"]), (&json!("aggregate"), &json!(["Customer/C1", "Customer/C2"])), "{v}");
     // The metrics (spec server-limits.md 7): committed several-record transactions (the
     // three-customer credit, ledger's two), the merchant alone is one record; refused by
     // status.
@@ -297,6 +301,7 @@ async fn the_byte_limit_holds_for_every_transaction() {
     assert_eq!(v["type"], "https://olivia-db.com/problems/txn-too-large");
     let d = v["detail"].as_str().unwrap();
     assert!(d.starts_with("one transaction writes ") && d.ends_with(" bytes; this server's txn_limits.max_bytes is 8192"), "{v}");
+    assert_eq!((&v["limit"], &v["scope"]), (&json!(8192), &json!("server")), "{v}");
     assert_eq!(entries(a, "C1").await, 1, "nothing written");
 }
 

@@ -65,4 +65,13 @@ impl Memtable {
     pub fn iter(&self) -> std::collections::btree_map::Iter<'_, IKey, Option<Vec<u8>>> {
         self.map.iter()
     }
+
+    /// The entries of the user keys below `key` (all of them when `None`), for a walk
+    /// backwards (`.rev()`).
+    pub fn range_before(&self, key: Option<&[u8]>) -> std::collections::btree_map::Range<'_, IKey, Option<Vec<u8>>> {
+        match key {
+            Some(k) => self.map.range(..IKey { key: k.to_vec(), ver: Reverse(u64::MAX) }),
+            None => self.map.range::<IKey, _>(..),
+        }
+    }
 }

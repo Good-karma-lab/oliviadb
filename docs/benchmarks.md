@@ -1836,6 +1836,63 @@ Reading it:
   the CPU of read-ahead batches for GNP, and the engine's single lock at 16 programs. The next
   fixes are in the handoff notes of this branch.
 
+## DL/I server: retrievals and read-aheads share the system (host measurement, 2026-12-08)
+
+The DL/I server held its whole `System` behind one mutex, so 16 programs made their calls
+one at a time, and a dossier's read-ahead batch (up to 64 calls) ran with everything else
+locked out. The profile of 16 programs through the server showed 30 % of the server threads'
+samples waiting for that mutex (`run_call`, `settle_ahead`), against a few percent of
+samples doing DL/I work. The change (core, `oliviadb-dli-serve`): GU, GN, GNP and their hold
+forms, and the calls a read-ahead runs ahead, hold the system shared (as the in-process
+library already did, `Program::call_shared`); the lock table keeps each program's read-ahead
+state apart so several read aheads run at once; a call that waits for a lock no longer
+sleeps on the system mutex's condition variable. Program isolation is the lock table's and
+unchanged (a call takes its record's lock before it gives the segment, or waits having
+changed nothing; committed data changes only at a commit point, which holds the system
+alone).
+
+**What was measured, and what was not.** The Docker daemon of this host stopped answering
+while the image for the Docker comparison was building (the host disk was full), so the
+Docker series of `bench/dli-jdbc/run.sh` with PostgreSQL could not be repeated. The same
+harness was run with the server as a process on the host (loopback, TLS, the same
+`BANKPSB`, 20,000 customers, `BENCH_NO_DOCKER=1`, `BENCH_WORKLOADS`), the base commit
+(`origin/main` 3732094) and this change alternately, two rounds each, every run behind
+`bench/quiet.sh`. Every call checksum is equal between the two. There is **no adapter column
+here** and the numbers are not comparable with the tables above: the round trip is a loopback
+hop, not Docker's network. Raw records: `bench/published/2026-12-08-shared-hold/`.
+
+| Workload | Programs | Base (round 1 / 2) | Shared hold (round 2 / 1) | Change |
+|---|---:|---:|---:|---:|
+| GU of a customer | 1 | 32,617 / 30,826 | 32,664 / 32,653 | level |
+| GU of a customer | 16 | 90,496 / 91,490 | 138,348 / 141,778 | 1.5 times |
+| Dossier (GU and 23 GNP) | 1 | 5,499 / 5,374 | 5,403 / 5,554 | level |
+| Dossier | 16 | 11,386 / 11,575 | 18,102 / 17,915 | 1.6 times |
+| Online mix with commits | 1 | 985 / 1,010 | 970 / 979 | level (host full flush) |
+| Online mix with commits | 16 | 2,539 / 2,546 | 2,702 / 2,707 | level (host full flush) |
+| Batch update | 1 | 13,214 / 11,884 | 12,982 / 12,904 | level |
+
+Sharing the system lock did not cut round trips: the batch update still sent each GHN and
+REPL separately, while the adapter fetched 64 held rows at once. The measurement above
+predates ordered call groups; the 16-program commit path remains a separate question.
+
+## DL/I server: ordered call groups
+
+The server can run a REPL or DLET followed by the next get hold in one request. It returns
+both results before the application makes another call, and does not run the get hold if
+the update fails. This avoids preserving a speculative position or replacing a get-hold
+lock with a share lock. Ordinary synchronous calls and the online mix are unchanged: the
+online update needs its GHU result to compute the replacement, then commits before the
+next operation. See [DL/I programs §3.7](spec/dli-programs.md#37-ordered-database-call-groups).
+
+In the 2,000-customer fixture, a batch sweep of 4,000 accounts has 8,005 database calls
+(including the repositioning GUs and the terminal GHN), of which 3,996 pairs fit in groups.
+That is 4,009 database-call requests rather than 8,005, excluding sync and scheduling
+frames. The adapter sends one update per account plus the keyset reads. For fixture load,
+46,000 ISRTs take 24 grouped insert requests instead of 46,000 individual requests, at the
+same 500-customer sync cadence. A separate PgJDBC trace counted 185 frontend Syncs, 176 of
+them forced drains, during the same fixture load: six `executeBatch` invocations do not
+mean six wire round trips.
+
 ## Every protocol of one server (2026-12-08)
 
 `bench/protocols/run.sh`: one server on the host (`oliviadb-server`, every front end on
@@ -1916,3 +1973,1199 @@ What the table shows, in the project's order:
 * **HTTP**: 147,000 gets and 79,000 pages (native: 159,000 and 113,000), lookup 135,000.
 * **Redis facade**: 88,000 gets, 880 writes. **Mem0-compatible routes**: 260 adds and 217
   searches a second (search costs 5.9 ms of server CPU).
+
+# DL/I server: where the time went, and what changed (2026-12-12)
+
+**In short.** Against the adapter on PostgreSQL the DL/I server is now level on GU (1 and 16
+programs: within the run-to-run spread) and has closed most of the gap on dossiers and
+sweeps; it still loses the dossier (slightly), the sweep at 16 programs (about half), the
+online mix and the batch update. **The goal "faster than the adapter on every workload" is
+not reached**; the rows below say by how much.
+
+## Where the time went (evidence)
+
+* **A read-ahead was a task on the blocking pool.** A call that asked for read-ahead
+  (`DLI_CALL_AHEAD`, up to 64 GN or GNP results) was not answered where it was received: it
+  went to `spawn_blocking`, which costs a task, a pool thread and two wake-ups per request,
+  and its batch of calls ran while other calls were queued behind the pool. A CPU profile of
+  the server over a whole-database GN pass (samply, 2 kHz, host, `oliviadb-server` with
+  debug symbols) put 51 % of the samples under `read_ahead`, run from blocking-pool threads,
+  and 62 % of them under `call_shared` on those threads, with the pool's wake-ups visible
+  as kernel samples; the same call run on the receiving task is what the change does.
+  The profile of a GU load showed no such cost: 40 % of the server's samples in the engine
+  (`Table::get` 28 %), 45 % in TLS and the two socket calls, nothing in locks.
+* **Batch updates cost one round trip per call.** 200 101 calls for 100 000 records; the
+  adapter updates a row per statement but fetches 64 held rows at once.
+* **The engine's cost per GN is the limit at 16 programs.** A GN served from a read-ahead costs
+  3.3 µs of server CPU with one program and 7 µs with 16 (`docker stats`, same table below),
+  against the adapter's 2.1 µs per row; the container has 4 CPUs, so 465 000 GNs a second
+  use about 3 of them. Each GN opens a cursor and seeks (`Program::next_any`,
+  `DbIter::seek`: 33 % of the samples of a sweep). **Not changed** (a cursor kept across the
+  calls of a read-ahead needs the engine's lifetimes reworked); it is the next fix.
+* The Docker comparison of 2026-12-05 had the server at 63 µs CPU per GU; at the base of this
+  work it was 34-41 µs (PostgreSQL 30), and it is 36-38 µs now: the GU path is the socket,
+  TLS and one engine lookup, and the single-program GU rate is bound by the hop.
+
+## What changed
+
+1. `frame_now` answers a call that asks for read-ahead on the receiving task
+   (`Engine::try_read_ahead`: nothing happens when another call holds the system).
+2. The earlier commits of this branch (shared hold for retrievals and read-aheads, ordered
+   call groups, round-trip counts) are measured here together with it: the base is the image
+   built from `48223a74` (those commits, without 1.), the new one adds 1. Groups are used
+   in the new series (`BENCH_CALL_GROUPS=1`, ABI 17 JNI library, Java binding `Pcb.callGroup`).
+
+## Method
+
+`bench/dli-jdbc/run.sh`, 50 000 customers, programs 1 and 16, two rounds (the second in the
+reverse order of targets), Docker containers of 4 CPUs and 2 GiB, TLS. One measuring window
+on a machine whose other jobs were held: series 1 `TARGETS="pg olivia-server"` with image
+`oliviadb:dliperf-new` and call groups; series 2 `TARGETS=olivia-server` with image
+`oliviadb:dliperf-base` and no groups. Every run waited for `bench/quiet.sh`.
+Machine load (1-minute average) when each run started: series 1 round 1 pg 12.8, olivia
+4.8; round 2 olivia 6.1, pg 3.7; series 2 round 1 4.0, round 2 3.1. Other jobs' CPU at the
+start (quiet.sh): 25 to 60 %, and 140 % before series 2 round 2. The call checksum
+(CRC) agreed between targets in `compare.py` for both series.
+Raw records: `bench/published/2026-12-12-dli-perf/`.
+
+## Results
+
+Operations a second, round 1 / round 2; server CPU per operation in µs (one program only).
+
+| workload | programs | server, base | server, new | adapter | CPU base | CPU new | CPU adapter |
+|---|---|---|---|---|---|---|---|
+| gu | 1 | 4,309 / 4,266 | 4,736 / 4,235 | 4,817 / 4,718 | 36 / 36 | 38 / 36 | 30 / 29 |
+| gu | 16 | 22,639 / 22,863 | 27,718 / 27,901 | 27,886 / 27,840 |  |  |  |
+| gn-sweep | 1 | 83,279 / 85,105 | 95,060 / 93,182 | 93,915 / 96,425 | 4 / 4 | 3 / 3 | 2 / 2 |
+| gn-sweep | 16 | 250,668 / 296,397 | 445,591 / 465,406 | 864,838 / 841,184 | 5 / 5 | 8 / 7 |  |
+| gnp-dossier | 1 | 1,460 / 1,476 | 1,572 / 1,570 | 1,660 / 1,668 | 171 / 161 | 131 / 132 | 88 / 87 |
+| gnp-dossier | 16 | 5,397 / 5,919 | 11,002 / 10,852 | 12,337 / 12,563 |  |  |  |
+| online-mix | 1 | 2,411 / 2,337 | 2,338 / 2,331 | 3,368 / 3,229 | 78 / 75 | 68 / 72 | 53 / 53 |
+| online-mix | 16 | 11,366 / 11,467 | 11,974 / 12,262 | 17,297 / 17,474 |  |  |  |
+| batch-update | 1 | 1,978 / 1,967 | 3,471 / 3,442 | 4,559 / 4,510 | 96 / 95 | 62 / 73 | 36 / 34 |
+
+Reading it: GU and the 1-program sweep are level with the adapter. The dossier at 16
+programs doubled (5 400-5 900 to 10 900-11 000) and is at 0.88 of the adapter's; the 16-program
+sweep rose by 1.7 times and is at 0.53; the batch update rose by 1.75 times and is at 0.76;
+the online mix is level with the base at one program (its time is the commit) and 1.05 times at
+16, 0.70 of the adapter. Nothing got worse beyond the spread of the two rounds
+(the 1-program online mix: 2 411 / 2 337 before, 2 338 / 2 331 now). The batch update at
+16 programs does not exist in the harness.
+
+## Not done
+
+* A cursor kept across the calls of a read-ahead (the sweep at 16 programs, the dossier CPU:
+  131 µs against 88 µs).
+* The batch update's call group still runs on the blocking pool (the profile shows its
+  frames at 21 % of the samples); answering it on the receiving task when the system's lock
+  is free is the next step for that row, with the online mix's GHU + REPL + sync.
+
+## Docker measurement of dli-perf-2 against the adapter (2026-12-12, quiet window)
+
+Image `oliviadb:dliperf2-fix` (core `dli-perf-2` at 812d2714: one forward scan per read-ahead, the
+lock table without its global mutex, and the native session writer that flushes after every frame,
+which is what stopped the load phase with call groups from hanging). The adapter is the DL/I-to-JDBC
+adapter over PostgreSQL 16 in a second container. Same Java program, data (50,000 customers) and
+calls for both; call groups on; 1 and 16 programs; 20,000 operations per row; two rounds, the
+second in the opposite target order (round 1: adapter, then OliviaDB; round 2: OliviaDB, then
+adapter). Docker VM: 14 CPUs, 8.3 GB; host Apple M3 Max. Raw records: `bench/published/2026-12-12-dli-perf-2/`
+(`new.jsonl`, `new.load.jsonl`, `new.env`, `new.log`).
+
+Operations per second, round 1 / round 2 (OliviaDB through its DL/I server; ratio = OliviaDB over
+the adapter, both rounds summed):
+
+| workload | programs | OliviaDB | adapter | ratio |
+|---|---|---|---|---|
+| gu | 1 | 6,308 / 5,685 | 6,156 / 4,738 | 1.10 |
+| gu | 16 | 30,513 / 29,327 | 30,830 / 28,161 | 1.01 |
+| gn-sweep | 1 | 130,652 / 121,734 | 123,324 / 104,593 | 1.11 |
+| gn-sweep | 16 | 840,906 / 822,844 | 890,157 / 893,810 | 0.93 |
+| gnp-dossier | 1 | 2,500 / 2,004 | 1,890 / 1,698 | 1.26 |
+| gnp-dossier | 16 | 12,153 / 12,002 | 13,085 / 12,613 | 0.94 |
+| online-mix | 1 | 2,136 / 621 | 2,129 / 3,604 | 0.48 |
+| online-mix | 16 | 5,847 / 10,940 | 10,280 / 16,984 | 0.62 |
+| batch-update | 1 | 4,026 / 4,404 | 5,126 / 4,683 | 0.86 |
+
+Load during each run (host one-, five-, fifteen-minute averages before the run; CPU % of
+everything else on the machine as `quiet.sh` measured it, limit 150; other containers: 0 % in
+every run):
+
+| round | target | host load before | other CPU % | waited |
+|---|---|---|---|---|
+| 1 | adapter | 15.10 24.49 37.88 | 27 | 185 s |
+| 1 | OliviaDB | 7.55 19.23 34.41 | 29 | 10 s |
+| 2 | OliviaDB | 5.65 15.29 31.19 | 66 | 10 s |
+| 2 | adapter | 4.85 12.02 27.97 | 118 | 10 s |
+
+The one-minute averages were still falling from a build storm that ended just before the window
+(42 at its start, 5 at its end), so the first runs had other work behind them; the second
+round's adapter run had the most other CPU (118 %). The outlier is the 1-program online mix of
+round 2 on OliviaDB (621 ops/s, p99 11 ms against 2,136 in round 1): one round shows it, so it is
+not read as a result until it repeats. The commit path (group commit, one fsync per sync point) is
+what that row measures; the data volumes' sync-write probe gave 6.1 and 6.2 MB/s for the adapter's
+and OliviaDB's volume.
+
+## Bank-scale data set: sizes at 10 M segments, and the plan for 100 M (2026-12-12)
+
+A deeper and wider hierarchy than the one above (`bench/bank-scale`): seven segment types,
+four levels. A CUSTOMER has 1 to 2 ADDRESS, 1 to 3 CARD and 1 to 5 ACCOUNT children; an
+ACCOUNT has 4 to 12 TXN (each with 1 to 3 TXNLEG) and 2 STMT. One customer is 85.7 segments on
+average (10,013,916 segments for 116,900 customers), 58.6 bytes of segment data on average (the
+segments are 40 to 200 bytes). The generator (`gen.py`) is streaming and a pure function of the
+customer number, so ranges can be generated by separate processes (about 190,000 segments per
+second per process); it writes DL/I bulk-load records (`ndjson`), `oliviadb load` text extracts
+(`extract`) and the rows of the seven PostgreSQL tables (`csvall`, through FIFOs: nothing but
+the database touches the disk).
+
+Sizes (store directory, and heap plus indexes of the seven tables), taken on a machine whose
+load average was 90 to 100 during every row (other jobs), so the load times are upper bounds
+(`bench/published/2026-12-12-dli-perf-6-bank-scale`):
+
+| segments | OliviaDB bytes per segment | PostgreSQL bytes per segment | OliviaDB load | PostgreSQL COPY + foreign keys |
+|---|---|---|---|---|
+| 171,123 | 83 | 189 | 1.2 s | 1 s + 1 s |
+| 1,715,744 | 90 | 178 | 13 s | 9 s + 3 s |
+| 10,013,916 | 80.3 (785 MB) | 177 (1.78 GB) | 62 s | 60 s + 16 s |
+
+**Plan for 100 M segments (about 1.17 M customers).** OliviaDB about 8.0 GB, PostgreSQL about
+17.7 GB, the disk (about 190 GB free) holds both and the NDJSON (17 GB) if it is written; the
+generator is piped instead. The offline loader (`oliviadb load`) is not the way at that size: it
+builds the whole unload in memory (3.1 GB resident at 10 M, so about 31 GB at 100 M). The
+streaming path is `oliviadb bulk load` into a running server (batches of 256, one durable commit
+each, 5,600 segments per second in the 2026-12 rehearsal of `docs/operations.md`, which is 5 hours
+for 100 M and 30 minutes for 10 M); the container image of this repository does not open the bulk
+Unix socket, so that loader needs a server started with its own configuration. Both servers get
+the same memory limit (1 GB; the data at 10 M is 0.8 and 1.8 GB, at 100 M 8 and 18 GB).
+
+**Not done, and why.** The cold and warm runs at 0, 0.5 and 1 ms with 1 and 16 programs, the
+per-operation server CPU and pages read, and the dossier page reads of one database record were
+not measured: no quiet window came (load average 90 to 185 from other jobs for the whole
+session), and a measurement taken under that load would be a number about the machine. The
+database record is one contiguous key range by construction (the path key has one component per
+level, so hierarchic sequence is key order, `store.rs` header); that is a design fact, not a
+page-read measurement. `bench/bank-scale/load_pg.sh` and `gen.py` are ready for the runs.
+
+## Bank-scale matrix and the 100 M load (2026-12-12, quiet window)
+
+Raw rows with the load average of each: `bench/published/2026-12-12-dli-perf-8` (one JSON line per cell: `load_before`, `load_after`,
+server CPU, bytes and I/Os read). The harness is `bench/bank-scale/harness` (`Bank2.java`, `matrix.sh`, `compose.yml`); both servers
+run the same Java program through the binding (OliviaDB) or the reference adapter (PostgreSQL 16.6), and the CRC of every status, segment
+name and I/O area agrees between the two (gu, gn-sweep, gnp-dossier, batch-update checked).
+
+**Load, 100,081,873 segments (1,170,000 customers).** Streaming `oliviadb load --sorted`: 338 s (296,000 segments/s), 7.78 GB on
+disk (77.7 bytes per segment), 599 MB resident at most (bounded: chunks of at most 50,181 segments), load average 111 at the start and
+13 at the end. PostgreSQL `COPY` through FIFOs: 308 s, foreign keys 108 s, 17.8 GB (177 bytes per segment). The 10 M set: OliviaDB
+29.6 s, PostgreSQL 42 s + 11 s.
+
+**Bulk load A/B** (`dli_bulk_throughput`, online DL/I bulk load of 40,000 segments, load average 97 to 103, two runs each, base =
+origin/main a990f068): base 0.8 and 0.6 MB/s, branch 0.8 and 0.8 MB/s (`bulk-ab.log`). The lineage cache and the rights check once per
+segment type do not show in this number: the batch commits dominate. The conversion steps of the same test went from 46 and 69 MB/s to 63
+and 68 MB/s (ndjson to unload) and export from 8.2 and 9.1 to 7.7 and 8.6 MB/s: within noise. Not a result.
+
+**Matrix.** 10,013,916 segments, both servers 4 CPUs, 384 MB memory limit, 128 MB buffers (the data is 0.78 GB and 1.78 GB, so 2 and 5
+times the limit). Cold: the container restarted and the Docker VM's page cache dropped before each workload, which then runs once. Warm: one
+untimed pass of the same operations first. Round trip: a netem delay on each server's replies (0.5 ms adds 0.5 ms per request/reply).
+Server CPU is the container's cgroup `usage_usec` per operation; bytes read are the cgroup's block-device `rbytes` per operation (page-cache
+hits are not counted, and OliviaDB's own cache is inside its memory limit). An operation of gn-sweep is one GN call; of gnp-dossier a GU and
+all the GNPs of a customer (about 85 calls); of online-mix one of 60 % GU, 20 % dossier, 20 % GHU + REPL + sync point (`callGroupSync`
+for OliviaDB); reads2 two independent GUs through `Pcb.callReads` (one request), reads2-seq the same two as separate calls. Host load
+average (one minute, at the start of each run) 0.98 to 6.26.
+
+
+cold, added round trip 0 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 2,353 | 3,627 | 394 / 856 | 219 / 1,310 | 74 | 80 | 6,914 | 20,811 | 4.63 |
+| 1 | gn-sweep | 103,414 | 51,294 | 2 / 18 | 0 / 837 | 5 | 16 | 679 | 6,782 | 4.98 |
+| 1 | gnp-dossier | 981 | 525 | 962 / 2,880 | 1,772 / 4,287 | 300 | 685 | 59,253 | 217,014 | 4.74 |
+| 1 | gu | 3,730 | 3,279 | 230 / 578 | 294 / 577 | 58 | 66 | 23,948 | 15,000 | 5.53 |
+| 1 | online-mix | 2,146 | 1,500 | 356 / 1,387 | 310 / 3,152 | 120 | 207 | 34,469 | 47,755 | 4.95 |
+| 1 | reads2 | 2,829 | 1,627 | 310 / 745 | 581 / 1,166 | 104 | 132 | 48,963 | 29,348 | 4.34 |
+| 1 | reads2-seq | 1,882 | 1,652 | 506 / 979 | 568 / 1,087 | 108 | 130 | 47,543 | 30,468 | 3.75 |
+| 16 | gn-sweep | 387,084 | 459,266 | 11 / 111 | 0 / 1,481 | 3 | 8 | 557 | 2,026 | 3.15 |
+| 16 | gnp-dossier | 3,192 | 2,535 | 4,010 / 31,472 | 5,395 / 26,712 | 482 | 1,140 | 58,946 | 218,599 | 3.22 |
+| 16 | gu | 17,747 | 17,656 | 800 / 2,076 | 853 / 1,903 | 69 | 99 | 23,896 | 15,710 | 3.17 |
+| 16 | online-mix | 7,745 | 7,057 | 1,344 / 9,935 | 1,260 / 8,112 | 264 | 340 | 29,884 | 47,384 | 3.04 |
+| 16 | reads2 | 11,265 | 8,958 | 1,259 / 2,846 | 1,693 / 3,131 | 186 | 196 | 46,688 | 29,088 | 2.88 |
+| 16 | reads2-seq | 9,189 | 8,997 | 1,537 / 3,578 | 1,697 / 2,974 | 134 | 194 | 46,105 | 29,198 | 3.13 |
+
+cold, added round trip 0.5 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 482 | 886 | 2,008 / 3,946 | 1,025 / 3,836 | 78 | 109 | 13,681 | 20,700 | 2.90 |
+| 1 | gn-sweep | 78,381 | 34,342 | 2 / 20 | 0 / 1,497 | 5 | 15 | 679 | 6,796 | 3.35 |
+| 1 | gnp-dossier | 407 | 250 | 2,615 / 4,554 | 4,012 / 7,640 | 330 | 740 | 76,341 | 217,227 | 3.07 |
+| 1 | gu | 952 | 941 | 1,020 / 1,494 | 1,028 / 1,577 | 70 | 80 | 23,873 | 15,008 | 3.29 |
+| 1 | online-mix | 610 | 494 | 1,244 / 3,809 | 1,137 / 5,932 | 137 | 220 | 30,235 | 46,476 | 2.99 |
+| 1 | reads2 | 808 | 475 | 1,222 / 1,784 | 2,024 / 2,945 | 140 | 161 | 48,962 | 29,338 | 2.61 |
+| 1 | reads2-seq | 477 | 478 | 2,025 / 2,832 | 2,021 / 2,955 | 138 | 156 | 47,542 | 30,458 | 2.53 |
+| 16 | gn-sweep | 431,389 | 402,055 | 9 / 111 | 0 / 1,733 | 3 | 7 | 557 | 1,780 | 4.45 |
+| 16 | gnp-dossier | 2,903 | 1,971 | 4,345 / 39,320 | 6,309 / 25,921 | 475 | 1,159 | 59,144 | 177,491 | 4.10 |
+| 16 | gu | 13,007 | 13,378 | 1,129 / 1,989 | 1,146 / 1,990 | 69 | 82 | 23,392 | 13,221 | 3.04 |
+| 16 | online-mix | 6,974 | 5,983 | 1,524 / 10,454 | 1,410 / 7,798 | 197 | 267 | 26,316 | 41,532 | 4.35 |
+| 16 | reads2 | 9,281 | 6,802 | 1,544 / 3,454 | 2,241 / 3,963 | 181 | 153 | 46,440 | 24,271 | 4.16 |
+| 16 | reads2-seq | 6,581 | 6,338 | 2,251 / 4,157 | 2,251 / 6,467 | 149 | 161 | 45,743 | 24,204 | 6.15 |
+
+cold, added round trip 1 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 302 | 551 | 3,216 / 5,182 | 1,708 / 5,685 | 92 | 114 | 13,749 | 19,775 | 1.96 |
+| 1 | gn-sweep | 68,944 | 26,264 | 2 / 23 | 0 / 2,010 | 5 | 16 | 679 | 6,779 | 1.85 |
+| 1 | gnp-dossier | 288 | 169 | 3,886 / 5,485 | 5,928 / 9,962 | 344 | 894 | 76,341 | 217,227 | 2.04 |
+| 1 | gu | 559 | 569 | 1,795 / 2,211 | 1,756 / 2,213 | 81 | 98 | 23,873 | 15,120 | 2.29 |
+| 1 | online-mix | 386 | 310 | 1,960 / 5,345 | 1,931 / 8,975 | 153 | 266 | 30,212 | 46,511 | 1.87 |
+| 1 | reads2 | 516 | 287 | 1,962 / 2,301 | 3,419 / 4,300 | 159 | 191 | 48,962 | 29,564 | 1.96 |
+| 1 | reads2-seq | 285 | 288 | 3,453 / 4,151 | 3,419 / 4,188 | 155 | 193 | 47,542 | 30,684 | 1.75 |
+| 16 | gn-sweep | 382,746 | 389,024 | 11 / 129 | 0 / 1,951 | 3 | 7 | 557 | 1,780 | 2.44 |
+| 16 | gnp-dossier | 2,594 | 1,938 | 5,078 / 38,558 | 7,211 / 30,069 | 443 | 1,092 | 57,815 | 178,845 | 2.39 |
+| 16 | gu | 9,448 | 9,570 | 1,605 / 2,327 | 1,580 / 2,974 | 69 | 79 | 24,964 | 13,225 | 2.13 |
+| 16 | online-mix | 5,950 | 4,642 | 1,817 / 9,818 | 1,808 / 10,360 | 164 | 254 | 28,956 | 41,573 | 2.28 |
+| 16 | reads2 | 7,838 | 4,672 | 1,838 / 4,073 | 3,255 / 5,170 | 172 | 158 | 46,381 | 24,075 | 2.47 |
+| 16 | reads2-seq | 4,644 | 4,644 | 3,242 / 5,317 | 3,293 / 5,758 | 146 | 153 | 47,711 | 24,206 | 2.43 |
+
+warm, added round trip 0 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 2,763 | 4,923 | 377 / 606 | 187 / 774 | 65 | 67 | 0 | 0 | 3.22 |
+| 1 | gn-sweep | 211,130 | 105,806 | 2 / 5 | 0 / 538 | 5 | 12 | 0 | 0 | 3.32 |
+| 1 | gnp-dossier | 1,346 | 1,002 | 801 / 1,531 | 999 / 1,724 | 236 | 415 | 0 | 0 | 3.32 |
+| 1 | gu | 4,092 | 4,396 | 239 / 349 | 225 / 335 | 43 | 41 | 0 | 225 | 3.32 |
+| 1 | online-mix | 2,647 | 2,152 | 264 / 1,150 | 239 / 1,496 | 88 | 124 | 1,113 | 1,504 | 3.22 |
+| 1 | reads2 | 2,459 | 2,386 | 400 / 635 | 399 / 650 | 125 | 82 | 49,389 | 569 | 3.20 |
+| 1 | reads2-seq | 1,691 | 2,332 | 572 / 946 | 429 / 602 | 120 | 83 | 45,337 | 8 | 3.18 |
+| 16 | gn-sweep | 1,081,954 | 802,715 | 2 / 5 | 0 / 989 | 3 | 6 | 0 | 0 | 2.96 |
+| 16 | gnp-dossier | 7,850 | 6,679 | 1,870 / 4,340 | 2,183 / 5,255 | 395 | 541 | 0 | 809 | 2.96 |
+| 16 | gu | 27,162 | 27,803 | 565 / 965 | 552 / 1,044 | 49 | 48 | 16 | 2,638 | 2.96 |
+| 16 | online-mix | 12,360 | 12,360 | 866 / 5,367 | 756 / 4,117 | 188 | 188 | 970 | 6,872 | 2.96 |
+| 16 | reads2 | 13,384 | 14,251 | 1,165 / 1,926 | 1,090 / 1,748 | 180 | 91 | 44,623 | 266 | 2.96 |
+| 16 | reads2-seq | 10,671 | 14,086 | 1,449 / 2,382 | 1,098 / 1,847 | 132 | 94 | 43,066 | 65 | 4.09 |
+
+warm, added round trip 0.5 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 488 | 923 | 2,008 / 3,741 | 1,018 / 3,017 | 73 | 95 | 0 | 0 | 2.52 |
+| 1 | gn-sweep | 170,445 | 48,219 | 2 / 6 | 0 / 1,272 | 7 | 12 | 0 | 0 | 1.93 |
+| 1 | gnp-dossier | 427 | 314 | 2,455 / 4,160 | 3,126 / 5,328 | 255 | 434 | 0 | 0 | 2.34 |
+| 1 | gu | 977 | 986 | 1,008 / 1,397 | 1,006 / 1,320 | 52 | 52 | 0 | 332 | 2.10 |
+| 1 | online-mix | 615 | 526 | 1,177 / 3,838 | 1,109 / 5,114 | 116 | 168 | 1,396 | 1,523 | 2.23 |
+| 1 | reads2 | 828 | 496 | 1,200 / 1,664 | 2,004 / 2,447 | 136 | 104 | 46,071 | 382 | 2.76 |
+| 1 | reads2-seq | 483 | 494 | 2,014 / 2,751 | 2,003 / 2,520 | 140 | 103 | 43,127 | 6 | 2.73 |
+| 16 | gn-sweep | 961,146 | 653,191 | 2 / 20 | 0 / 1,338 | 3 | 5 | 0 | 4 | 6.26 |
+| 16 | gnp-dossier | 5,754 | 4,675 | 2,606 / 4,578 | 3,094 / 6,140 | 381 | 483 | 0 | 694 | 6.26 |
+| 16 | gu | 14,914 | 14,981 | 1,035 / 1,490 | 1,028 / 1,491 | 42 | 36 | 1,085 | 220 | 6.26 |
+| 16 | online-mix | 10,043 | 8,924 | 1,111 / 3,922 | 961 / 4,944 | 147 | 141 | 1,722 | 3,487 | 6.26 |
+| 16 | reads2 | 10,825 | 7,516 | 1,411 / 2,782 | 2,076 / 2,801 | 170 | 73 | 47,734 | 338 | 6.26 |
+| 16 | reads2-seq | 7,388 | 7,642 | 2,119 / 2,919 | 2,047 / 2,728 | 132 | 81 | 46,164 | 49 | 6.24 |
+
+warm, added round trip 1 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | batch-update | 304 | 588 | 3,217 / 5,329 | 1,634 / 4,158 | 92 | 94 | 0 | 0 | 0.98 |
+| 1 | gn-sweep | 146,164 | 31,980 | 2 / 5 | 0 / 1,938 | 5 | 12 | 0 | 0 | 1.06 |
+| 1 | gnp-dossier | 302 | 194 | 3,804 / 5,100 | 5,156 / 8,071 | 281 | 615 | 0 | 49 | 1.21 |
+| 1 | gu | 600 | 614 | 1,676 / 2,038 | 1,633 / 2,005 | 59 | 65 | 0 | 220 | 1.25 |
+| 1 | online-mix | 398 | 328 | 1,869 / 5,156 | 1,837 / 7,946 | 133 | 200 | 1,207 | 1,827 | 1.17 |
+| 1 | reads2 | 520 | 308 | 1,960 / 2,294 | 3,208 / 3,927 | 164 | 125 | 50,042 | 281 | 1.92 |
+| 1 | reads2-seq | 284 | 308 | 3,466 / 4,367 | 3,214 / 3,944 | 174 | 139 | 48,306 | 8 | 2.08 |
+| 16 | gn-sweep | 986,175 | 496,635 | 2 / 21 | 0 / 1,803 | 3 | 5 | 0 | 4 | 2.13 |
+| 16 | gnp-dossier | 4,713 | 3,258 | 3,378 / 5,186 | 4,544 / 8,250 | 364 | 496 | 0 | 677 | 2.13 |
+| 16 | gu | 8,965 | 8,927 | 1,787 / 2,161 | 1,771 / 2,280 | 38 | 37 | 16 | 220 | 2.13 |
+| 16 | online-mix | 6,980 | 5,292 | 1,551 / 5,476 | 1,751 / 8,050 | 127 | 134 | 1,668 | 3,765 | 2.13 |
+| 16 | reads2 | 9,073 | 4,605 | 1,708 / 2,492 | 3,473 / 4,109 | 158 | 84 | 40,354 | 283 | 2.13 |
+| 16 | reads2-seq | 4,802 | 4,568 | 3,232 / 4,176 | 3,460 / 4,472 | 123 | 80 | 40,325 | 63 | 2.36 |
+
+
+**The same three cells at 100,081,873 segments** (cold, one run each, 2,000 operations, same 384 MB limit; the data is 20 and 46 times the
+limit):
+
+
+cold, added round trip 0 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | gnp-dossier | 881 | 232 | 1,032 / 2,517 | 4,093 / 8,127 | 309 | 770 | 61,473 | 285,966 | 2.65 |
+| 1 | gu | 2,471 | 1,897 | 296 / 901 | 484 / 1,182 | 66 | 73 | 32,856 | 23,148 | 2.87 |
+| 1 | online-mix | 1,607 | 762 | 543 / 1,783 | 638 / 4,981 | 130 | 220 | 40,063 | 63,001 | 2.76 |
+| 16 | gnp-dossier | 2,414 | 1,665 | 4,321 / 33,158 | 7,039 / 35,995 | 486 | 1,910 | 61,798 | 286,754 | 2.89 |
+| 16 | gu | 8,616 | 13,718 | 1,760 / 3,487 | 1,087 / 2,650 | 75 | 122 | 30,687 | 23,237 | 2.80 |
+| 16 | online-mix | 5,106 | 4,775 | 1,818 / 18,189 | 1,511 / 15,461 | 311 | 364 | 38,601 | 60,656 | 2.74 |
+
+cold, added round trip 1 ms
+
+| programs | workload | OliviaDB ops/s | PG ops/s | OliviaDB p50 / p99 us | PG p50 / p99 us | OliviaDB srv CPU us/op | PG srv CPU us/op | OliviaDB read B/op | PG read B/op | load (before) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | gnp-dossier | 291 | 161 | 3,835 / 5,160 | 6,157 / 10,266 | 414 | 1,078 | 95,666 | 286,573 | 2.15 |
+| 1 | gu | 539 | 551 | 1,883 / 2,262 | 1,826 / 2,238 | 104 | 123 | 32,855 | 23,150 | 2.76 |
+| 1 | online-mix | 381 | 300 | 1,995 / 5,211 | 1,967 / 8,914 | 173 | 324 | 38,013 | 63,037 | 2.06 |
+| 16 | gnp-dossier | 2,237 | 1,609 | 4,909 / 33,219 | 7,836 / 29,605 | 459 | 1,437 | 61,679 | 204,749 | 2.35 |
+| 16 | gu | 8,713 | 8,427 | 1,730 / 2,454 | 1,779 / 2,994 | 89 | 105 | 30,686 | 18,311 | 2.04 |
+| 16 | online-mix | 5,524 | 4,233 | 1,906 / 14,301 | 1,987 / 11,157 | 182 | 325 | 32,547 | 50,764 | 2.33 |
+
+
+**Reading.** Per call, OliviaDB and PostgreSQL are level on GU (within the run-to-run spread; PostgreSQL leads at 16 programs on the 100 M
+set: 13,718 against 8,616 ops/s) and OliviaDB leads where a program walks a database record or sweeps: gnp-dossier 1.2 to 1.9 times the
+operations per second and 2 to 4 times less server CPU (the cold dossier reads 59 KB against 217 KB per operation at 10 M, 61 KB against
+286 KB at 100 M); gn-sweep 2 to 4.6 times at one program (level at 16 programs); online-mix 1.1 to 1.3 times with 1.5 to 2 times less server CPU, and 2.1
+times at 100 M with one program. The batch-update (one program) is the other way: PostgreSQL 1.5 to 1.8 times the updates per second,
+because each of its REPLs is one round trip and OliviaDB's group of REPL plus sync point is two (GHN, then the group): 394 against 219 us
+at p50 without delay. Added round trip scales every one-call-at-a-time cell by the same amount for both servers; `callReads` halves the
+round trips of reads2 and is 1.6 times faster at 0.5 and 1 ms (808 against 477 ops/s at 0.5 ms, one program).
+
+**Found, open.** The reads of a second PCB: reads2 and reads2-seq read about 45 to 49 KB per operation from the block device on OliviaDB
+even warm (PostgreSQL: under 1 KB), while GU on PCB 1 reads 0. The same keys were read in the untimed pass, so the cache does not hold what a
+PCB 2 GU touches, or PCB 2 GU bypasses it. Not diagnosed; the call's server CPU is higher than PostgreSQL's in these two cells for the same
+reason (170 against 73 to 82 us). Also found while writing the adapter: unqualified GN/GNP between two segment types of one level gives
+status GK, which the harness's adapter reproduces; a loop that stops on the first status other than blank or GA ends after 3 calls.
+Not measured: pages (OliviaDB has no page counter; only block reads through the container), the cold 100 M cells at 0.5 ms, gn-sweep,
+batch-update and reads2 at 100 M, a second round of anything (one run per cell, so differences under about 10 % are not results).
+
+## Bank-scale losses: causes found, and what is not yet measured (2026-12-12, round 3)
+
+No quiet window came for this round (load average 100 to 300), so there are no new matrix cells; the causes below come from a host reproduction
+(`open/crates/oliviadb-dli-serve/tests/bank_reads.rs`: the bank-shaped database on the operating system's file system, a counting file layer, a cache a
+few times smaller than the data) and from the earlier matrix.
+
+* **reads2 reads 46 KB per operation, warm.** The DL/I store opened with the engine's defaults: a 64 MiB block cache (the server's `cache_mb` reached only
+  the agent-memory trees) and 16 KiB blocks. Repeating the same operations misses on every access when their blocks do not fit the cache (least recently
+  used order over a cycle), so warm read as much as cold. Host, 12,000 customers, 20 MiB cache, two retrievals per operation: 16 KiB blocks cold 33.4 KB and
+  warm 27.5 KB per operation; 8 KiB 16.6 and 11.6; 4 KiB 9.2 and 0; 2 KiB 5.9 and 0. The stores now use 4 KiB blocks (`oliviadb_dli::store_options`) and the
+  server gives them `cache_mb`. A store loaded earlier keeps its 16 KiB tables until compaction rewrites them.
+* **GU at 16 programs, 100 M segments, 8,616 against 13,718 ops/s.** A retrieval that needs no lock wait is answered on the connection's own task, so a
+  cold block read held a worker of the runtime (4 in a 4-CPU container) for the length of the read: 4 / (66 us CPU + about 340 us I/O) is 9,800 ops/s, the
+  matrix's 8,616. Table reads now go through `block_in_place` on a multi-thread runtime (`oliviadb-server/tests/blocking_read.rs`: reads in flight on 2 workers,
+  2 before and 8 after). Not re-measured at 100 M (needs the 100 M reload).
+* **batch-update.** One round trip per record for the adapter (rows fetched in batches, UPDATEs batched), two for OliviaDB (GHN, REPL): at 0.5 ms added
+  round trip 2,008 against 1,025 us, at 0 ms 377 against 187 us. `OLIVIADB_DLI_DEFER_REPL=1` (client option `defer_repl`) sends a REPL with the next hold call as one
+  group: one trip per record. Off by default, because the REPL's status then arrives with the next call (docs/integration.md).
+* **Bulk load commits.** One durable commit per batch of 256 segments; on this host a sync is a full flush: 6.1 ms for 20 KB with the machine idle, tens of
+  ms under load. A `sync_every` mode (unsynced batch commits, one log sync per N batches and at the job end; the checkpoint is in the batch's record, so a crash
+  only moves the resume offset back) is proposed, not built.
+
+## Round 9 cells, and where the GU CPU went (2026-12-12, dli-perf-10)
+
+**Round 9** (quiet window, 10 M segments, 384 MB for both servers, medians of 3, raw lines in
+`bench/published/2026-12-12-dli-perf-9/cells.jsonl`):
+
+| cell | OliviaDB | PostgreSQL | server CPU us/op (OliviaDB / PostgreSQL) |
+| --- | --- | --- | --- |
+| batch-update, 1 program, defer_repl off | 2,572 ops/s | 4,389 | 72.8 / 70.1 |
+| batch-update, defer_repl on | 4,909 | 4,389 | 44.6 / 70.1 |
+| GU cold, 16 programs | 13,904 | 20,135 | 161.7 / 85.2 |
+| reads over a second PCB, cold 1 / 16 | 2,490 / 11,716 | 1,744 / 9,892 | 103.5 / 113.1, 167.8 / 164.8 |
+| reads over a second PCB, warm 1 / 16 | 3,387 / 18,774 | 2,287 / 14,126 | 66.0 / 85.9, 128.5 / 94.6 |
+
+**GU CPU at 16 programs.** Bytes read per operation were equal (9.6 KB against 11.1 KB), so the
+difference was CPU. Profiled on the host with the same database and the cold pass of
+`bench.Bank2 gu` (a server started for each run; `ps` user and system time, and `sample` for the
+frames): the server used 108 us per GU, 22 of them user and 86 system. The system part was not the
+socket (receive, write and the event loop come to about 40 us of it): it was
+`tokio::task::block_in_place`, which every table read went through since dli-perf-5. Entering it
+hands the worker's runtime core to another thread (a blocking-pool mutex, a condition-variable signal
+and a wake-up) and leaving it takes a core back; the `sample` of that server shows 713 samples waiting
+on the pool's mutex and 216 in the signal and wake calls, against 80 in the `pread` that the read is.
+With the runtime sized for it the hand-off is not needed for most reads: the server starts
+max(2 x CPUs, 16) workers (`OLIVIADB_WORKER_THREADS`), and up to three quarters of them at a time read
+in place (`wire::set_inline_reads`); a read beyond that still goes through `block_in_place`, so a
+quarter of the workers stay free for the other connections (tests/inline_reads.rs). Host result,
+16 programs, cold: 108 and 83 us per GU before (83,000 GU/s), 30, 30 and 28 us after (123,000 to
+145,000 GU/s). What is left, by the `sample` of the new server (top frames outside idle waits):
+event loop `kevent` 20 %, `recvfrom` 13 %, `writev` 11 %, `pread` 8 %, key comparison 7 %, clock reads
+and Mach messages 7 %, allocator 5 %, block search, cache and parse 6 %, lock table 1 %, TLS
+(AES-GCM) under 1 %. Frame decode and the DL/I engine are not in the top: the DL/I call itself is
+under a tenth of the CPU. The Docker figure of this change is in the round 10 table below.
+
+**Bulk load, one log sync per N batches** (`sync: false`, spec/operational-utilities.md; 40,000
+segments in batches of 256, `dli_bulk_sync_every_throughput`): a database in a store of its own (the
+test's mapped database) commits each batch in two phases, 4 log syncs a batch: 0.83 MB/s. A database in
+the system store (what the Docker image serves) syncs once a batch: 3.73 MB/s; with a sync every 4,
+16 and 64 batches 10.1, 18.2 and 21.7 MB/s. A crash loses the unsynced end of the log with the job's
+checkpoint, which is in the same record; the job resumes from the `next` it reads again
+(`dli_bulk_unsynced_batches_lost_in_a_crash_resume_from_the_checkpoint_left`).
+
+**defer_repl and the manual.** The DL/I status code tables give a REPL the codes DA, RX, DJ, AM and the
+unavailable-data codes as its own status (see docs/integration.md, `OLIVIADB_DLI_DEFER_REPL`), so
+deferring a REPL answers blank where DL/I answers one of those: it stays opt-in.
+
+**GHN read-ahead with locks taken ahead (round 11).** A held walk is run ahead like GN: the server
+takes each next segment's hold lock and returns up to `ahead` results in one reply
+(`Engine::read_ahead_with`, GHN and GHNP). A REPL is sent with `ahead = 0xFFFF`: the server
+(`Engine::pause_ahead`) records the calls of the results given, puts the program where they leave it,
+parks the locks beyond that position (`LockManager::park_ahead`: still held, out of the PCB's
+positional locks so the REPL's own move of the PCB does not release them), runs the REPL as an
+ordinary call (its status is its own: no deferral), and `resume_ahead` puts the program and the
+parked locks back. The answer carries one extra byte, 1 when the read-ahead was kept. A take-back
+that arrives while the REPL runs settles the read-ahead at the count the client gave afterwards.
+Only a REPL on a physical database is carried across; a DLET, an ISRT and any other call settle as
+before (a deleted segment's dependents and inserted segments are part of the sequence read ahead).
+Trips per record in batch-update: GHN+REPL 2 -> about 1 (the REPL), the GHN served from the buffer.
+Not measured yet. Tests: `read_ahead.rs` (REPL after N results, concurrent writer, take-back during a
+REPL, deadlock, lock wait limit, sync point releases the unused locks), `dli_programs.rs`
+(`a_repl_keeps_the_read_ahead_of_a_hold_walk`), `hold_walk.c` through the C ABI client.
+
+*Pipelining REPL with the next GHN (considered, not built).* The client could send REPL and the
+next GHN together and the server discard the GHN when the REPL fails (the group of spec 3.7, which
+`defer_repl` uses). It is sound, but with a read-ahead the GHN after a REPL is already in the
+client's buffer, so the group would save a trip only on the one GHN per read-ahead that is not (1 in
+`window` records).
+
+*reads2 CPU at 16 programs: not profiled this round* (188 against 172 us/op stands).
+
+## In-network harness, deep dossier, large sweeps (2026-12-13, round 12, exclusive window)
+
+Internal evidence, not a claim. Raw rows (one JSON line per run: server and client CPU, bytes read, TCP counters, the host's
+1-minute load in `load1`, the CRC of every call): `bench/published/2026-12-13-dli-perf-12`.
+
+**Set-up.** One machine (Docker Desktop VM). The harness runs as a container on the servers' own bridge network
+(`bench/bank-scale/harness/Dockerfile`, `run-net.sh`): no published-port proxy. The round-trip time is added with `tc netem` on the
+harness container's eth0 (0, 0.5, 1 ms), the same for both targets. Both servers: 4 CPUs, 384 MB, cold = container restart and the VM's
+page cache dropped before every cell. Image of this branch (`dli-perf-7`, GHN read-ahead included; no batch-update cell was run).
+PostgreSQL is 16.6 behind the adapter of `Bank2.java`. Data: BANK2 100,081,873 segments (1.17 M customers; OliviaDB 13.6 GB for both
+sets together, PostgreSQL 33 GB database for both) and BANK3, the deep-dossier set (`gen3.py`: 12 segment types, 4 levels, 2,628
+segments per root, 38,000 roots, 99,919,792 segments). Load: BANK2 284 s (`oliviadb load --sorted`) and 644 s + 149 s foreign keys
+(PostgreSQL COPY), BANK3 381 s and 271 s + 270 s. Medians of 3 interleaved runs; the status, segment name and I/O area CRC of every
+call is equal between the two targets in every cell. Host load average 2.5 to 7 during the cells (window opened below 15).
+
+**Network checks.** TCP_NODELAY is set on both sides (server `wire.rs`, client `remote.rs`); a frame is one `write_all` of one buffer and a
+flush (not a `writev`), one TLS record up to 16 KiB. In the cells a GU is 1.00 to 1.03 TCP segments each way, 0 delayed ACKs, and no
+retransmissions in the GU cells (PostgreSQL once had 2 in a deep-dossier cell). No Nagle or delayed-ACK stall was seen.
+
+**Two cell lengths.** The first matrix (`matrix-short.jsonl`: 8,000 GU, 500 dossiers, 16 deep dossiers, 5,001 GN per program) lasts
+0.04 to 0.4 s at 16 programs and measures start-up (JIT, 16 TLS sessions: the client used 34 to 59 us CPU per call in cells where
+the long runs use 1.5 to 4). It is kept in the raw data and not used below. `matrix-long.jsonl`: 40,000 GU, 2,500 dossiers, 480
+deep dossiers (1.25 M calls at 1 program).
+
+**Cold, 100 M, calls/s (median of 3; ratio = OliviaDB / PostgreSQL).**
+
+| workload | programs | RTT 0 | RTT 0.5 ms | RTT 1 ms |
+|---|---|---|---|---|
+| GU (random key, 1 to 3 levels) | 1 | 3,561 / 4,240 = 0.84 | 705 / 754 = 0.94 | 468 / 487 = 0.96 |
+| GU | 16 | 24,213 / 28,551 = 0.85 | 14,942 / 16,992 = 0.88 | 10,285 / 11,161 = 0.92 |
+| gnp-dossier (86 calls) | 1 | 129,549 / 34,034 = 3.8 | 42,422 / 17,234 = 2.5 | 25,533 / 12,712 = 2.0 |
+| gnp-dossier | 16 | 484,726 / 254,968 = 1.9 | 422,119 / 219,881 = 1.9 | 334,943 / 193,978 = 1.7 |
+| deep-dossier (2,650 calls) | 1 | 358,244 / 90,940 = 3.9 | 255,169 / 41,778 = 6.1 | 199,306 / 27,211 = 7.3 |
+| deep-dossier | 16 | 739,933 / 395,610 = 1.9 | 767,522 / 408,879 = 1.9 | 787,251 / 428,263 = 1.8 |
+
+**Large cold sweeps (GN through the hierarchy from the program's own key range; `sweep-large.jsonl`).** 1 program: 10,000,001
+calls; 16 programs: 2,000,001 each in disjoint ranges, 32,000,016 in all. The adapter reads its whole range with its keyset reads
+of 64 rows.
+
+| programs | RTT | calls/s OliviaDB / PostgreSQL | ratio | disk MB/s | server CPU per call | bytes read per call |
+|---|---|---|---|---|---|---|
+| 1 | 0 | 391,942 / 156,104 | 2.5 | 32.5 / 35.7 | 1.6 / 5.7 us | 83 / 228 |
+| 1 | 1 ms | 253,852 / 27,157 | 9.3 | 21.0 / 6.1 | 1.7 / 16.7 us | 83 / 226 |
+| 16 | 0 | 754,024 / 631,712 | 1.19 | 386 / 632 | 5.2 / 6.1 us | 514 / 1,001 |
+| 16 | 1 ms | 814,747 / 654,638 | 1.24 | 456 / 672 | 4.8 / 5.2 us | 559 / 1,027 |
+
+**Warm GU of a root that does not exist ("ge": the call's path without an engine lookup), 1 program** (`matrix-short.jsonl`): p50 50 / 51 us
+at RTT 0, 909 / 916 us at 0.5 ms, 1,461 / 1,465 us at 1 ms; server CPU per call 27.6 / 31.2, 93 / 121, 119 / 144 us. Level.
+
+**Per-call breakdown (GU, 1 program, RTT 0, long cells).** p50 256 us OliviaDB, 224 us PostgreSQL; server CPU per call 48.0 / 45.4 us;
+client CPU 32 / 45 us; bytes read from disk per GU 16.9 KB / 15.6 KB. The `ge` call (no segment read) is 50 us at the same RTT,
+so about 200 us of a cold GU is the random read of its blocks, and the wire plus dispatch is under 25 us of it. Wire time is the
+netem delay (RTT 0.5: p50 909 us less 50 us = 859 us for a 500 us delay and the added scheduling; RTT 1: 1,461 us). There is no
+server-side per-call counter (queue time, engine time): they are the difference between cells, not measured directly.
+
+**Where OliviaDB is not clearly ahead, and why.**
+* *Cold random GU: 0.84 to 0.96 of PostgreSQL.* One random read per call on both sides (16.9 KB against 15.6 KB from the disk per GU,
+  so OliviaDB reads 8 % more), equal server CPU, so the call is the disk's. The engine's speed (24 times in process) has
+  nothing to work on here; the cold random GU is bound by I/O, and PostgreSQL's two 8 KiB pages are as good as our 4 KiB blocks plus
+  the index levels. At RTT 1 ms the gap is under 5 % (inside the run spread). Not a hop cost: `ge` is level.
+* *Dossiers at 16 programs: 1.7 to 1.9.* Ahead, but by less than at 1 program (3.8 to 7.3): at 16 programs both servers are CPU-bound
+  (server CPU per call 4 to 5 us against 9 to 10), so the hop saving is not the limit.
+* *Large sweep at 16 programs: 1.19 to 1.24.* Same reason: 32 M calls in 40 s are 754 k calls/s on 4 CPUs; OliviaDB reads half
+  the bytes per call (514 against 1,001), PostgreSQL's MB/s of disk is higher because it reads twice as much.
+* *The short matrix's 16-program losses* (gn-sweep 0.72, deep-dossier 0.70) were start-up and are gone in the long cells.
+
+**Not done in this window.** batch-update (defer_repl off, on, PostgreSQL) of the round-11 change, GU cold 16 and reads2 were not run
+(the window went to the matrix and the sweeps); no 0.5 ms large sweep; the reads2 CPU profile at 16 programs (188 against
+172 us/op) is not done; the harness's JVM client uses 3 to 4 times the CPU per call of the server for gnp-dossier at 16 programs
+(11 to 12 us) and was not profiled.
+
+**batch-update and reads2 (same set-up, RTT 0, second window; `batch-update.jsonl`, `batch-update-short-and-reads2.jsonl`).** batch-update, 1 program, warm, GHN
+through the accounts and REPL each, a sync point every 100, 300,000 records per cell (the run is timed after an untimed pass; 11.7 to
+19.7 s; host load 2.7 to 3.3; 3 interleaved runs). With the GHN read-ahead of this branch the median is **15,261 updates/s with
+defer_repl off** (runs 18,995 / 15,261 / 14,929), **19,199 with defer_repl on** (20,286 / 19,199 / 17,905) and **25,627 for PostgreSQL**
+(25,627 / 22,384 / 27,700): OliviaDB is 0.60 of PostgreSQL without defer_repl and 0.75 with it. Not ahead; the goal of beating PostgreSQL
+here is not met. Server CPU per update: 44.6 us (off), 34.9 (on), 20.7 PostgreSQL; the client's is 13 to 14 us on all three. The REPL
+(its log record, hold lock and the group commit at each sync point) costs more server CPU than the adapter's batched UPDATE; the p50
+of a record is 28 us (off) against 26 us (PostgreSQL), so the gap is throughput, not one record's latency, and the GHN is no
+longer the cost. An earlier 50,000-record cell (2 s, `batch-update-short-and-reads2.jsonl`) gave 19.1k / 23.7k / 25.1k and is too
+short to use. reads2 (two independent GUs per op), cold, 20,000 ops, RTT 0, 3 runs: 1 program 3,743 OliviaDB against 3,932
+PostgreSQL ops/s (0.95), 16 programs 12,012 against 15,331 (0.78); server CPU per op 120.6 / 111.8 and 178.1 / 166.1 us; cells of 1.3
+to 5.3 s, so the 16-program figure carries start-up and is not a result. The window did not allow a profile of the server CPU
+of the REPL or of reads2.
+
+## REPL under a read-ahead: where the server CPU went, and the server counters (round 13, dli-perf-8)
+
+Internal evidence, not a claim, and no Docker measurement: the exclusive window was not opened for this change (see "Not done").
+
+**Profile (host, in process).** `bank_reads.rs` `batch_update_ahead_shape` (ignored; prints) drives the engine as the network server does
+for batch-update: a GHN read-ahead of 99 results after the call the program makes, each REPL through `pause_ahead` / call /
+`resume_ahead`, a sync point and a GU every 100 (12,000 customers, 36,000 accounts, 64 MB cache). The host was at load average 130 to 215, so
+the microseconds below are not a result; the shares of the samples (macOS `sample`, 1 ms, `/tmp` copies not kept) are. Before the change a REPL
+inside a read-ahead of 99 results took **more time than the GHNs it was carried across**: `LockManager::park_ahead` 775 of about 3,000
+non-sync samples (a rebuild of every lock set beyond the position at every REPL, with quadratic membership tests), `unpark_ahead` 213,
+`pause_ahead` itself about 170, against 183 for the REPL's own `Program::repl`. The model's cost per update went from 44 us (without the read-ahead
+and its REPLs, 22 us) to 32 us after, with `park_ahead` at 72 samples, `unpark_ahead` 16, `pause_ahead` 106.
+
+**The change.** `LockManager::park_ahead` takes the batch and the number of results given and keeps, per program, how many sets after the position
+still hold each record (`Win`, set when the batch begins, dropped when it ends or the locks are set from outside): a park costs the results
+passed since the last one, not the results still ahead, and `unpark_ahead` hands the parked records back without a merge. Falls back to the
+whole computation whenever something else touched the PCB's positional locks. Test `lock::tests::parking_step_by_step_equals_parking_from_scratch`:
+300 random read-aheads (records that come back later, records the program does not hold, calls that moved the PCB's locks and calls that did not)
+give the same positional locks, parked records and held records after every park and unpark as parking from scratch.
+
+**What is left in the profile of batch-update (share of the non-sync samples, model).** The read-ahead's own GHNs 45 %: every call of the walk
+looks the ancestors of its candidate up again (`Program::search`, program.rs `space.get` of each parent prefix at the two places that verify the
+path, 320 of 1,270 samples) and seeks past the dependents of each account (`TxnIter::seek`, 420): an ancestor verified for the previous result of the
+same walk could be remembered while no write happens (the walk runs ahead before any REPL, so it is the case here). Not done. The REPL itself is 6 %,
+the sync point's wait for the log's sync is not CPU. The wire, TLS and tokio hops of the server are not in this model (Docker server CPU per update 44.6 us
+against 22 us here): the next measurement must read them from the counters below.
+
+**Server counters.** `oliviadb_core::srvcount`, sums since the process started (a breakdown is the difference of two readings over the difference of
+`calls`), in `GET /v1/admin/stats` as `dli_server`: `calls`, `engine_ns` (time in the engine for those calls, lock waits included), `lock_wait_ns`
+(asleep for a record lock to change), `system_wait_ns` (waiting for the system lock), `queued` and `queue_ns` (frames that went to the blocking
+pool, and the time between receiving the frame and the job starting), `inline`, `inline_ns` (frames answered on the receiving task: the time includes
+the engine's), `commits`, `commit_ns` (sync points and program ends: the group commit wait), `ahead_results`, `ahead_ns` (results run ahead of the
+programs), `reads`, `read_bytes`, `read_ns` (table-file block reads: they are inside `engine_ns` or `inline_ns` or `ahead_ns`). Tests:
+`oliviadb-dli-serve/tests/counters.rs` (calls, commits, names), `oliviadb-server/tests/http.rs` `storage_reports` (present, never decreasing).
+
+**Not done.** The Docker windows for batch-update, cold GU and reads2 at 16 programs with runs of 10 s or more (the three measurements asked for): the
+host carried load 130 to 215 the whole session, and the in-network harness numbers need the quiet window. Cold GU (16.9 against 15.6 KB per GU): not
+analysed on the 100 M data; the counters now give reads and bytes per call from the server (`reads`, `read_bytes`), and `BANK_BLOCK` in
+`bank_reads.rs` already varies the block size on the host. Cheaper WAL record for REPL, no page read-modify-write and batching inside a sync interval:
+not profiled in this model (the commit's cost there is the log sync).
+
+**Checks of this round.** Full core `check.sh` (`OLIVIADB_SPEC` a worktree of spec 5ca9fa6, `oliviadb-dli-lib` built by it) green; enterprise replay
+(the enterprise DL/I replay, `tools/replay-core.sh`): 6643/6687, ratchet 6645 of 6645 hold. Sample counts of the model:
+`bench/published/2026-12-13-dli-perf-13/batch-update-model-samples.txt`.
+
+## Ancestor cache, page-aligned tables, and the cells of round 14 (dli-perf-9, exclusive window)
+
+Internal evidence, not a claim. Raw rows (one JSON line per run, with `srv_delta`, the change of the server's own counters over the timed
+pass): `bench/published/2026-12-13-dli-perf-14/cells.jsonl`. The first rows of the window (`trial-short-cells-not-used.jsonl`) had timed passes under
+10 s and were repeated with more operations. Set-up as in round 12 (in-network harness, RTT 0, 4 CPUs, 384 MB, cache 128 MB, PostgreSQL 16.6, data
+BANK2 100 M segments); host load 2 to 8; medians of 3 interleaved runs. The OliviaDB data was reloaded for this round (`oliviadb load --sorted`, 712 s
+for BANK2, 801 s for BANK3 including generation, 13.9 GB), because tables written before this round do not have the new layout.
+
+**Changes.**
+* `Program::search`: the data of an ancestor is kept across the calls of a walk (`anc_data`), keyed by the PCB, the tree's epoch, the read timestamp and the
+  program's own buffered writes; a commit by anyone or an update by the program clears it. Test `oliviadb-dli/tests/ancestor_walk.rs` (a three-level
+  qualified GN walk; twins, levels, REPL, DLET and ISRT by another program and by the program itself; expected sequences from the GN rules of the IMS manuals).
+  Mutation check: with the key reduced to the PCB alone, the own-update test fails.
+* Cold GU bytes. Cause found with `bank_reads.rs` `cold_gu_shape` (reads per call by length, and the distinct 4 KiB pages a call touches): the store already used
+  4 KiB blocks, but a block of about 4.2 KB at a random offset lies on two or three 4 KiB pages, the Bloom filter partition is a separate read on another page, and
+  an index partition (4.1 KB) likewise: 4.06 pages = 16.6 KB per cold GU on the host, the 16.9 KB seen at 100 M. Tables of a block size of 4096 or more are now
+  written with every block and index partition at a multiple of 4096, a block's filter right after it, blocks closed before block plus trailer plus filter pass
+  the block size, partitions before they pass 4096 bytes: 1.58 pages = 6.5 KB (host; 8 KiB blocks 9.4 KB, 16 KiB 16.4 KB). Readers are unchanged. Test
+  `table::tests::aligned_tables_place_blocks_filters_and_partitions_on_pages`; spec `storage-format.md` says so. The cost is about 3 % more table bytes.
+  Caching upper index levels was not needed: the index is two-level and its top level is in memory; the partition read is the one miss per GU.
+
+**Cells (median of 3; ratio = OliviaDB / PostgreSQL; server CPU is the container's CPU per operation).**
+
+| cell | OliviaDB | PostgreSQL | ratio | server CPU us/op | read bytes/op |
+|---|---|---|---|---|---|
+| batch-update, 1 program, defer_repl off | 21,640 /s | 26,932 /s | 0.80 | 33.1 / 18.6 | 5,073 / 116 |
+| batch-update, defer_repl on | 22,492 /s | 26,932 /s | 0.84 | 29.8 / 18.6 | 5,957 / 116 |
+| GU cold, 1 program | 8,176 /s | 10,805 /s | 0.76 | 37.4 / 36.7 | 7,313 / 14,987 |
+| GU cold, 16 programs | 35,758 /s | 36,378 /s | 0.98 | 80.6 / 69.4 | 6,759 / 15,238 |
+| reads2 cold, 1 program | 4,111 /s | 5,294 /s | 0.78 | 86.0 / 71.2 | 14,940 / 27,677 |
+| reads2 cold, 16 programs | 18,489 /s | 19,243 /s | 0.96 | 158.8 / 134.9 | 14,224 / 27,586 |
+
+Round 12 for comparison: batch-update 15,261 (off), 19,199 (on), PostgreSQL 25,627; cold GU 3,561 / 4,240 (1 program) and 24,213 / 28,551 (16); reads2 3,743 / 3,932
+and 12,012 / 15,331 (the 16-program reads2 cell of round 12 was 1.3 to 5.3 s). Bytes read per operation are half of PostgreSQL's in every cold cell now (GU 7.3 against
+15.0 KB). Run spread is large: batch-update OliviaDB 20,492 to 21,941, PostgreSQL 26,868 to 31,741; cold GU 1 program PostgreSQL 7,400 to 10,835. One cold GU cell (1 program)
+ran 9.6 s, the others 9.5 s or more except PostgreSQL's fastest runs (7.4 to 7.4 s: 40,000 operations at 10.8 k/s); the goal of 10 s per cell is met by the other cells.
+
+**Goal: batch-update beating PostgreSQL without defer_repl is not met (0.80). Where the remaining microseconds are (counters per update, defer off):** 1.03 calls,
+server CPU 33.1 us against 18.6; `ahead_ns` 15.9 us (the read-ahead's own GHNs, 1.92 results run ahead per update: the largest part), engine time of the calls
+that are not read-ahead 2.9 us, `commit_ns` 2.4 us (group commit waits, not CPU), `lock_wait_ns` 0, `queue_ns` 0.1, block reads 1.8 per update (4.8 KB, 1.4 us) in a "warm" cell
+because the working set is larger than the 128 MB cache. With defer_repl on the engine time is 15.4 us for 2.01 calls and the read-ahead is off (0.1 us). So the cost that
+remains is `ahead_ns`: the read-ahead walk costs about 8 us per result still (the ancestor lookups are gone; the seek past each account's dependents, `TxnIter::seek`, was
+the other 420 samples of the round-13 profile and is next), plus the wire, TLS and tokio part (`inline_ns` 20.3 us less 15.9 + 2.9 leaves under 2 us in the engine path, so
+the other 11 us of CPU are outside it: network, TLS, scheduling).
+
+**Cold GU: where the time is.** GU 1 program: 97 us p50, of which 83 us are block reads (`read_ns`; 2.67 reads and 6.3 KB per GU: index partition, filter, block). The filter is a
+separate `pread` of a page the block read then finds in the page cache. Reading a block and its filter in one request would remove about 0.7 reads per GU (not done). At 16 programs
+both servers are CPU-bound and level (0.98). reads2 at 16 programs 0.96.
+
+**Checks.** Full core `check.sh` green on the merge with main (spec 71d0c33 with the storage-format change, pin moved); enterprise replay 6643/6687, ratchet 6645 of 6645 hold.
+
+# Every protocol, profiled (2026-12-13, proto-perf-1)
+
+**In short.** The DL/I work's gains were carried to the other front ends where the code had the
+same cost. Numbers below are **indicative**: taken on a busy host (load 10 to 60, other builds
+running), one run per cell, 10 to 14 s, 16 clients, `bench/protocols/run.sh`; the quiet-window
+medians of 3 are not yet taken. Per-operation server CPU is less sensitive to load than ops/s.
+Raw lines: `bench/published/2026-12-13-proto-perf-1`.
+
+**Baseline** (main 839df686, server CPU us/op): native get 23, page 48, lookup 34; HTTP get 36,
+page 88, lookup 50, state read 284; MCP get 79, page 287, lookup 92, state read 312; SQL
+(OliviaDB schema) get 35, page 295, lookup 55; SQL (DBD/PSB) get 35.
+
+**What the profiles showed**
+* **MCP** ran every call on the blocking pool (a hand-off per call): get 79 against HTTP's 36.
+  Calls that read one node, a full-key lookup of a unique index or a listing of at most 64 nodes
+  now run on the receiving task under the same node budget as the same HTTP reads
+  (`mcp::small_read`). MCP get 79 to 52, page 287 to 206-261, lookup 92 to 60.
+* **State reads** (HTTP `/v1/state/get` and MCP `state_get`, 284 to 312 us): a `sample` of the server
+  showed the time in `oliviadb_mcp`'s `catalogue_raw`, `describe_params` and JSON value clones,
+  not in the store. `unknown_arguments` rebuilt the whole tool catalogue (`Server::tools`) and
+  asked the host for its catalogue on every call. The declared arguments are now built once;
+  the tool's own check is unchanged (tests/unknown_arguments.rs). MCP state read 312 to 60 us
+  (the HTTP route uses the same code).
+* **HTTP** already read small nodes on the receiving task (`native::small_read`), not through
+  `block_in_place`; only writes and larger reads use the pool.
+* **SQL** runs one OS thread per connection, so there is no hand-off to remove.
+
+**Carried over from DL/I**
+* The inline-read policy (`wire::configure_reads`) is installed at startup. It was installed by
+  the first native-protocol session, so a server with only HTTP, MCP or SQL read cold blocks on
+  the receiving worker with no bound (tests/inline_reads_startup.rs).
+* Block size and cache of every store kind: the stores read by key (agent memory's durable and
+  session trees, the state tree, the standalone state store) use 4 KiB blocks
+  (`Options::point_reads`), as the DL/I stores do; the SQL projection's replica and the
+  standalone DL/I server (`oliviadb-ops`, new `--cache-mb`) use `oliviadb_dli::store_options`,
+  so they take the configured cache. Existing tables keep their block size until compaction.
+  Vector indexes keep their own cache (`hnsw::cache_bytes`), not changed.
+
+**Not done:** quiet-window medians of 3 against PostgreSQL (payment, remember, counter), SQL
+page profile (295 us against the native 48), HTTP state read on the receiving task, the effect
+of 4 KiB blocks on a working set larger than the cache for the aggregate stores.
+
+# Protocol medians, before and after (2026-12-13, proto-perf-2)
+
+**In short.** Medians of 3 interleaved runs (before, after, before, after, ...), 10 s per cell,
+16 clients, `bench/protocols/run.sh` on one macOS host with durability on; the PostgreSQL
+comparison is `bench/run.sh` (both servers in containers with the same limits), 3 rounds in
+alternating order, 15 s per cell. The host's 1-minute load was 7 to 14 at the start of each run
+(files `*.env`), so these are quiet-window figures but not an empty host. Raw lines, the
+aggregation script and the medians: `bench/published/2026-12-13-proto-perf-2`. "Before" is the
+build of main 839df686 (the proto-perf-1 baseline); "after" is f2f885fd.
+
+**What changed between the columns:** MCP small reads on the receiving task, the tool catalogue
+built once, the read policy installed at startup, 4 KiB blocks for the state and memory trees
+(proto-perf-1); `POST /v1/state/get` and MCP `state_get` on the receiving task, and `ORDER BY` the
+key with a `LIMIT`, with key bounds, over a DL/I replica in key order (this branch).
+
+### Server CPU per operation and throughput, before and after (median of 3)
+
+| protocol | operation | before ops/s | before us/op | after ops/s | after us/op |
+|---|---|---:|---:|---:|---:|
+| native | get | 158,749 | 26.5 | 157,725 | 29.1 |
+| native | page (50) | 116,857 | 41.2 | 109,248 | 49.6 |
+| native | lookup | 154,506 | 31.6 | 145,116 | 40.2 |
+| native | write | 763 | 554.5 | 846 | 467.2 |
+| native | payment | 695 | 638.6 | 768 | 545.2 |
+| MCP | get | 87,932 | 97.9 | 130,499 | 41.3 |
+| MCP | page (50) | 36,509 | 208.2 | 38,191 | 184.1 |
+| MCP | lookup | 84,910 | 100.4 | 118,566 | 49.2 |
+| MCP | state-put | 591 | 1,390.0 | 703 | 486.7 |
+| MCP | state-get | 50,158 | 224.0 | 128,416 | 41.2 |
+| MCP | counter | 701 | 1,352.5 | 729 | 601.0 |
+| MCP | remember | 689 | 1,583.7 | 636 | 868.1 |
+| MCP | recall | 3,266 | 3,874.9 | 3,380 | 3,674.6 |
+| SQL (schema) | get | 144,800 | 29.2 | 145,419 | 29.8 |
+| SQL (schema) | page (50) | 52,328 | 211.5 | 51,046 | 215.3 |
+| SQL (schema) | lookup | 141,987 | 40.2 | 141,256 | 41.2 |
+| SQL (DBD/PSB) | get | 118,340 | 38.8 | 118,696 | 38.9 |
+| SQL (DBD/PSB) | page (50) | 99 | 12,327.0 | 12,500 | 114.3 |
+| HTTP | get | 143,293 | 34.6 | 146,875 | 34.6 |
+| HTTP | page (50) | 82,855 | 65.4 | 80,237 | 66.0 |
+| HTTP | lookup | 137,993 | 42.3 | 136,160 | 42.8 |
+| HTTP | write | 733 | 558.5 | 717 | 529.0 |
+| HTTP | payment | 681 | 719.6 | 696 | 690.9 |
+| HTTP | state-put | 635 | 1,190.5 | 783 | 472.4 |
+| HTTP | state-get | 54,608 | 201.1 | 136,032 | 37.9 |
+| HTTP | counter | 694 | 1,308.2 | 748 | 554.4 |
+| HTTP | remember | 639 | 1,492.9 | 641 | 817.4 |
+| HTTP | recall | 1,737 | 7,609.4 | 1,727 | 7,359.4 |
+
+Not an effect of the change: native get, page and lookup CPU (26.5 to 29.1, 41.2 to 49.6, 31.6 to
+40.2 us) differ by amounts within the spread between runs of the same build (the three "after"
+runs of native page span 108,806 to 116,757 ops/s). The state reads (HTTP 201 to 38, MCP 224 to 41
+us), the MCP reads (get 98 to 41, lookup 100 to 49 us) and the DBD/PSB page (12.3 ms to 114 us)
+are far outside it. The write rows' "before" CPU is higher than "after" for the state and memory
+writes (1,390 to 487 us for MCP state-put) in part because the before build's tool catalogue was
+rebuilt for each call (proto-perf-1); those rows are not a block-size result.
+
+### Against PostgreSQL (containers, same limits; `bench/run.sh`, median of 3)
+
+| workload | OliviaDB (HTTP) ops/s | PostgreSQL ops/s | ratio | OliviaDB us/op | PostgreSQL us/op |
+|---|---:|---:|---:|---:|---:|
+| payment | 8,665 | 6,572 | 1.32 | 255 | 191 |
+| counter | 11,128 | 16,759 | 0.66 | 163 | 90 |
+| remember | 5,263 | 6,636 | 0.79 | 323 | 207 |
+| page (1 run) | 15,970 | 23,069 | 0.69 | 87 | 78 |
+| lookup (1 run) | 26,039 | 27,712 | 0.94 | 57 | 45 |
+
+CPU per operation here is the container's CPU over the run divided by operations (both
+servers, same method). The fsync probe in the two containers' `.env` files: PostgreSQL 12.4 MB/s,
+OliviaDB 13.8 MB/s on their volumes, so the commits pay the same sync. Page, lookup, range,
+dossier, recall and cdc have one run per target in the data; read them as single runs.
+
+### Why the writes cost 470 to 840 us of server CPU and run at about 700 to 850 per second
+
+What the data shows, and what it does not.
+* Every write cell is closed-loop with 16 clients, so ops/s is 16 divided by the latency
+  (Little's law): 16 / 17.9 ms = 894 against 846 measured for native write; payment 792 against
+  777. The latency, 18 to 24 ms at p50 on all protocols, is the commit wait: a write is
+  acknowledged after the log sync (the `.env` line "writes acknowledged after the log sync"),
+  and this host's sync is slow. Throughput of the write cells is therefore set by the sync, not
+  by the protocol: native, HTTP and MCP writes land within 640 to 850 ops/s of each other.
+* The ratios 0.37 to 0.76 come from setting these macOS-host runs against PostgreSQL in a
+  container. That is not the same condition: the containers' sync goes to a Linux VM's virtual
+  disk (probe above), the host process syncs to the host's disk. In the same conditions (both in
+  containers) the writes are payment 1.32, remember 0.79, counter 0.66 of PostgreSQL.
+* The CPU per write is high because the figure divides the process's whole CPU by few operations:
+  at 750 ops/s a cost of 500 us is under 40% of one core, and the cost per commit round (the sync
+  call, waking the committers, the log and tree work) is shared by the writes in the round. I did
+  **not** profile a write workload, so the split between those parts is not measured. That is the
+  next step: `sample` the server during `native write`, `counter` and `remember`, and A/B group
+  commit's batch size (the MCP `remember` at 832 us against 467 us for a native write also points
+  at per-call work in the memory path beyond the sync).
+
+### Still open from this work
+
+* Schema SQL page (211 to 215 us against the native 41 to 50 us) is not improved: the profile
+  showed time in the per-row value path (`open_value`, JSON clones, row encoding) and the store
+  walk's seeks; no change made.
+* MCP page (184 us against HTTP 66 us): the profile is the JSON envelope (a `Value` built, then
+  serialized twice, as `structuredContent` and as the text copy); not changed.
+* 4 KiB blocks against a working set larger than the cache, and a per-tree choice for scans:
+  measured below (`edge-050`).
+* Open edge of the DL/I key order (control characters in `character(n)` keys): closed in
+  `edge-050` (`oliviadb-dli::store::is_plain_ascii_key` / `Store::plain_ascii_keys`,
+  `oliviadb-sql` `data.rs`, `scan.rs`, `tests/key_order.rs`).
+
+## Adaptive read-ahead windows and the whole record after a GU (2026-12-13, prefetch-050)
+
+What changed (spec `dli-programs.md` 3.6, [the DL/I server page](dli-quickstart.md#fewer-round-trips-read-ahead-and-the-whole-record)):
+
+* The window of a read-ahead is kept per program **and PCB**, one for a walk (GN, GNP, GHN, GHNP) and one for the record after a GU. A walk's window starts at 4, doubles after a
+  streak of read-aheads used in full (1 read-ahead; after the program stopped early 2, 4, 8), and after unused results becomes the number of calls the walk made after its first
+  (at least 1). A read-ahead that ended with the data (GB, GE) leaves it alone. Before: one window per program, 4 doubling to 4096 and halving on every unused read-ahead; the GU's
+  record was a fixed 64 calls.
+* The record after a GU is asked for in a window of its own (32 first, up to 1,024 calls) and bounded by bytes on the server (`programs.record_prefetch_bytes`, 256 KiB; the size
+  counted is what the results really carry, not the I/O area's length), and not run for a PCB sensitive to one segment type. Switches: `OLIVIADB_DLI_RECORD_PREFETCH=0` or the
+  connect option `record_prefetch` (the client never asks), `record_prefetch_bytes` 0 (the server runs none). The walk's read-ahead is `OLIVIADB_DLI_READ_AHEAD`.
+* Server counters in `dli_server`: `requests` (DL/I requests received: round trips), `read_aheads`, `ahead_unused` (results sent ahead and not given).
+
+**Host counts (tests, not timings).** `oliviadb-dli-lib/tests/c_abi_client.rs` runs C programs against an in-process server and reads the counters; the numbers are exact.
+
+| program | calls | requests: no read-ahead | walks only (`RECORD_PREFETCH=0`) | with the record prefetch | results sent and not used |
+|---|---|---|---|---|---|
+| dossier.c: 20 customers, records of 2 to 118 segments (555 segments) | 575 | 577 | 46 | **28** (20 dossiers: 8 more for learning the pattern and the window) | 0 |
+
+| program (sweep.c, 3,000 roots) | requests | results sent and not used |
+|---|---|---|
+| one sweep to GB | 10 | 0 |
+| 60 walks of 10 calls (a GU and 9 GNs), call by call | 600 | 0 |
+| the same, adaptive window | 121 (2 a walk) | 61 (about 1 a walk; a fixed window of 1024 leaves up to 1,000 a walk) |
+
+The unit tests of the window policy (`oliviadb-dli-ffi/src/window.rs`) give the same: a sweep of 200,000 calls reaches 1,024 and takes under 200 requests, 100 walks of 10 calls leave
+under 200 results unused, a walk that stops at the end of the data does not shrink the window.
+
+**Semantics.** The record's results are what the calls one by one return (`oliviadb-dli-serve/tests/read_ahead.rs`: whole, in part, none; bytes limit; one-type PCB; the record the
+program is on still makes another program wait, nothing of it is taken back), and the C programs of the sweep (`basic`, `fixed`, `read_ahead`, `hold_walk`) pass with the prefetch off and
+with windows of 1, 2 and 5 (`c_abi_client.rs`).
+
+**Docker cells (gnp-dossier and deep-dossier; RTT 0, 1, 2 ms; 1 and 16 programs; record prefetch on, off, PostgreSQL).** Images `oliviadb:prefetch050` and
+`oliviadb-bench:prefetch050` (the harness's JNI library is the client under test), servers at 4 CPUs and 384 MB each, block cache 128 MB, the 100 M-segment bank volumes
+(BANK2) and the deep-dossier data (BANK3, 38,000 roots), cold phase before every cell, an exclusive window (CPU idle of the host 74 to 94 % before each cell, in each cell's
+JSON as `cpu_idle_pct_before`), 3 interleaved repetitions, medians. Cells: `bench/bank-scale/harness/cells-prefetch.sh` with `WLS="gnp-dossier deep-dossier"`; data in
+`bench/published/2026-12-13-prefetch-050/`. "off" is `OLIVIADB_DLI_RECORD_PREFETCH=0` (the walk read-ahead stays on). Each pass is 9.4 to 106 s; the shortest (gnp-dossier, 16
+programs, RTT 1, prefetch on, 9.4 s) is a little under the 10 s aim, the op counts were set from a first pass of the matrix (kept in the directory) whose fast cells were shorter.
+The first pass agrees with these medians on every row's direction. 133 TCP retransmissions in all 108 cells.
+
+**gnp-dossier** (operations per second, median of 3; p50 latency of one call in ms; requests = round trips per dossier at the server)
+
+| programs | RTT ms | on ops/s | off ops/s | PostgreSQL ops/s | on / off | on / PG | requests per dossier on, off | p50 ms on, off, PG |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 2,595 | 2,445 | 425 | 1.06 | 6.1 | 1.0, 2.0 | 0.37, 0.40, 2.29 |
+| 1 | 1 | 432 | 255 | 145 | 1.69 | 3.0 | 1.0, 2.0 | 2.16, 3.72, 6.92 |
+| 1 | 2 | 261 | 150 | 90 | 1.74 | 2.9 | 1.0, 2.0 | 3.63, 6.54, 11.20 |
+| 16 | 0 | 8,876 | 8,134 | 3,960 | 1.09 | 2.2 | 1.0, 2.0 | 1.11, 1.21, 3.68 |
+| 16 | 1 | 6,958 | 5,534 | 2,481 | 1.26 | 2.8 | 1.0, 2.0 | 2.06, 2.74, 6.25 |
+| 16 | 2 | 4,765 | 3,107 | 1,732 | 1.53 | 2.8 | 1.0, 2.0 | 3.09, 4.99, 9.19 |
+
+**deep-dossier** (operations per second, median of 3; p50 latency of one call in ms; requests = round trips per dossier at the server)
+
+| programs | RTT ms | on ops/s | off ops/s | PostgreSQL ops/s | on / off | on / PG | requests per dossier on, off | p50 ms on, off, PG |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 139 | 139 | 35 | 1.00 | 4.0 | 3.0, 4.0 | 7.10, 7.13, 28.73 |
+| 1 | 1 | 87 | 78 | 10 | 1.11 | 8.4 | 3.0, 4.0 | 11.36, 12.67, 95.35 |
+| 1 | 2 | 64 | 54 | 6 | 1.19 | 10.9 | 3.0, 4.0 | 15.37, 18.37, 168.94 |
+| 16 | 0 | 295 | 301 | 148 | 0.98 | 2.0 | 3.1, 4.1 | 59.60, 62.30, 102.86 |
+| 16 | 1 | 334 | 339 | 171 | 0.99 | 2.0 | 3.1, 4.1 | 29.18, 27.67, 91.65 |
+| 16 | 2 | 379 | 391 | 128 | 0.97 | 3.0 | 3.1, 4.0 | 26.98, 25.78, 123.29 |
+
+What the cells show (the tables hold the numbers):
+
+* The whole record after a GU halves the round trips of a gnp dossier (1 request instead of 2) and takes a deep dossier from 4 to 3. Where a round trip costs something it pays:
+  at RTT 1 and 2 ms one program gets 1.7 times the dossiers per second, 16 programs 1.3 to 1.5 times; the p50 call latency drops accordingly.
+* **RTT 0 was an ordering artifact, corrected.** The first pass of this matrix showed gnp-dossier at RTT 0 with one program at 1,295 dossiers/s on against 2,408 off. Per
+  dossier the server's CPU (240 against 229 us) and the client's (137 against 142 us) were equal and reads per dossier identical; the difference was the wait for block reads
+  (81 against 17 us a read), and "on" is the first cell after a restart in every row. Order experiment (one program, RTT 0, off, on, off, on, on, off): 1,254, 2,596, 2,410, 2,599,
+  2,586, 2,406 dossiers/s, 83 us a read in the first cell and 17 us in the others: the first cell after a restart reads from the host's cold file cache whatever the VM
+  drops, whichever variant it is. Re-measured at RTT 0 (both workloads, 1 and 16 programs, 3 repetitions, a discarded warm-up cell before each row, on and off alternating, host CPU
+  idle 72 to 94 %, `rtt0-remeasure.jsonl`): the RTT 0 rows above are those. The prefetch is not slower at RTT 0: 1.06 and 1.09 on gnp-dossier, 1.00 and 0.98 on deep-dossier.
+  The RTT 1 and 2 ms rows and the PostgreSQL column come from the first pass, whose "on" cells paid the cold-cache wait: the gain there is, if anything, understated. The PostgreSQL
+  cells ran after those and were not repeated warm.
+* deep-dossier (about 2,600 calls a dossier, 3 or 4 requests) is bound by the server's reads, not by round trips: on and off are within 2 % at RTT 0 and 3 % at RTT 1 and 2 ms with 16 programs; one program 1.00 at RTT 0 and 1.11 to 1.19 at 1 and 2 ms.
+* Against PostgreSQL (one statement per call, a round trip each): OliviaDB with the prefetch is 2.2 to 6.1 times PostgreSQL on gnp-dossier and 2.0 to 10.9 times on deep-dossier,
+  the largest at one program and RTT 2 ms (64 against 6 dossiers/s).
+* Results sent ahead and not used (`srv_delta.ahead_unused`): 0 in every prefetch-on cell, of 171.7 million results sent ahead in all.
+
+Not run in this window: GU and gn-sweep cells (the harness's first pass of those was left out to fit the window); the host counts above are the only evidence for them.
+
+## Call patterns: a dossier of several segment types in one request (2026-12-14, pattern-050)
+
+What changed (spec `dli-programs.md` 3.6, "Patterns"; [the DL/I server page](dli-quickstart.md)): the library learns, per program and PCB and in memory, the runs of identical GU, GN and
+GNP calls a program makes, and from the second occurrence asks the server to run the whole shape ahead in one answer (one request for a GU and the GNPs of three segment types, until
+each ends). Switch: `OLIVIADB_DLI_PATTERN=0` or the connect option `pattern`; the server's `programs.pattern_bytes` (256 KiB, 0 off). A run is not run past the longest length the
+program was seen to end itself, and a pattern's window is capped (32 calls or four occurrences), so a walk of unknown length does not leave a whole window unused. A GU with another
+key is not predictable: each GU dossier is still one request.
+
+**Host counts (tests, not timings).** `oliviadb-dli-lib/tests/c_abi_client.rs`, pattern.c and sweep.c against an in-process server; exact.
+
+| program | requests: call by call | learning off | learning on | results sent and not used (on) |
+|---|---|---|---|---|
+| pattern.c gu: 60 dossiers (GU, then GNPs of one type until GE) | 359 | 124 | 79 | 0 |
+| pattern.c gn: 60 dossiers by GN walk | 360 | 228 | 27 | 13 |
+| sweep.c: 60 walks of 10 calls | 600 | 121 | 63 | 5 |
+
+**Docker cells (typed-dossier and deep-dossier; RTT 0 and 1 ms; 1 and 16 programs).** Images `oliviadb:pattern050` and `oliviadb-bench:pattern050`, servers at 4 CPUs and 384 MB each, block cache
+128 MB, BANK2 (typed-dossier) and BANK3 (deep-dossier), a **warm** phase (a discarded warm-up cell before each row, on and off alternating), an exclusive window, **2 repetitions, medians**
+(3 were planned; the window held 2; deep-dossier had its second repetition after the typed ones). Each pass 10 s or more (10.0 to 92 s). "off" is `OLIVIADB_DLI_PATTERN=0`: the
+record prefetch of the previous section stays on. typed-dossier is a GU of a customer, then GNPs of ADDRESS, CARD and ACCOUNT, each until it fails (about 10.6 calls); the PostgreSQL adapter has no
+typed workload, so no PostgreSQL column. Data and the cell generator: `bench/published/2026-12-14-pattern-050/`.
+
+**typed-dossier** (dossiers per second; p50 of one call in ms; requests = round trips per dossier at the server)
+
+| programs | RTT ms | on ops/s | off ops/s | on / off | requests per dossier on, off | p50 ms on, off |
+|---|---|---|---|---|---|---|
+| 1 | 0 | 3,708 | 2,818 | 1.32 | 1.0, 4.0 | 0.20, 0.27 |
+| 16 | 0 | 15,859 | 10,391 | 1.53 | 1.0, 4.0 | 0.77, 1.09 |
+| 1 | 1 | 504 | 151 | 3.33 | 1.0, 4.0 | 1.92, 6.59 |
+| 16 | 1 | 8,540 | 3,033 | 2.82 | 1.0, 4.0 | 1.69, 5.16 |
+
+**deep-dossier** (same columns; the pattern has nothing to learn here: the GU key changes every dossier, and the record prefetch already covers the GNPs)
+
+| programs | RTT ms | on ops/s | off ops/s | PostgreSQL ops/s | on / off | on / PG | requests per dossier on, off | p50 ms on, off, PG |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 140 | 142 | 44 | 0.98 | 3.2 | 3.0, 3.0 | 7.09, 6.99, 22.64 |
+| 16 | 0 | 298 | 297 | 148 | 1.00 | 2.0 | 3.0, 3.0 | 66.25, 68.09, 102.78 |
+| 1 | 1 | 89 | 90 | 10 | 1.00 | 9.0 | 3.0, 3.0 | 11.14, 11.08, 99.38 |
+| 16 | 1 | 329 | 331 | 171 | 0.99 | 1.9 | 3.0, 3.0 | 27.74, 28.00, 91.60 |
+
+What the cells show:
+
+* A typed dossier takes 1 request instead of 4 once the pattern is learned. Where a round trip costs something it pays: 3.3 times the dossiers per second at RTT 1 ms with one program, 2.8
+  with 16; at RTT 0 the gain is the server and client work per call, 1.3 and 1.5 times.
+* deep-dossier is unchanged (0.98 to 1.00): same 3 requests, within the run-to-run spread. Learning costs nothing there, and OliviaDB with learning is 1.9 to 9.0 times PostgreSQL.
+* Results sent ahead and not used: 0 in every cell but one (typed-dossier, RTT 0, 16 programs, learning on: 100 a repetition, of 6.2 million sent ahead in it).
+* **Cold phase.** A first attempt restarted the server and dropped the page cache before every cell; typed-dossier then read from a cold file cache and on and off were equal
+  (2,267 and 2,330 dossiers/s, RTT 0, one program): the cost of the reads hides the round trips. Four cells, kept as `cold-phase-pilot.jsonl`, stopped; the cells above are warm.
+  The earlier section's cells (cold phase, a discarded warm-up per row) measured another thing: how the first dossiers after a restart behave.
+* Not run: gnp-dossier and RTT 2 ms (time of the window); 3 repetitions (2 were run); PostgreSQL for typed-dossier (no adapter workload); the first dossier of each PCB still costs
+  the requests of a call-by-call walk (the pattern is learned from the second occurrence).
+# Write path: group commit (2026-12-13, write-path-1)
+
+**In short.** The writes' latency (18 to 24 ms at p50) was the log sync, but not one sync per write.
+Counters added to the server (`GET /v1/admin/stats`, section `dli_server`: `gc_waits`, `gc_syncs`,
+`gc_sync_ns`, `gc_handle_ns`, `gc_lead_wait_ns`, `wal_*`) showed, on a busy macOS host with 16
+clients: **3 to 4 writes per sync**, and log appends of 1.2 to 4.7 ms each. Two causes, both fixed:
+
+* **The first writer back synced alone.** Closed-loop clients released by one sync return one by one;
+  the first became the leader and synced at once, covering itself and a few others, and the rest
+  waited for the next sync. `oliviadb_core::gcommit::Group` (used by agent memory, state and DL/I sync
+  points) makes the leader wait for the group the last sync and the writers that queued during it
+  make up, at most a quarter of the smoothed sync time and 2 ms, and stop when no writer arrives for a
+  third of that. A lone writer never waits. A write is acknowledged only after a sync that covers it.
+* **On macOS a `write()` to a file blocks while another thread syncs it** (measured with a 40-line C
+  program: mean 3.6 ms with a sync thread on the same file, 0.014 ms without). A commit appending
+  during a sync held the tree's lock the whole time, with every reader and every other commit.
+  `wal::BufferedLog` queues a commit's bytes while a sync runs; the syncing thread writes them (before
+  its sync and once more after it), in order. A log that is closed writes what it holds.
+
+Measured on a loaded host (load 50 to 100 from other jobs; one 10 to 12 s run per cell, 16 clients,
+`STATS=1 bench/protocols/run.sh`; the sync takes 4 to 25 ms depending on what else the host is doing,
+so compare writes per sync and the ratio to the sync time, not ops/s across rows):
+
+| cell | writes/sync before | after | ops/s before | after | p50 ms before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| native write | 3.5 | 13.6 | 502 | 2,312 | 26.6 | 5.8 |
+| native payment | 3.6 | 15.8 | 432 | 3,142 | 24.1 | 5.0 |
+| MCP state-put | 2.7 | 14.9 | 206 | 1,606 | 80.0 | 5.2 |
+| MCP counter | 4.4 | 14.5 | 746 | 1,816 | 16.1 | 5.2 |
+| MCP remember | 3.8 | 9.6 | 530 | 875 | 27.4 | 12.3 |
+
+"After" for state-put and counter also has proto-perf-2's catalogue and state fixes (server CPU per op
+539 to 185 and 560 to 220 us in the same runs); remember is 790 to 438 us. Raw lines and the
+summary script: `bench/published/2026-12-13-write-path-1`.
+
+**Crash tests** (`oliviadb-core/tests/buffered_log.rs`, simulated power loss with torn tails): the power
+goes off at a random moment while 8 writers commit and wait on the group; every write whose wait
+returned is in the reopened store (12 seeds); what unsynced commits leave is a prefix; and the tests
+fail when the log write is removed.
+
+**Open.** remember waits 1 to 2 ms per sync for the durable tree's lock to take a sync handle (a
+queued writer blocks readers of the `RwLock`); a handle held outside the tree's lock needs a version
+published after the append. The quiet-window medians against PostgreSQL are in the next section when
+taken.
+
+## Write path: quiet-window medians (2026-12-13, write-path-1)
+
+Medians of 3, 15 s per cell, 16 clients, in an exclusive window (host 95 % idle by `top`, everything else
+paused). Containers with the same limits (4 CPUs, 2 GiB), `bench/run.sh`, three rounds, the middle one in the
+other order; image built from this branch. Closed-loop cells; raw lines `bench/published/2026-12-13-write-path-1/window`.
+
+| workload | OliviaDB ops/s | PostgreSQL ops/s | ratio | p50 ms (O / P) | proto-perf-2 ratio |
+|---|---:|---:|---:|---|---:|
+| payment | 9,231 | 6,456 | 1.43 | 1.59 / 2.41 | 1.32 |
+| counter | 10,944 | 16,091 | 0.68 | 1.37 / 0.89 | 0.66 |
+| remember | 5,535 | 6,324 | 0.88 | 2.65 / 2.46 | 0.79 |
+
+MCP state-put (OliviaDB alone on the host, durability on, `bench/protocols/run.sh`, HTTP, 3 runs): 2,490 ops/s
+(2,368 to 2,572), p50 5.9 ms, 14 writes per sync, 201 us of server CPU per write; the protocol-profile run before
+the change had 590 to 780 ops/s.
+
+DL/I batch-update (1 program, warm, 3 runs; the bank-scale container on its previous image against the same
+configuration on this branch's image, PostgreSQL between): 17,419 ops/s before, 17,504 after, PostgreSQL 30,403.
+Unchanged, as expected: one program has no concurrent committers to share a sync with.
+
+Reading:
+* **The group-commit gain is large where the sync is slow and small where it is not.** On the host disk
+  (4 to 25 ms syncs) writes per sync went from 3.5 to 14 and throughput several times; in these containers the
+  sync is fast (about 0.5 ms by the fsync probe in the .env files), the same sync serves a smaller group, and the cells moved by 0 to 10 %, which is
+  inside the spread of two runs of the same build (payment 8,665 to 9,231; counter 11,128 to 10,944;
+  remember 5,263 to 5,535). Not claimed as an improvement.
+* **counter (0.68) and remember (0.88) are CPU-bound, not sync-bound**: the per-write cost in the server, not
+  the log. After proto-perf-2 the profile of an MCP counter write is flat (JSON envelope, key and record
+  encoding); remember also waits 1 to 2 ms per sync for the durable tree's lock to take a sync handle
+  (see Open above). Neither is closed.
+* PostgreSQL's cells here come from the same three rounds, so the ratios are paired.
+
+## Write path: quiet-window medians (2026-12-14, write-path-3)
+
+Changes measured: a read lock on the key-encryption-key cache hit path, StateTx put reusing the get of the same
+attempt, and compaction that merges only the next level's tables that overlap the inputs (the rewrite volume fell
+in the test: 19 KB instead of 161 KB). Containers, `bench/protocols/run.sh`, 15 s per cell, 16 clients. Two rounds
+only (the second with ORDER=alt); the window closed as the third began, so these are medians of 2, not 3
+(raw: `bench/published/2026-12-14-write-path-3/window`).
+
+| workload | OliviaDB ops/s (r1, r2) | PostgreSQL ops/s (r1, r2) | ratio | write-path-2 ratio |
+|---|---|---|---:|---:|
+| payment | 7,849, 10,082 | 6,772, 6,624 | 1.34 | 1.47 |
+| counter | 11,782, 11,613 | 17,447, 17,584 | 0.67 | 0.67 |
+| remember | 6,086, 5,950 | 6,716, 6,760 | 0.89 | 0.91 |
+
+Reading: no change against write-path-2. The payment difference is inside the spread of its two OliviaDB runs
+(7,849 to 10,082). The compaction change cuts rewrite volume but did not move throughput here. Counter and remember
+remain CPU-bound; the rest is tracked in OliviaDB/oliviadb#210.
+## Cold GU reads and the read-ahead's hash maps (dli-perf-10, host model, not a container measurement)
+
+Internal evidence, not a claim. No cells of round 14 were repeated for this section.
+
+* A cold point lookup (`Table::get`) read an index partition, then the block's filter, then the block: 2.58 reads per GU in `bank_reads.rs` `cold_gu_shape`. The filter
+  follows its block on a page-aligned table, so one request now reads both and puts both in the cache (`read_block_and_filter`): 1.58 reads per GU, pages per GU unchanged (1.58).
+  Test `table::tests::a_cold_lookup_caches_the_block_and_its_filter_together`.
+* Index partitions kept decoded entries of 48 bytes each, so a 4 KiB partition took about 10 KB of cache and did not stay resident at 100 M. They keep 16-byte search keys now
+  (the location is decoded from the raw bytes for the one entry found) and have their own cache priority (8, above filters at 4). The first try, searching the raw bytes only,
+  put `part_entry` and `get_varint` at 15 % of the warm samples and was dropped.
+* batch-update model (`batch_update_ahead_shape`, 40,000 customers): 10.2 to 9.0 us per update after the per-call maps (call statistics, ancestor cache, last-loaded) moved from
+  SipHash to Fx hashing. A sample of the steady state (about 650 active samples): `Program::get` 445, of which `search` 162 and `anc_data` 118 (the cached ancestor is cloned out as a `Vec`).
+* Not done: reading the cold-GU reads at 100 M (the container cells), the wire/TLS/tokio profile, further cuts in the walk (clone of ancestor data, `comps`/`verified` vectors per search).
+
+**Checks.** Full core `check.sh` green; enterprise replay 6643/6687, ratchet 6645 of 6645. Image `oliviadb:dliperf15`; the table layout is unchanged, so the bank100 volumes need no reload.
+
+## Round 15 cells (dli-perf-10, image dliperf15b, exclusive window)
+
+Internal evidence, not a claim. Same set-up, data and harness as round 14 (`bench/bank-scale/harness/cells15.sh` is `cells14.sh` plus the host's CPU idle % in each row; 3 interleaved
+runs, every timed pass 9.3 s or longer, server counters in `srv_delta`). Raw rows: `bench/published/2026-12-13-dli-perf-15/cells.jsonl`. The host was 87 to 93 % idle in every cell
+(`top`), the 1-minute load average still decaying (42 at the first cell, 3 to 6 later).
+
+| cell | round 14 OliviaDB / PG, ops/s (ratio) | round 15 OliviaDB / PG, ops/s (ratio) | server CPU us/op r14 -> r15 | read bytes/op r14 -> r15 |
+|---|---|---|---|---|
+| batch-update, defer off | 21,640 / 26,932 (0.80) | 19,726 / 29,944 (0.66) | 33.1 -> 38.1 | 5,073 -> 7,787 |
+| batch-update, defer on | 22,492 / 26,932 (0.84) | 18,835 / 29,944 (0.63) | 29.8 -> 36.2 | 5,957 -> 8,450 |
+| GU cold, 1 program | 8,176 / 10,805 (0.76) | 4,867 / 6,015 (0.81) | 37.4 -> 40.2 | 7,313 -> 7,002 |
+| GU cold, 16 programs | 35,758 / 36,378 (0.98) | 36,263 / 34,697 (1.05) | 80.6 -> 78.3 | 6,759 -> 6,375 |
+| reads2 cold, 1 program | 4,111 / 5,294 (0.78) | 2,696 / 4,161 (0.65) | 86.0 -> 93.7 | 14,940 -> 14,206 |
+| reads2 cold, 16 programs | 18,489 / 19,243 (0.96) | 18,756 / 18,826 (1.00) | 158.8 -> 157.9 | 14,224 -> 13,481 |
+
+**What this says.** The 16-program cells are level or ahead (GU 1.05, reads2 1.00); the cold 1-program cells are down for both servers (PostgreSQL's cold GU fell from 10.8 k to 6.0 k /s,
+so the disk or the host was slower in this window, and those cells depend on it: ratios, not absolute rates, are comparable, and they moved by 0.05 and 0.13 either way). batch-update
+got worse: ratio 0.66 against 0.80, server CPU 38.1 against 33.1 us, read bytes per update 7.8 KB against 5.1 KB. The read bytes point to the cache: the one change that makes the cache hold
+different things is the index partitions' higher priority (`PART_PRIO` 8 against filters' 4, 15 k partitions of about 6 KB at 100 M segments, about 90 MB of the 128 MB cache), which leaves less
+for the data blocks of a warm walk. The goal (every cell beating PostgreSQL, batch-update without defer_repl) is not met.
+
+## What a warm batch-update reads from disk, and why (dli-perf-10, host model `batch_update_ahead_shape`)
+
+Internal evidence, not a claim. The cells of round 14 and 15 show 5 to 8 KB read from disk per warm update against PostgreSQL's 130 B. The host model (`bank_reads.rs`, 40,000 customers, 64 MB cache,
+a counting file layer that labels each read by the call that made it, the file's extension and the read's length) gives, per update, in passes 1 and 2 (identical):
+
+| call | file | reads | bytes |
+|---|---|---|---|
+| read-ahead GHN | `.sst`, data blocks and index partitions (4 KB) | 0.602 | 2,376 |
+| read-ahead GHN | `.sst`, filters (under 512 B) | 0.395 | 26 |
+| GHN on the program's own thread | `.sst`, blocks | 0.006 | 23 |
+| REPL | `.sst`, filters | 0.009 | 1 |
+| sync point | none | 0 | 0 |
+
+Nothing is read by the write path, the log, a flush or a compaction (no read from a background thread). With a 1 GB cache the same passes read 113 and 0 B per update, so the cause is
+cache capacity, not an extra read.
+
+**Cause.** Segments are stored in hierarchic key order: an account lies among its transactions and statements (27 segments, about 1.6 KB in the model), so an account walk touches
+every 4 KB block of its range, and the range of a pass (the model's 200 MB; at 100 M segments about 480 MB for 300,000 accounts, an estimate) is several times the cache. A cyclic scan over a
+range larger than a CLOCK cache evicts each block before its next use. PostgreSQL keeps accounts in a table of their own (about 30 MB for the same accounts), which fits its buffers. A
+scan-resistant policy would keep only the cache's share of the range (about a quarter): not 0. Round 15's higher priority for index partitions made it worse (7.8 against 5.1 KB), and is
+reverted (priority 4). The remedy is to store the segments of a type apart from their dependents (data set groups, issue #204), so that an account walk reads account blocks only; to be
+measured together with that work.
+
+## Data set groups: the cells at 100 M segments (dsg-050b, image oliviadb:dsg50b, exclusive window)
+
+Internal evidence, not a claim. The same 100 M-segment BANK2 data, 384 MB container and 128 MB cache as rounds 14 and 15, loaded twice: clustered (volume `bank100-olv2`) and with
+ACCOUNT in a data set group of its own and TXN, TXNLEG and STMT in a third (`bench/bank-scale/BANK2DB-groups.dbd`, a sorted load of 100,081,873 segments in 1,100 s; the grouped
+database has 13.9 GB like the clustered one). One image serves both, so the only difference is the layout. PostgreSQL 16.6 on its own volume. Harness:
+`bench/bank-scale/harness/cells17.sh` (3 repetitions; per repetition the two layouts in alternating order with the container recreated on each volume, each block opening with a
+discarded cold GU cell because the first cell after a switch reads the host's cold file cache; PostgreSQL once per repetition; medians of 3; every timed pass 9.7 s or longer,
+11.6 s or longer for all but one cell; the host 76 to 94 % idle by `top -l 2` before each cell). Raw rows: `bench/published/2026-12-14-dsg-050b/cells.jsonl`.
+
+| cell | groups ops/s | clustered ops/s | PostgreSQL ops/s | groups / PG | clustered / PG | groups / clustered |
+|---|---|---|---|---|---|---|
+| batch-update, defer off, 1 program, warm | 23,501 | 16,301 | 29,048 | 0.81 | 0.56 | 1.44 |
+| batch-update, defer on | 24,928 | 17,411 | 29,048 | 0.86 | 0.60 | 1.43 |
+| gnp-dossier cold, 1 program | 1,176 | 1,342 | 382 | 3.08 | 3.51 | 0.88 |
+| gnp-dossier cold, 16 programs | 7,412 | 8,187 | 3,908 | 1.90 | 2.10 | 0.91 |
+| GU cold, 1 program | 8,495 | 5,751 | 5,673 | 1.50 | 1.01 | 1.48 |
+| GU cold, 16 programs | 42,582 | 32,303 | 34,390 | 1.24 | 0.94 | 1.32 |
+
+Disk reads per operation (server counter `read_bytes`): batch-update 3.0 KB with groups against 18.5 KB clustered (PostgreSQL's own buffer reads are not comparable, 0.1 KB through the
+counter); GU 4.9 against 7.3 KB; gnp-dossier 67 against 69 KB (the whole record is read either way, one range more per group: 11 % slower at 1 program, 9 % at 16). Server CPU per batch-update:
+29 us with groups, 48 clustered, 20 PostgreSQL.
+
+**What this says.** Storing ACCOUNT apart cuts what a warm batch-update reads from disk by a factor of six and lifts it from 0.56 to 0.81 of PostgreSQL (0.86 with defer_repl), the
+cause found in the round 15 section "What a warm batch-update reads": the walk over accounts no longer touches the blocks of the transactions between them. Cold GU also gains (its
+partitioned search no longer shares blocks with the other types: 1.5 and 1.24 of PostgreSQL). The cost is the whole-record read: a dossier takes one more range per group, 9 to 12 % lower
+throughput, still 1.9 to 3.1 times PostgreSQL. batch-update is still below PostgreSQL (0.81): the remaining gap is CPU (29 against 20 us per update), not reads. Not measured: groups
+on a database that fits the cache (where the manual's advice is not to group), other group layouts, RTT above 0, the deep dossier. The clustered batch-update ratio here (0.56) is below round 15's
+0.66 on the same layout; the PostgreSQL rate was similar, the clustered rate was 16.3 k against 19.7 k, so those absolute rates differ between windows by that much.
+
+## Round trips of batch-update on the bench path (dli-cpu-050c): one per update, not two
+
+**Question.** The groups cell of the previous section reports 2.01 calls per update and 42 us per update; was the cost two round trips of about 21 us (read-ahead not
+working on the bench path: the grouped DBD, the control connection of the JNI client, the GHN/REPL sequence, or the image's configuration)?
+
+**Answer: no, there is one round trip per update.** The harness's `calls_per_op` counts the program's calls (GHN, REPL), not requests: the GHN is answered from the
+results the server ran ahead of the program and the REPL is the only request. On the real path (Java client, JNI library, TLS, `cells17.sh` settings, volume `bank100-olv3g`,
+image `dsg50b`) the server's own counters over a timed pass of 100,000 updates (`bench/published/2026-12-14-dli-cpu-050c/round-trips.txt`): `inline` 1.02 per update, `calls` 1.03,
+the client's TCP segments to the server 1.05 per update. No condition of the four candidates is false: the control connection watches, `read_ahead_ok` holds on the grouped
+database, the sequence is GHN then REPL of the held segment (the case the server carries the read-ahead across), the image runs with the default window.
+
+**Test.** `oliviadb-dli-lib/tests/round_trips.rs` runs a C program through the client library the Java binding calls against a real server and counts the frames the server answers
+(`srvcount::INLINE` + `QUEUED`): 612 requests for 600 GHN+REPL updates; with `OLIVIADB_DLI_READ_AHEAD=0`, 1203 and the test fails. It passes without a code change.
+
+**Where the 42 us go, from numbers already in this document (not new measurements).** The timed operation (GHN + REPL, one round trip) has a median of 22.6 us at the cell's
+settings; the pass takes 42.6 us per update, so about 20 us per update lie outside the median: the sync point every 100 updates (a keyed GU and a group-commit wait, `commits` 0.01
+per update, a millisecond or more each) and the tail (p99 0.7 ms). The server's per-update CPU (29 us) includes 1.92 GHN results run ahead per update, of which 0.92 are not
+given to the program (run past the sync point); that is a cost to look at (limit the read-ahead after a keyed GU, or stop at the commit interval a program shows), not a round trip.
+Not measured: a warm 100 M run with counters (the volume was cold in this session after the host's disk filled and Docker had to be restarted).
+
+**Checks.** Full core `check.sh` green (spec 25770ac, `oliviadb-dli-lib` built first); enterprise replay 6643/6687, ratchet 6645 of 6645 hold, also with `OLIVIADB_DLI_FORCE_GROUPS=1`;
+forced-groups sweep of oliviadb-dli, -dli-serve, -server and -dli-ffi: 663 passed, 0 failed, 13 ignored. Image `oliviadb:dlicpu050c` built from a Dockerfile copy with its own cache ids
+(`Compiling oliviadb-dli` and `oliviadb-server` in the log). The cells of this round are not measured yet: they wait for the window (see the next part).
+
+### The read-ahead past each sync point, and what the sync point costs (same round, probes, not cells)
+
+**Unused read-ahead.** `ahead_results` was 1.92 per update on the real path, with 1.00 given: the batch the server ran when the program asked for a GHN grew by the client's window
+(4, doubling after a fully used batch) and the last batch of every 100-update cycle ran past the sync point, where the keyed GU ended it (0.92 per update). The client library (the
+JNI binding's) now counts the GHN/GHNP calls between two calls that are neither GHN nor REPL and runs the next cycle's read-ahead no further than the cycle before it was long
+(`r_cyc_cur`, `r_cyc_prev`, `oliviadb-dli-ffi/src/lib.rs`; hold walks only, GN/GNP walks keep the window rule). On the real path (Java client, image `oliviadb:dlicpu050c3`, bench image with the new
+library): `ahead_results` 0.99 per update in all five probe runs. Test `oliviadb-dli-lib/tests/round_trips.rs`: 1000 updates with a sync point and a keyed GU every 100 (the shape of the bench loop);
+1013 results run ahead with the bound, 1791 without it (791 unused); the test allows 128 unused for the first cycle (nothing to learn from) and 2 for each of the nine after. Requests: 1038, not more.
+
+**The sync point.** The server now splits `commit_ns` (new counters `commit_settle_ns`, `commit_lock_ns`, `commit_log_ns`, `commit_wait_ns` in `dli_server`). Three probe runs of 25,000 updates
+(`bench/published/2026-12-14-dli-cpu-050c/probe-after-bound.jsonl`), per sync point: total 2.1 / 3.6 / 4.5 ms, of which putting the program's read-ahead back 0.0, waiting for the system lock 0.0, the
+engine's sync point (log append) 0.3 / 0.8 / 1.7 ms, and the wait for the group commit to be durable (the log's sync) 1.8 / 2.8 / 2.8 ms. So the cost is the log write and its sync, not locks or the read-ahead.
+These probes ran with the volume's data not in the cache and the host at load 150, so the milliseconds are not the warm cell's; the earlier container figure for a sync was about 0.5 ms. At one sync point per 100
+updates, 2 ms is 20 us per update, the size of the gap between the 22.6 us median and the 42.6 us per update. PostgreSQL commits every 100 updates in the same loop and pays its own WAL sync there.
+**Not measured:** the time between calls inside the client (the JNI crossing and the program's own work): the harness's `client_cpu_us_per_op` (13.8 us warm) is its only figure.
+
+### batch-update cells with the bounded read-ahead (dli-cpu-050c, image `dlicpu050c3`, groups volume bank100-olv3g, window of 12 minutes)
+
+3 repetitions, one warm-up per target, alternating order, 300,000 updates per cell, 1 program (the harness runs batch-update at 1 program only), data in `bench/published/2026-12-14-dli-cpu-050c/cells.jsonl`.
+
+| cell | ops/s per repetition | median | PostgreSQL median | ratio |
+|---|---|---|---|---|
+| defer off | 25,560 / 23,441 / 24,179 | 24,179 | 30,316 (30,316 / 30,614 / 24,503) | 0.80 |
+| defer on | 23,553 / 23,081 / 23,695 | 23,553 | same | 0.78 |
+
+`ahead_results` 0.99 per update (297,000 per 300,000) with defer off. Against the previous section (0.81 and 0.86, image `dsg50b`): defer off is unchanged within the spread (the spread of the PostgreSQL
+rate alone, 24.5 to 30.6 k, is larger than the change) and defer on is lower (its p50 is 35 us against 23 us: a sync-point cost shows there, not analysed). The bound removes work and disk reads the server did for
+nothing (server CPU 27 to 31 us per update, as before) but does not move the throughput: the gap to PostgreSQL stays the sync point and the one round trip per update. Disk reads per update here (8 to 15 KB)
+are higher than in the previous section (3 KB): the volume's cache was cold after the host's disk incident and the cells did not re-warm it, so these cells are not comparable on reads. Cold GU and gnp-dossier not run.
+# 4 KiB vs 16 KiB blocks under memory pressure (2026-12-13, edge-050)
+
+**Internal evidence, not a claim.** Host benchmark in process
+(`open/crates/oliviadb-memory/tests/block_size_pressure.rs`, ignored by default; run in release
+mode with `PRESSURE_DATA_MB=200 PRESSURE_CACHE_MB=16 PRESSURE_ROUNDS=3`). Each store is built
+once and cloned via `Db::bulk_load_disjoint` into identical single-level 4 KiB and 16 KiB SST
+trees so both block sizes hold the exact same keys, values and timestamps with zero L0 overlap.
+Medians of 3 interleaved rounds (4 KiB, 16 KiB, ...), each opening a fresh 16 MiB block cache
+over `CountVfs` (wrapping `OsVfs` to count every table-file `read_at` call, bytes read, and
+distinct 4 KiB pages touched per op). Taken on a loaded macOS host (1-minute load 44 to 75,
+reads served from the OS page cache rather than a cold disk), so wall times reflect host load
+while the VFS read, byte, 4 KiB page and block-cache hit counts are deterministic.
+
+### Raw `Db` (391,259 entries × ~512 B, 16 MiB cache, SST 220.2 MiB at 4 KiB vs 204.3 MiB at 16 KiB)
+
+| workload | 4 KiB us/op | 4 KiB reads | 4 KiB bytes | 4 KiB pages | 4 KiB hit | 16 KiB us/op | 16 KiB reads | 16 KiB bytes | 16 KiB pages | 16 KiB hit | 4K/16K time | 4K/16K bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Db::get` (uniform 200M) | 13.5 | 1.91 | 3,726 | 1.00 | 61.7% | 15.7 | 1.74 | 14,770 | 3.73 | 65.3% | 0.86x | 0.25x |
+| `Db::get` (scattered hot, 3k keys) | 4.5 | 0.01 | 24 | 0.01 | 99.9% | 15.6 | 0.90 | 10,846 | 2.74 | 82.0% | 0.29x | 0.002x |
+| `Db::iter` (scan 200) | 199.2 | 28.64 | 106,081 | 28.64 | 7.6% | 54.5 | 7.43 | 114,439 | 28.98 | 15.0% | 3.66x | 0.93x |
+| `Db::iter` (scan 1000) | 787.6 | 133.84 | 495,127 | 133.84 | 8.5% | 698.7 | 33.23 | 518,151 | 131.13 | 7.1% | 1.13x | 0.96x |
+| `Db::iter` (full scan) | 406,825 | 56,382 | 208.5 MB | 56,382 | 0.0% | 273,371 | 13,194 | 206.7 MB | 52,317 | 0.2% | 1.49x | 1.01x |
+
+### `StateStore` (`state` tree: 349,520 items in 40 namespaces, 16 MiB cache, SST 239.9 MiB at 4 KiB vs 228.0 MiB at 16 KiB)
+
+| workload | 4 KiB us/op | 4 KiB reads | 4 KiB bytes | 4 KiB pages | 4 KiB hit | 16 KiB us/op | 16 KiB reads | 16 KiB bytes | 16 KiB pages | 16 KiB hit | 4K/16K time | 4K/16K bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `state::get` (uniform 200M) | 24.6 | 3.05 | 6,531 | 1.70 | 69.5% | 20.8 | 2.40 | 21,218 | 5.38 | 76.0% | 1.18x | 0.31x |
+| `state::get` (scattered hot, 2k keys) | 19.2 | 0.94 | 3,379 | 0.88 | 90.6% | 25.3 | 1.45 | 17,056 | 4.34 | 85.5% | 0.76x | 0.20x |
+| `state::list` (limit 100) | 726.4 | 20.34 | 71,932 | 18.86 | 96.1% | 560.6 | 6.82 | 89,340 | 22.58 | 98.7% | 1.30x | 0.81x |
+| `state::list` (limit 1000) | 5,936 | 173.46 | 634,769 | 167.06 | 96.6% | 5,361 | 42.64 | 625,651 | 158.73 | 99.2% | 1.11x | 1.01x |
+
+### `Memory` (`durable` tree: 21,000 remembers, 500 entities, 200 threads, 16 MiB cache + 16 MiB index budget, SST 246.7 MiB at 4 KiB vs 185.1 MiB at 16 KiB)
+
+| workload | 4 KiB us/op | 4 KiB reads | 4 KiB bytes | 4 KiB pages | 4 KiB hit | 16 KiB us/op | 16 KiB reads | 16 KiB bytes | 16 KiB pages | 16 KiB hit | 4K/16K time | 4K/16K bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `memory::entity_facts` | 481.7 | 27.99 | 83,700 | 21.64 | 91.3% | 550.5 | 9.95 | 120,766 | 30.10 | 96.8% | 0.88x | 0.69x |
+| `memory::episodes` (thread scan) | 48,280 | 300.6 | 896,770 | 300.6 | 92.6% | 85,089 | 127.7 | 1,446,251 | 366.6 | 90.9% | 0.57x | 0.62x |
+| `memory::recall` (hybrid) | 3,913,670 | 77,691 | 213.2 MB | 51,287 | 67.6% | 4,239,515 | 31,743 | 286.7 MB | 36,553 | 86.6% | 0.92x | 0.74x |
+
+### Takeaway and block-size choice
+
+* **Point reads under memory pressure** strongly favor 4 KiB: uniform random reads pull 0.25x to
+  0.31x as many bytes and 4 KiB pages (1.00 vs 3.73 pages on raw `Db::get`; 1.70 vs 5.38 on
+  `state::get`). When a scattered hot working set fits in the cache at 4 KiB (~12 MiB) but
+  overflows at 16 KiB (~48 MiB), 4 KiB hits 99.9% vs 82.0% on raw `Db::get` (0.29x time, 24 B vs
+  10.8 KB/op) and 90.6% vs 85.5% on `state::get` (0.76x time, 0.20x bytes and pages).
+* **Pure sequential `Db::iter` scans** clearly lose with 4 KiB (1.13x to 3.66x slower, ~4x as
+  many `read_at` calls), so `Options::default().block_size` stays 16 KiB for scan-heavy trees.
+* **Application-level scans (`state::list`, `memory::episodes`, `memory::recall`)** do not clearly
+  lose with 4 KiB because decryption, JSON decoding, per-item lookups and scoring dominate wall
+  time: `state::list` is 1.11x to 1.30x time and 0.81x to 1.01x bytes; `memory::episodes` is 0.57x
+  time and 0.62x bytes; `memory::recall` is 0.92x time and 0.74x bytes (though page-aligned 4 KiB
+  blocks add +33% SST size for ~1.5 KiB episodes + 1 KiB vectors and touch 1.40x more distinct
+  4 KiB pages with 2.45x more `read_at` calls on full-index recall). The `state`, `durable` and
+  `session` trees therefore stay on 4 KiB (`Options::point_reads`, verified by
+  `shared_cache::trees_use_point_read_blocks`).

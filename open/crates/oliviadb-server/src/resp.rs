@@ -197,6 +197,9 @@ impl Conn {
 
     /// A call of the native data plane.
     async fn call(&self, method: &'static str, path: String, q: BTreeMap<String, String>, body: Value) -> Result<(u16, Value), Problem> {
+        // In work until the answer is made, for the shutdown's drain; once it drains a command is
+        // refused before it starts (503 shutting-down, retryable: it was not done).
+        let Some(_work) = self.app.drain.enter_owned(method != "GET") else { return Err(crate::shutting_down_problem()) };
         let app = self.app.clone();
         let caller = self.caller.clone().expect("authenticated");
         let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
@@ -210,7 +213,7 @@ impl Conn {
             Ok((s, _)) => *s,
             Err(p) => p.status,
         };
-        crate::audit(&self.app, self.caller.as_ref(), &format!("RESP {method}"), &path, st, None);
+        crate::audit_line(&self.app, "resp", self.caller.as_ref(), &format!("RESP {method}"), &path, st, None, serde_json::Value::Null);
         r
     }
 
@@ -219,14 +222,14 @@ impl Conn {
     }
 
     fn authenticate(&mut self, token: &[u8]) -> Reply {
-        match self.app.auth.authenticate(Some(&format!("Bearer {}", text(token)))) {
+        match self.app.authenticate(Some(&format!("Bearer {}", text(token)))) {
             Ok(c) => {
-                crate::audit(&self.app, Some(&c), "RESP AUTH", &self.peer, 200, None);
+                crate::audit_line(&self.app, "resp", Some(&c), "RESP AUTH", &self.peer, 200, None, serde_json::Value::Null);
                 self.caller = Some(c);
                 Reply::ok()
             }
             Err(e) => {
-                crate::audit(&self.app, None, "RESP AUTH", &self.peer, 401, None);
+                crate::audit_line(&self.app, "resp", None, "RESP AUTH", &self.peer, 401, None, serde_json::Value::Null);
                 Reply::err(format!("WRONGPASS invalid username-password pair or user is disabled ({})", e.0))
             }
         }

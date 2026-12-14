@@ -44,3 +44,18 @@ fn one_cache_for_every_tree() {
     assert_eq!(m.state.get("acme", "agent-a", &ns, "lang").unwrap().unwrap().value["lang"], "de");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The trees of a store read by key are built with 4 KiB blocks, not the engine's 16 KiB: a
+/// cache of a given size then holds four times as many distinct blocks of small nodes.
+#[test]
+fn trees_use_point_read_blocks() {
+    let d = std::env::temp_dir().join(format!("oliviadb-mem-blocks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let m = Memory::open(Config::new(&d, oliviadb_testkit::key("master-8"))).unwrap();
+    assert_eq!(m.block_sizes(), [oliviadb_core::db::POINT_READ_BLOCK_SIZE; 2]);
+    assert_eq!(m.state.with_tree(|db| db.options().block_size), oliviadb_core::db::POINT_READ_BLOCK_SIZE);
+    assert_eq!(oliviadb_core::db::POINT_READ_BLOCK_SIZE, 4096);
+    assert_eq!(oliviadb_core::Options::default().block_size, 16 << 10);
+    drop(m);
+    let _ = std::fs::remove_dir_all(&d);
+}

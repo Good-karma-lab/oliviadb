@@ -29,8 +29,84 @@ profile ops for service "ops" {
   list   Customer/{id}/Account
   update Customer/{id}/Account/{n}
   lookup card_by_pan -> Customer
+  lookup txn_by_merchant -> Customer
 }
 "#;
+
+const POSTING: &str = r#"
+aggregate Ledger {
+  key id: string(16)
+  1 status: enum { open = "O", closed = "C" }
+  2 next_seq: int64
+  child Entry [seq: int64] unique {
+    1 memo: text
+  }
+}
+profile poster for service "poster-fixture" {
+  get    Ledger/{id}/**
+  insert Ledger
+  insert Ledger/{id}/Entry
+  update Ledger/{id}
+}
+"#;
+
+/// A schema with optional fields (`spec/schema.md` 3), for the typed programs that read,
+/// write and clear them (tests/dsl/optional.*).
+pub const OPTIONAL: &str = r#"schema people version 1
+aggregate Person {
+  key id: string(8)
+  1 name: string(20)
+  2 phone: string(12) optional
+  3 note: text optional
+  4 age: int32 optional
+  5 tier: enum { gold = "G", basic = "B" } optional
+}
+profile opt for service "opt" {
+  get    Person/{id}
+  list   Person limit 100
+  insert Person
+  update Person/{id}
+}
+"#;
+
+/// A server of [`OPTIONAL`] with no data (the programs write their own), key `k-opt`.
+pub fn start_optional(tag: &str) -> Bank {
+    let dir = std::env::temp_dir().join(format!("oliviadb-server-codegen-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (running, a, na) = up_with(&dir, OPTIONAL, "", std::time::Duration::from_millis(200));
+    Bank { running: Some(running), url: format!("http://{a}"), native: na.to_string(), dir, before: String::new() }
+}
+
+/// A schema for the typed sum, min and max (`spec/sdk-dsl.md` 3): integer and decimal fields with
+/// a handle each, and a masked decimal that has none (tests/dsl/stock.*).
+pub const STOCK: &str = r#"schema stock version 1
+aggregate Shelf {
+  key id: string(8)
+  1 label: string(20)
+  2 count: int32
+  3 price: decimal(9,2)
+  4 secret: decimal(9,2)
+}
+profile stk for service "stk" {
+  consistency strong, as_of allowed
+  get    Shelf/{id}
+  list   Shelf limit 100
+  insert Shelf
+  mask   Shelf.secret redact
+}
+"#;
+
+/// A server of [`STOCK`] with no data (the programs write their own), key `k-stk`.
+pub fn start_stock(tag: &str) -> Bank {
+    let dir = std::env::temp_dir().join(format!("oliviadb-server-codegen-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (running, a, na) = up_with(&dir, STOCK, "", std::time::Duration::from_millis(200));
+    Bank { running: Some(running), url: format!("http://{a}"), native: na.to_string(), dir, before: String::new() }
+}
+
+pub fn posting_schema() -> String {
+    format!("{}{}", bank(), POSTING)
+}
 
 const T1: &str = "2026-11-30T08:00:00.000000Z";
 const T2: &str = "2026-12-01T09:30:00.000000Z";
@@ -47,7 +123,7 @@ pub fn bank() -> String {
 pub fn bank_next() -> String {
     let next = bank().replace(
         "    3 status:   enum { open = \"O\", closed = \"C\" } \"Account status\"\n",
-        "    3 status:   enum { open = \"O\", closed = \"C\" } \"Account status\"\n    4 memo:     string(10)\n",
+        "    3 status:   enum { open = \"O\", closed = \"C\", frozen = \"F\" } \"Account status\"\n    4 memo:     string(10)\n",
     );
     assert_ne!(next, bank());
     next
@@ -82,8 +158,15 @@ fn call(a: std::net::SocketAddr, method: &str, path: &str, body: Value) -> (u16,
     (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(rest).unwrap_or(Value::String(rest.to_string())))
 }
 
-pub struct Bank {
+struct Running {
+    // Field drop order matters: stop and join the maintenance thread before shutting down the
+    // runtime so no background thread holds an `Arc<App>` (and store lock) past shutdown.
+    maint: oliviadb_server::native::maint::NativeMaintenance,
     _rt: tokio::runtime::Runtime,
+}
+
+pub struct Bank {
+    running: Option<Running>,
     pub url: String,
     pub native: String,
     pub dir: PathBuf,
@@ -91,8 +174,15 @@ pub struct Bank {
     pub before: String,
 }
 
+impl Bank {
+    pub fn maintenance_stop_signal(&self) -> Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>> {
+        self.running.as_ref().map(|r| r.maint.stop_signal())
+    }
+}
+
 impl Drop for Bank {
     fn drop(&mut self) {
+        self.running.take();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -120,24 +210,38 @@ pub fn bank_conflict() -> String {
 /// server started again on [`bank_next`] (Account with field 4 `memo`), so C1's accounts are
 /// stored with the older layout of their type.
 pub fn start_evolved(tag: &str) -> Bank {
-    let mut b = serve(tag, false);
-    drop(std::mem::replace(&mut b._rt, tokio::runtime::Builder::new_current_thread().build().unwrap()));
-    let (rt, a, na) = up(&b.dir, &bank_next());
-    b._rt = rt;
+    evolve(serve(tag, false), &bank_next(), std::time::Duration::from_millis(200))
+}
+
+pub fn start_java_posting(tag: &str) -> Bank {
+    evolve(serve(tag, false), &posting_schema(), std::time::Duration::from_millis(200))
+}
+
+pub fn evolve(mut b: Bank, schema: &str, every: std::time::Duration) -> Bank {
+    b.running.take();
+    let (running, a, na) = up(&b.dir, schema, every);
+    b.running = Some(running);
     b.url = format!("http://{a}");
     b.native = na.to_string();
     b
 }
 
 /// A server on the data directory under `dir`, serving `schema` with the services above.
-fn up(dir: &Path, schema: &str) -> (tokio::runtime::Runtime, std::net::SocketAddr, std::net::SocketAddr) {
+fn up(dir: &Path, schema: &str, every: std::time::Duration) -> (Running, std::net::SocketAddr, std::net::SocketAddr) {
+    up_with(dir, schema, PROFILES, every)
+}
+
+fn up_with(dir: &Path, schema: &str, profiles: &str, every: std::time::Duration) -> (Running, std::net::SocketAddr, std::net::SocketAddr) {
     let mem = Arc::new(Memory::open(Config::new(dir.join("data"), oliviadb_testkit::key("master-5"))).unwrap());
-    let schema = oliviadb_schema::load(&format!("{schema}{PROFILES}")).unwrap();
+    let schema = oliviadb_schema::load(&format!("{schema}{profiles}")).unwrap();
     let auth = AuthConfig {
         jwt: None,
         api_keys: vec![
             key("k-loader", "loader"),
             key("k-ops", "ops"),
+            key("k-poster", "poster-fixture"),
+            key("k-opt", "opt"),
+            key("k-stk", "stk"),
             key_with("k-teller", "teller-ui", &[("branch", "B1")]),
             key_with("k-kyc", "kyc", &[("branches", "B1,B2")]),
         ],
@@ -148,15 +252,21 @@ fn up(dir: &Path, schema: &str) -> (tokio::runtime::Runtime, std::net::SocketAdd
     let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let n = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let (a, na) = (l.local_addr().unwrap(), n.local_addr().unwrap());
+    // The `async` index of the bank example (txn_by_merchant) is applied by the maintenance pass.
+    let maint = app.spawn_native_maintenance(every);
     rt.spawn(oliviadb_server::serve(app.clone(), l, None));
     rt.spawn(oliviadb_server::wire::serve(app, n, None, Default::default(), false));
-    (rt, a, na)
+    (Running { maint, _rt: rt }, a, na)
 }
 
 fn serve(tag: &str, profiles: bool) -> Bank {
+    serve_with(tag, profiles, std::time::Duration::from_millis(200))
+}
+
+pub fn serve_with(tag: &str, profiles: bool, every: std::time::Duration) -> Bank {
     let dir = std::env::temp_dir().join(format!("oliviadb-server-codegen-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (rt, a, na) = up(&dir, &bank());
+    let (running, a, na) = up(&dir, &bank(), every);
     let ins = |p: &str, f: Value| {
         let (st, v) = call(a, "POST", &format!("/v1/aggregates/{p}"), json!({"fields": f}));
         assert_eq!(st, 201, "{p}: {v}");
@@ -189,5 +299,5 @@ fn serve(tag: &str, profiles: bool) -> Bank {
     let (st, v) = call(a, "GET", "/v1/aggregates/Customer/C1", json!(null));
     assert_eq!(st, 200, "{v}");
     let before = v["version"].as_str().map(String::from).unwrap_or_else(|| v["version"].to_string());
-    Bank { _rt: rt, url: format!("http://{a}"), native: na.to_string(), dir, before }
+    Bank { running: Some(running), url: format!("http://{a}"), native: na.to_string(), dir, before }
 }

@@ -65,7 +65,7 @@ const RESERVED: &[&str] = &[
 
 /// Names of the runtime's and the generated objects' own members: a field or a path step does
 /// not take them.
-const MEMBERS: &[&str] = &["type", "key", "all", "search", "path", "toString", "constructor", "prototype", "isTree", "ordinal", "__proto__"];
+const MEMBERS: &[&str] = &["type", "key", "all", "search", "path", "node", "toString", "constructor", "prototype", "isTree", "ordinal", "__proto__"];
 
 fn camel(s: &str) -> String {
     let p = pascal(s);
@@ -166,7 +166,8 @@ impl W<'_> {
     fn enums(&mut self, n: &DNode) {
         let mut seen = vec![];
         let disc: Vec<&str> = n.variants.iter().chain(&n.new_variants).map(|v| v.field.as_str()).collect();
-        let all = n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true }).collect::<Vec<_>>();
+        let all =
+            n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true, optional: false }).collect::<Vec<_>>();
         for f in all
             .iter()
             .chain(&n.fields)
@@ -215,7 +216,12 @@ impl W<'_> {
                         cases.join(", ")
                     ));
                 }
-                None => parts.push(format!("{}: {{ name: {}, conv: {}, required: {req} }}", id(&f.name), q(&f.name), self.conv(n, f))),
+                None => {
+                    let limit = if f.masked { None } else { super::dsl::limit_text(&f.ty) };
+                    let limit = limit.map(|l| format!(", limit: {}", q(&l))).unwrap_or_default();
+                    let optional = if f.optional { ", optional: true" } else { "" };
+                    parts.push(format!("{}: {{ name: {}, conv: {}, required: {req}{optional}{limit} }}", id(&f.name), q(&f.name), self.conv(n, f)))
+                }
             }
         }
         format!("{{ {} }}", parts.join(", "))
@@ -246,9 +252,13 @@ impl W<'_> {
             self.line("  /** The twin's ordinal (`~` in paths). */");
             self.line("  ordinal?: string;");
         }
+        self.line("  /** The node's path as the server named it (absent in a model a program built); `node(model)` makes the typed path of it. */");
+        self.line("  path?: string;");
         let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
         for f in &n.fields {
             let t = if disc.contains(&f.name) { self.enum_name(&n, &f.name) } else { self.ty(&n, f) };
+            // An optional field has no value as `null` (spec/sdk-dsl.md 2).
+            let t = if f.optional { format!("{t} | null") } else { t };
             self.line(&format!("  {}{}: {t};", id(&f.name), if f.required { "" } else { "?" }));
         }
         for c in &n.tree_children {
@@ -264,7 +274,10 @@ impl W<'_> {
         // The table and the steps.
         let key_table = self.table(
             &n,
-            &n.key.iter().map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true }).collect::<Vec<_>>(),
+            &n.key
+                .iter()
+                .map(|(k, t)| DField { number: 0, name: k.clone(), ty: t.clone(), masked: false, required: true, optional: false })
+                .collect::<Vec<_>>(),
             &[],
             true,
         );
@@ -279,6 +292,12 @@ impl W<'_> {
         let writable: Vec<String> = n.fields.iter().filter(|f| !f.masked).map(|f| q(&id(&f.name))).collect();
         let decl = self.table(&n, &n.new_fields, &n.new_variants, false);
         self.line(&format!("export const {name} = {{"));
+        self.line(&format!(
+            "  /** The typed path of a node read from the server: what `update`, `delete` and `get` take. */\n  node(m: {name}): {name}Path {{"
+        ));
+        self.line(&format!("    if (m.path === undefined) throw new Error(\"{name} was not read from the server: it has no path\");"));
+        self.line(&format!("    return new {name}Path(Path.fromText(m.path), {name}.type);"));
+        self.line("  },");
         self.line("  type: {");
         self.line(&format!("    type: {},", q(&n.tpath)));
         self.line(&format!("    layout: {},", q(&n.layout)));
@@ -296,6 +315,10 @@ impl W<'_> {
             self.line(&format!("  /** The `{name}` node with this key. */"));
             self.line(&format!("  key({params}): {name}Path {{"));
             self.line(&format!("    return new {name}Path(Path.root({}).level({level}), {name}.type);", q(&n.tpath)));
+            self.line("  },");
+            self.line(&format!("  /** The `{name}` node a reference names: `{name}.of(account.customer)`, for `db.list(..).include(..)` and `get`. */"));
+            self.line(&format!("  of(ref: Ref<{name}>): {name}Path {{"));
+            self.line(&format!("    return new {name}Path(Path.root({}).level(ref.text), {name}.type);", q(&n.tpath)));
             self.line("  },");
             self.line(&format!("  /** Every `{name}` (listings, inserts). */"));
             self.line(&format!("  all(): {name}Coll {{"));
@@ -349,7 +372,23 @@ impl W<'_> {
         let name = &n.name;
         let watch = self.watch_members(n);
         self.line(&format!("/** The path of one `{}` node. */", n.tpath));
+        let shown = n.fields.iter().any(|f| !f.masked);
+        let can_check = n.get && shown;
+        let can_filter = n.list && shown;
+        if can_check || can_filter {
+            let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
+            self.line(&format!("/** Conditions on a `{}` node (a transaction's `check`, a listing's `where`): a field's value, or a comparison. */", n.tpath));
+            self.line(&format!("export interface {name}Where {{"));
+            for f in n.fields.iter().filter(|f| !f.masked && !disc.contains(&f.name)) {
+                let t = self.ty(n, f);
+                self.line(&format!("  {}?: {t} | Cmp<{t}>;", id(&f.name)));
+            }
+            self.line("}");
+        }
         self.line(&format!("export class {name}Path extends NodePath<{name}> {{"));
+        if can_check {
+            self.line(&format!("  declare readonly [CHECK]: {name}Where;"));
+        }
         if n.get {
             self.line("  declare readonly [GET]: true;");
         }
@@ -379,16 +418,48 @@ impl W<'_> {
         self.line("}");
         self.line(&format!("/** The `{}` nodes under one parent{}. */", n.tpath, if n.parent.is_none() { " (the aggregate's roots)" } else { "" }));
         self.line(&format!("export class {name}Coll extends CollPath<{name}, New{name}> {{"));
+        if let (true, Some(l)) = (n.list, n.list_limit) {
+            self.line("  /** The profile's limit for a listing. */");
+            self.line(&format!("  override get grantLimit(): number | undefined {{\n    return {};\n  }}", l.min(u32::MAX as u64)));
+        }
         if n.list {
             self.line("  declare readonly [LIST]: true;");
         }
+        if can_filter {
+            self.line(&format!("  declare readonly [FILTER]: {name}Where;"));
+        }
         if n.insert {
             self.line("  declare readonly [INSERT]: true;");
+        }
+        if n.can_put() {
+            self.line("  declare readonly [PUT]: true;");
         }
         for l in &watch {
             self.line(l);
         }
         self.line("}");
+        if n.list {
+            let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
+            let fs: Vec<&DField> = n.fields.iter().filter(|f| f.orderable() && !disc.contains(&f.name)).collect();
+            if !fs.is_empty() {
+                self.line(&format!(
+                    "/** The fields of a `{}` node that a listing's `sum`, `min` and `max` take (`db.min({name}.all(), {name}Fields.name)`). */",
+                    n.tpath
+                ));
+                self.line(&format!("export const {name}Fields = {{"));
+                for f in fs {
+                    let t = self.ty(n, f);
+                    let conv = self.conv(n, f);
+                    let field = match f.ty {
+                        Type::Int { .. } => format!("new SumField<{name}, {t}, bigint>({}, {conv}, \"int\")", q(&f.name)),
+                        Type::Decimal { .. } => format!("new SumField<{name}, {t}, Decimal>({}, {conv}, \"dec\")", q(&f.name)),
+                        _ => format!("new OrdField<{name}, {t}>({}, {conv})", q(&f.name)),
+                    };
+                    self.line(&format!("  {}: {field},", id(&f.name)));
+                }
+                self.line("} as const;");
+            }
+        }
     }
 
     /// A node step's parameters and the expression of its level text.
@@ -416,7 +487,8 @@ impl W<'_> {
             let mut add = vec![];
             for f in fields {
                 let t = if disc.contains(&f.name) { disc_ty(self, &f.name) } else { self.decl_ty(n, &f.name, &f.ty) };
-                set.push(format!("{}?: {t}", id(&f.name)));
+                // `null` clears an optional field; a field not named is left alone.
+                set.push(format!("{}?: {t}{}", id(&f.name), if f.optional { " | null" } else { "" }));
                 if matches!(f.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64) {
                     add.push(format!("{}?: {t}", id(&f.name)));
                 }
@@ -432,9 +504,60 @@ impl W<'_> {
         }
         for f in &n.new_fields {
             let t = if disc.contains(&f.name) { disc_ty(self, &f.name) } else { self.decl_ty(n, &f.name, &f.ty) };
-            self.line(&format!("  {}: {t};", id(&f.name)));
+            if f.optional {
+                self.line(&format!("  {}?: {t} | null;", id(&f.name)));
+            } else {
+                self.line(&format!("  {}: {t};", id(&f.name)));
+            }
         }
         self.line("}");
+        // The same fields as a JSON Schema (draft 2020-12) of the node's JSON form, for form and API
+        // validators and for tools that read schemas (OliviaDB/oliviadb#120). `maxLength` counts
+        // characters, never more than the UTF-8 bytes `string(n)` counts, so what it refuses the server
+        // refuses too; `x-oliviadb-limit` names the exact limit.
+        let mut props = vec![];
+        let mut required = vec![];
+        for (k, t) in &n.key {
+            props.push(format!("{}: {}", q(&id(k)), json_schema_of(t)));
+            required.push(q(&id(k)));
+        }
+        for f in &n.new_fields {
+            let sch = if disc.contains(&f.name) { "{}".to_string() } else { json_schema_of(&f.ty) };
+            props.push(format!("{}: {sch}", q(&id(&f.name))));
+            if f.required && !f.optional {
+                required.push(q(&id(&f.name)));
+            }
+        }
+        self.line(&format!("/** The JSON Schema of `New{name}`'s JSON form (decimals and 64-bit integers as strings or numbers as the wire has them). */"));
+        self.line(&format!(
+            "export const New{name}Schema = {{ $schema: \"https://json-schema.org/draft/2020-12/schema\", type: \"object\", properties: {{ {} }}, required: [{}], additionalProperties: false }} as const;",
+            props.join(", "),
+            required.join(", ")
+        ));
+    }
+}
+
+/// The JSON Schema of one field type (a TypeScript object literal).
+fn json_schema_of(t: &Type) -> String {
+    let limit = super::dsl::limit_text(t).map(|l| format!(", \"x-oliviadb-limit\": {}", q(&l))).unwrap_or_default();
+    match t {
+        Type::String { len, .. } => format!("{{ type: \"string\", maxLength: {len}{limit} }}"),
+        Type::Text => "{ type: \"string\" }".into(),
+        Type::Bytes(n) => format!("{{ type: \"string\", pattern: \"^([0-9a-fA-F]{{2}}){{{n}}}$\"{limit} }}"),
+        Type::Int { bits, signed } => {
+            let (lo, hi) = if *signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
+            format!("{{ type: \"integer\", minimum: {lo}, maximum: {hi}{limit} }}")
+        }
+        Type::Decimal { scale, .. } => {
+            let frac = if *scale == 0 { String::new() } else { format!("(\\\\.\\\\d{{1,{scale}}})?") };
+            format!("{{ type: \"string\", pattern: \"^[+-]?\\\\d+{frac}$\"{limit} }}")
+        }
+        Type::Date => "{ type: \"string\", format: \"date\" }".into(),
+        Type::Timestamp => "{ type: \"string\", format: \"date-time\" }".into(),
+        Type::Bool => "{ type: \"boolean\" }".into(),
+        Type::Float64 => "{ type: \"number\" }".into(),
+        Type::Enum(members) => format!("{{ enum: [{}] }}", members.iter().map(|m| q(&m.name)).collect::<Vec<_>>().join(", ")),
+        Type::Ref { .. } => "{ type: \"string\" }".into(),
     }
 }
 
@@ -468,9 +591,9 @@ pub fn render(m: &Dsl) -> Vec<(String, String)> {
     }
     w.line("/* eslint-disable */");
     w.line("import {");
-    w.line("  CollPath, Decimal, Instant, Many, NodePath, Path, PlainDate, Ref, Searchable, Unique, V,");
-    w.line("  DELETE, GET, INSERT, LIST, TREE, UPDATE, WATCH, enc, keyText, twinSuffix,");
-    w.line("  type ModelType, type PatchOf, type Twin,");
+    w.line("  CollPath, Decimal, Instant, Many, NodePath, OrdField, Path, PlainDate, Ref, Searchable, SumField, Unique, V,");
+    w.line("  CHECK, DELETE, FILTER, GET, INSERT, LIST, PUT, TREE, UPDATE, WATCH, enc, keyText, twinSuffix,");
+    w.line("  type Cmp, type ModelType, type PatchOf, type Twin,");
     w.line("} from \"@olivia-db/client/dsl\";");
     w.line("export * from \"@olivia-db/client/dsl\";");
     w.line("");
@@ -520,6 +643,20 @@ pub fn render(m: &Dsl) -> Vec<(String, String)> {
             parts.join(", "),
             root.name
         );
+        if !ix.unique {
+            // The range form: the leading parts but the last, equal; `db.lookupPage` bounds the rest.
+            let k = ps.len().saturating_sub(1);
+            let _ = writeln!(
+                w.out,
+                "  {}Range({}): Many<{}> {{\n    return new Many({}, [{}], {}.type);\n  }},",
+                id(&ix.name),
+                ps[..k].join(", "),
+                root.name,
+                q(&ix.name),
+                parts[..k].join(", "),
+                root.name
+            );
+        }
     }
     w.line("};");
     let file = match &m.profile {

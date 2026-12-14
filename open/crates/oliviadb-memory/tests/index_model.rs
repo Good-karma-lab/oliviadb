@@ -400,6 +400,7 @@ fn a_store_written_before_the_format_is_built_resumably_then_answers_as_before()
         let mut x = new::Config::new(&d, oliviadb_testkit::key("master-9"));
         x.clock = c;
         x.mark_outdated = false;
+        x.allow_format_upgrade = true; // a store written before the mark
         x
     };
     let e = new::Memory::open(cfg(clock.clone())).err().expect("an unindexed store is refused");

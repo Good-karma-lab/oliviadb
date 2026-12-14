@@ -15,7 +15,7 @@ oliviadb-dli/src/index.rs  725e9eab9a89  no-source  D-039  # SPDX-License-Identi
 oliviadb-dli/src/index.rs  e8cccd92e85f  no-source  D-044  # Bytes of the source segment's concatenated key (`/CK`).
 oliviadb-dli/src/index.rs  59666fd6e84e  no-source  D-039  # Bytes of the search fields (what key feedback and XDFLD qualifications see).
 oliviadb-dli/src/ir.rs  3b53214f6a30  no-source  D-045,D-092  # SPDX-License-Identifier: Apache-2.0 DBDGEN and PSBGEN definitions in t
-oliviadb-dli/src/lib.rs  3f541d740a75  no-source  -  # SPDX-License-Identifier: Apache-2.0 OliviaDB enterprise layer: DL/I co
+oliviadb-dli/src/lib.rs  ffee42de2c4e  no-source  -  # SPDX-License-Identifier: Apache-2.0 Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB enterprise layer: DL/I co
 oliviadb-dli/src/lock.rs  8c2a7a5f45fc  no-source  D-055  # Programs that issued INIT STATUS GROUPB (they can take a BC).
 oliviadb-dli/src/lock.rs  6e72a8e9d453  no-source  D-052  # The victim: a waiting program of the cycle prepared for BC; without one, the req
 oliviadb-dli/src/lock.rs  6c7aecc51118  no-source  -  # Both changed a record and wait for each other: the waiting program prepared for 

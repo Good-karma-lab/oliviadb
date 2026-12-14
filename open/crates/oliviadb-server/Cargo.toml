@@ -1,25 +1,27 @@
 [package]
 name = "oliviadb-server"
-description = "OliviaDB network API: agent memory and layer-1 reads over HTTPS (REST/JSON, server-sent events), OAuth 2.1 bearer tokens or API keys, the same tools and policies as the MCP server"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB network API: agent memory and layer-1 reads over HTTPS (REST/JSON, server-sent events), OAuth 2.1 bearer tokens or API keys, the same tools and policies as the MCP server"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
-oliviadb-dli = { path = "../oliviadb-dli" }
-oliviadb-dli-serve = { path = "../oliviadb-dli-serve" }
-oliviadb-dli-view = { path = "../oliviadb-dli-view" }
-oliviadb-mcp = { path = "../oliviadb-mcp" }
-oliviadb-memory = { path = "../oliviadb-memory" }
-oliviadb-schema = { path = "../oliviadb-schema" }
-oliviadb-sql = { path = "../oliviadb-sql" }
-oliviadb-models = { path = "../oliviadb-models", optional = true }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0", features = ["otlp"] }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-dli = { path = "../oliviadb-dli", version = "=0.5.0" }
+oliviadb-dli-serve = { path = "../oliviadb-dli-serve", version = "=0.5.0" }
+oliviadb-dli-view = { path = "../oliviadb-dli-view", version = "=0.5.0" }
+oliviadb-mcp = { path = "../oliviadb-mcp", version = "=0.5.0" }
+oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.0" }
+oliviadb-ops = { path = "../oliviadb-ops", version = "=0.5.0" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
+oliviadb-sql = { path = "../oliviadb-sql", version = "=0.5.0" }
+oliviadb-models = { path = "../oliviadb-models", version = "=0.5.0", optional = true }
 serde_json = "1.0.128"
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util"] }
+sha2 = "0.11.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "signal"] }
 tokio-stream = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
@@ -43,7 +45,10 @@ libc = "0.2.191"
 models = ["dep:oliviadb-models"]
 
 [dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+prost = "0.14"
 oliviadb-testkit = { path = "../oliviadb-testkit" }
+oliviadb-backfill = { path = "../oliviadb-backfill" }
 rcgen = "0.14"
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "io-util"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

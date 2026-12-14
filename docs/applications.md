@@ -37,7 +37,7 @@ many requests at once, reads answered in rows that are decoded field by field
     <dependency>
       <groupId>com.olivia-db</groupId>
       <artifactId>oliviadb-client</artifactId>
-      <version>0.4.0</version>
+      <version>0.5.0</version>
     </dependency>
     ```
 
@@ -143,10 +143,10 @@ what it reads back: 100.00 opened, 12.50 posted, 87.50 left.
                 var db = new BankDb(nat);
 
                 // New nodes are typed, keys included.
-                db.insert(Customer.all(), new Customer.New("JV1", "Grace Hopper", "B1", "")).send();
+                db.insert(Customer.all(), new Customer.New("JV1", "Grace Hopper", "B1", ""));
                 var eur = Customer.key("JV1").account("JV1-EUR");
                 db.insert(Customer.key("JV1").accounts(),
-                        new Account.New("JV1-EUR", "EUR", new BigDecimal("100.00"), AccountStatus.OPEN)).send();
+                        new Account.New("JV1-EUR", "EUR", new BigDecimal("100.00"), AccountStatus.OPEN));
 
                 // One transaction: the entry and the balance, all or none.
                 db.txn(t -> {

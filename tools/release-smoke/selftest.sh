@@ -9,11 +9,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 bad=0
 fail() { echo "FAIL selftest: $*"; bad=1; }
 for f in smoke.sh getstarted.sh local-stage.sh selftest.sh jdk.sh; do bash -n "$HERE/$f" || fail "$f does not parse"; done
-python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$HERE/site.py" || fail "site.py does not parse"
+for f in site.py programs/aggregates/main.py; do python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$HERE/$f" || fail "$f does not parse"; done
 reg=$("$HERE/smoke.sh" --list-steps)
 loc=$("$HERE/smoke.sh" --local /nonexistent --list-steps)
 [ "$reg" = "$loc" ] || fail "registry and --local resolve different steps: [$(echo $reg)] vs [$(echo $loc)]"
-want="release image clients dli features sql adapters getstarted spring layouts skills site"
+want="release image clients dli features sql adapters getstarted spring layouts bulk codefirst aggregates migrate springdata upgrade notarize skills site"
 [ "$(echo $reg)" = "$want" ] || fail "default steps are [$(echo $reg)], expected [$want]"
 # Named steps resolve the same way in both modes, aliases included.
 a=$("$HERE/smoke.sh" --list-steps call-layouts dli)

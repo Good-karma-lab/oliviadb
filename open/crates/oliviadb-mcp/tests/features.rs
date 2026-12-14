@@ -222,6 +222,8 @@ fn models_are_reported_to_the_client() {
     assert_eq!(m["meaning_search"], json!(false), "{d}");
     assert_eq!(m["embedder"], json!("oliviadb-hash-v1"));
     assert!(m["reranker"].is_null() && m["guard"].is_null());
+    // The masker is listed with the other models; none is loaded here (#165).
+    assert!(m.as_object().unwrap().contains_key("masker") && m["masker"].is_null(), "{m}");
     let ins = d["result"]["instructions"].as_str().unwrap();
     assert!(ins.contains("Search by meaning is off"), "{ins}");
     call(&s, "memory_remember", json!({"step_id": "a", "thread": "t", "text": "eval-widget port is 6060.", "entities": ["eval-widget"]}));
@@ -275,7 +277,7 @@ fn tools_have_one_naming_scheme_and_old_names_still_answer() {
     }
     // Every listed tool is memory_*, state_* (or data_* / aggregate_* / dli_* of the host).
     for n in &names {
-        assert!(["memory_", "state_", "data_"].iter().any(|p| n.starts_with(p)), "{n}");
+        assert!(["memory_", "state_", "data_", "swarm_"].iter().any(|p| n.starts_with(p)), "{n}");
     }
     call(&s, "memory_assert", json!({"entity": "svc", "attr": "port", "value": "1", "evidence": "e"}));
     let old = call(&s, "oliviadb_path", json!({"path": "ENTITY=svc"}));
@@ -417,10 +419,10 @@ fn an_episode_can_be_retracted_by_its_author() {
     assert_eq!(sc(&call(&s, "memory_read", json!({"thread": "eval-thread-a"})))["episodes"], json!([]));
     assert_eq!(sc(&call(&s, "memory_browse", json!({"path": "ENTITY"})))["entities"], json!([]));
     assert_eq!(sc(&call(&s, "memory_list_episodes", json!({})))["episodes"], json!([]));
-    // Kept for audit: listed as retracted with its reason; retracting twice is refused.
+    // Kept for audit: listed as retracted with its reason; retracting twice answers as the first time (issue 98).
     let l = call(&s, "memory_list_episodes", json!({"status": "retracted"}));
     assert_eq!(sc(&l)["episodes"][0]["reason"], json!("a test"), "{l}");
-    assert!(is_err(&call(&s, "memory_episode_retract", json!({"episode_id": ep, "reason": "again"}))));
+    assert!(!is_err(&call(&s, "memory_episode_retract", json!({"episode_id": ep, "reason": "again"}))));
     // An admin may retract a tenant-visible episode of another principal, not a private one.
     let w = call(&o, "memory_remember", json!({"step_id": "y1", "thread": "t", "text": "Shared note.", "visibility": "tenant"}));
     let p = call(&o, "memory_remember", json!({"step_id": "y2", "thread": "t", "text": "Private note."}));

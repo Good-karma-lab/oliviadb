@@ -42,7 +42,7 @@ pass each call with its PCB, I/O area and SSAs, then terminate (commit) or abort
 
 ## C ABI versions
 
-`oliviadb_abi_version()` returns 16. Versions only add: a host built against an older version
+`oliviadb_abi_version()` returns 18. Versions only add: a host built against an older version
 keeps working. Each version's section below says what it added: 2 host-owned masks, calls
 with lengths, randomizers with context, mapped databases, data sets, unload and reload; 3
 online use (several programs and threads); 4 the replica; 5 HALDB; 6 layouts; 7 BKO= and the
@@ -179,8 +179,10 @@ point, then key within an anchor point. That routine is the installation's (the 
 module of the DBD). OliviaDB does not include, reconstruct or imitate any vendor's module.
 
 **When the module is not registered.** A DBD that names a module that is not registered is
-refused when the database is first used: the call fails (AO) and the error names the module
-(`randomizing module X is not registered`). IMS does not run an HDAM database without its
+refused when the program is scheduled (`oliviadb_schedule` returns NULL, the server answers the
+schedule with an error), before any call, and the error names the module
+(`randomizing module X is not registered`). A call that reaches the module and finds it failing
+gets AO. IMS does not run an HDAM database without its
 module, and another module would give another order. An installation that accepts
 OliviaDB's order registers `OLVHASH1` under the name `*` (`oliviadb_register_olvhash1(sys, "*")`, C ABI 15, or `System::randomizers.register("*", Arc::new(OlvHash1))`
 in Rust), which serves every module not registered itself. `OLVHASH1` takes the FNV-1a hash of the root key's bytes (64-bit offset
@@ -704,7 +706,10 @@ calls to the server when told to.
 | `OLIVIADB_DLI_KEY`, `OLIVIADB_DLI_KEY_FILE` | the API key; the file form keeps it out of child processes' environments |
 | `OLIVIADB_DLI_CA_FILE`, `OLIVIADB_DLI_SERVER_NAME` | TLS: a CA file instead of the platform's roots; the name the certificate must carry |
 | `OLIVIADB_DLI_STORE` | the store, when the server serves several |
-| `OLIVIADB_DLI_READ_AHEAD` | the most GN/GNP calls the server may run ahead of a program (default 64; `0` off) |
+| `OLIVIADB_DLI_READ_AHEAD` | the most GN/GNP calls the server may run ahead of a program (default 1024, the window follows the program per PCB; `0` off) |
+| `OLIVIADB_DLI_RECORD_PREFETCH` | `0`: never ask for the database record after a GU (default on); also the connect option `record_prefetch` |
+| `OLIVIADB_DLI_PATTERN` | `0`: learn no call patterns and send none (default on); also the connect option `pattern`; server side `programs.pattern_bytes` (0 off) |
+| `OLIVIADB_DLI_DEFER_REPL` | `1`: a REPL right after a successful GHU, GHN or GHNP answers blank at once and is sent with the program's next call, in the same request when that is a GHU, GHN or GHNP on the same PCB (one round trip per record of an update sweep instead of two); also the connect option `defer_repl`. **Off by default, and a change of the REPL's meaning**: the REPL's own status (DA for a changed key field, an abnormal end, a lost connection) comes with the next call, which then answers that status and does not run; a commit point (`oliviadb_sync`), group, INQY or program end sends the REPL first and fails with the status in `oliviadb_last_error`; a backout drops it. Use it only for programs that check the status of a REPL by the status of the call that follows, or not at all, as an adapter batching its UPDATEs does. **What the manual says, and why it stays opt-in**: IMS's DL/I status code tables (IBM Documentation, IMS 13, "About DL/I status codes", https://www.ibm.com/support/knowledgecenter/SSEPH2_13.1.0/com.ibm.ims13.doc.msgs/compcodes/ims_dlistatuscodestables.htm) list for REPL the codes `DA` (segment key field or nonreplaceable field changed), `RX` (violated replace rule), `DJ` (no preceding successful GHU or GHN call, or an SSA supplied at a level not retrieved), `AM` (call function not compatible with the processing option, segment sensitivity or definition), `AJ`, `AC`, `AU`, and the unavailable-data and lock codes `BA`, `BB`, `BD`; every one is the status of the REPL call itself, which an application tests right after the call. With `defer_repl` the REPL answers blank, so a program that branches on `DA`, `RX` or `AM` of the REPL itself sees them one call late, on a GHU, GHN or GHNP that did not run, and `BA`/`BB`/`BD` of the REPL are not seen where the program expects them. The page gives no timing beyond the call (it says nothing of a status coming later), so the deferred form cannot be claimed to conform: it is an adapter option, not the default. A program whose REPLs cannot fail on those codes (its own key never changes, its PSB allows replace, it holds the segment) loses nothing; for any other the default (one round trip more per REPL) is the DL/I behaviour. |
 
 * `oliviadb_open(dir, sync)` returns a system bound to the server (`dir` and `sync` are not
   used); `oliviadb_connect(address, options)` does the same with an address and a JSON object
@@ -727,7 +732,7 @@ calls to the server when told to.
   the call returns, and the locks go, only once its commit is durable. A sync point across
   several stores and the end of a program still sync before they return.
 * GN and GNP read ahead (`spec/dli-programs.md` 3.6): after a GN or GNP that returned a
-  segment, the server runs the same call again, up to 64 times, and sends the results with
+  segment, the server runs the same call again, as many times as the PCB's window says (4 first, growing to 1024 while the program takes every result, shrinking to what a walk used when it stopped early), and sends the results with
   the answer; the program's next identical calls (same PCB, function, SSAs, PCB mask and I/O
   area length) are answered from them without a round trip. Any other call of the program,
   an update among them, ends the read-ahead first, and the server puts the program back to
@@ -740,6 +745,12 @@ calls to the server when told to.
   the library answers at once with how many results the program was given, and the program
   holds only the record it is on, as without read-ahead. Without that second connection
   nothing is read ahead. PROCOPT=GO, Fast Path, GSAM and POS=M PCBs are not read ahead.
+  After a GU followed at once by an unqualified GNP, the GU's answer carries the unqualified
+  GNPs under the segment it found, the database record, up to the server's
+  `programs.record_prefetch_bytes`; see [fewer round trips](dli-quickstart.md#fewer-round-trips-read-ahead-and-the-whole-record).
+  A call pattern the library learned (the same shape of GU, GN and GNP calls on a PCB, again and
+  again) is sent with the first call of a repetition and the server runs the rest, up to
+  `programs.pattern_bytes`; see the same page.
 * Functions that act on the local engine (randomizers, index exits, resolvers, data sets,
   `oliviadb_map_database`, layouts, export and import, replicas, HALDB control, reads at a
   version) return -1 naming the function: the server's configuration holds those.
@@ -776,7 +787,7 @@ server is named. Tests: `oliviadb-dli-lib/tests/c_abi_client.rs` (the C programs
 
 * **OliviaDB's own randomizing module.** `oliviadb_register_olvhash1(sys, name)` registers
   `OLVHASH1` under `name` (`"*"`: every module not registered by its own name). A DBD whose
-  `RMNAME=` module is registered neither way is refused when its database is first used.
+  `RMNAME=` module is registered neither way is refused when a program using its database is scheduled.
 
 `oliviadb_abi_version()` returns 15 for these.
 
@@ -802,7 +813,44 @@ have). It works the same in client mode: the server registers the layout (one ex
 trip, before writes only). The registered layouts and their texts are listed by
 `GET /v1/admin/layouts` and the `oliviadb layouts` command ([layouts](layouts.md)).
 
-`oliviadb_abi_version()` returns 16.
+## C ABI version 17: ordered database-call groups
+
+`oliviadb_abi_version()` returns 17. `oliviadb_call_group` sends an ordered group to the DL/I server on one database PCB.
+Use it for a run of prepared `ISRT`s or for `REPL`/`DLET` followed by a get hold.
+Every member has its own inputs and output status, I/O area and optional PCB mask.
+A group stops on its first nonblank status or failure; all returned statuses are available
+before the application makes another call. Commit points, program isolation, positioning
+and holds are the ordinary calls' rules, not group-level rules.
+
+## C ABI version 18: a group closed by a commit point
+
+`oliviadb_call_group_sync` is `oliviadb_call_group` for a group of `ISRT`s, one `REPL` or one `DLET`
+that is followed by the program's sync point (`oliviadb_sync`), in one request instead of two
+(the update loop's `REPL` and sync point cost one round trip, not two). When every member
+returned a blank status, the server makes the commit point before it answers, so the log is
+durable exactly as after `oliviadb_sync`, and `*committed` is 1. When a member stopped the group
+(a nonblank status, an abnormal end) nothing is committed and `*committed` is 0: the program sees
+the statuses and decides, as it would after the separate call. A loss of the connection is a commit
+point's (`OLIVIADB_LOST`, then `oliviadb_outcome`), and the group is never sent again. The server
+must offer `dli_call_group=2` (this version's servers do); an older one is refused before anything is
+sent. The wire frames are `DLI_CALL_GROUP_SYNC` and `DLI_GROUP_SYNC_RESULT`
+(`spec/dli-programs.md` 3.7).
+
+**Independent reads over distinct database PCBs (C ABI 19).** `oliviadb_call_reads` sends 2 to 64
+GU, GN or GNP calls, each through its own full-function database PCB (each PCB once, no get-hold),
+in one request. Each member carries its PCB number, the PCB's mask and its argument areas. The
+server runs them in member order as the ordinary calls: the statuses, positions, locks and waits
+are those of the same calls issued one by one, and one member's GE or GB does not stop the others
+(an abnormal end or a refusal does, and is the last result). The server must offer
+`dli_call_reads=1`; an older one is refused before anything is sent. A loss of the connection
+leaves the PCBs' positions unknown: the request is never sent again. The wire frames are
+`DLI_CALL_READS` and `DLI_READS_RESULT` (`spec/dli-programs.md` 3.8). Not yet in the Java, Python
+or JavaScript bindings.
+
+Use individual calls when the next member's inputs depend on the mutation's feedback,
+there is application work between calls, or the program must make a commit point.
+The group API requires client mode and a server that negotiates the feature. Group sizes,
+response and connection-loss rules are in [DL/I programs §3.7](spec/dli-programs.md#37-ordered-database-call-groups).
 
 ## A DL/I backend interface for an existing runtime
 

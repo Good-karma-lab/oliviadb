@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! Built-in CPU models, in process (candle, f32):
 //!
 //! * [`default_embedder`]: the sentence embedder for memory, BAAI/bge-small-en-v1.5 (MIT,
@@ -188,7 +190,7 @@ impl CrossEncoder {
         let model = BertModel::load(vb.pp("bert"), &cfg).map_err(me)?;
         let pooler = candle_nn::linear(cfg.hidden_size, cfg.hidden_size, vb.pp("bert.pooler.dense")).map_err(me)?;
         let head = candle_nn::linear(cfg.hidden_size, 1, vb.pp("classifier")).map_err(me)?;
-        Ok(CrossEncoder { model, pooler, head, tok: tokenizer(&d.join("tokenizer.json"), 512)?, id: format!("cross-encoder/{sub}") })
+        Ok(CrossEncoder { model, pooler, head, tok: tokenizer(&d.join("tokenizer.json"), 512)?, id: reranker_id(sub) })
     }
 
     pub fn try_score(&self, query: &str, passage: &str) -> Result<f32> {
@@ -201,6 +203,17 @@ impl CrossEncoder {
         let pooled = candle_nn::Module::forward(&self.pooler, &cls).map_err(me)?.tanh().map_err(me)?;
         let logit = candle_nn::Module::forward(&self.head, &pooled).map_err(me)?;
         logit.flatten_all().map_err(me)?.to_vec1::<f32>().map_err(me)?.first().copied().ok_or_else(|| ModelError("empty score".into()))
+    }
+}
+
+/// The model's own name (as `tools/models.json` and the model card give it) for a model
+/// directory, so a client sees `cross-encoder/ms-marco-MiniLM-L6-v2`, not a mix of the
+/// Hugging Face namespace and our directory name.
+fn reranker_id(sub: &str) -> String {
+    match sub {
+        "ce-minilm-l6" => "cross-encoder/ms-marco-MiniLM-L6-v2".into(),
+        "ce-minilm-l12" => "cross-encoder/ms-marco-MiniLM-L12-v2".into(),
+        other => format!("cross-encoder/{other}"),
     }
 }
 
@@ -652,6 +665,15 @@ pub fn rule_spans(text: &str) -> Vec<Span> {
     out
 }
 
+/// Words that name a kind of personal data or a payment term and are never a person, place
+/// or organisation by themselves; the model's tag on them (or on a piece of them) is dropped.
+fn is_common_term(text: &str, start: usize, end: usize) -> bool {
+    const TERMS: [&str; 12] = ["IBAN", "BIC", "SWIFT", "CVV", "PIN", "SSN", "VAT", "SEPA", "IP", "URL", "SMS", "ID"];
+    let from = text[..start].rfind(|c: char| !c.is_alphanumeric()).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+    let to = end + text[end..].find(|c: char| !c.is_alphanumeric()).unwrap_or(text.len() - end);
+    TERMS.iter().any(|t| text[from..to].eq_ignore_ascii_case(t))
+}
+
 /// Whitespace-separated tokens with trailing punctuation stripped: (offset, token).
 fn token_spans(text: &str) -> Vec<(usize, &str)> {
     let mut out = vec![];
@@ -751,7 +773,13 @@ impl PiiDetector {
             if let Some(c) = cur.take() {
                 ents.push(c);
             }
+            let marks = oliviadb_memory::text::placeholders(text);
             for (s, e, k, sc, n) in ents {
+                // Not a placeholder of an earlier masking, and not a word of the trade
+                // (`IBAN`) that the model takes for an organisation.
+                if marks.iter().any(|&(a, b)| s < b && a < e) || is_common_term(text, s, e) {
+                    continue;
+                }
                 if !spans.iter().any(|x| x.start < e && s < x.end) {
                     spans.push(Span { start: s, end: e, kind: k, score: sc / n as f32, source: "model" });
                 }
@@ -920,6 +948,23 @@ impl oliviadb_memory::text::TextGuard for Cascade {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reranker's id is the model's own name, as tools/models.json gives it (#165).
+    #[test]
+    fn reranker_ids_are_model_names() {
+        assert_eq!(reranker_id("ce-minilm-l6"), "cross-encoder/ms-marco-MiniLM-L6-v2");
+        assert_eq!(reranker_id("ce-minilm-l12"), "cross-encoder/ms-marco-MiniLM-L12-v2");
+    }
+
+    #[test]
+    fn common_terms_are_not_entities() {
+        let t = "pay by IBAN GB82 now";
+        // The whole word, and a piece of it (a word piece the model tagged).
+        assert!(is_common_term(t, 7, 11));
+        assert!(is_common_term(t, 7, 10));
+        assert!(!is_common_term(t, 0, 3));
+        assert!(!is_common_term("Ibanez Ltd", 0, 6));
+    }
 
     #[test]
     fn rules() {

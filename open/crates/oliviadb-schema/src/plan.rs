@@ -163,18 +163,51 @@ fn compare_fields(cx: &mut Ctx, what: &str, tp: &str, o: &NodeType, n: &NodeType
                     g,
                 );
             }
+            (None, Some(b)) if b.optional => cx.add(
+                format!("field {what}.{}", b.name),
+                format!("added, optional (number {k}; older versions read it as absent, and inserts may omit it); the type gets a new layout with presence bytes"),
+                false,
+            ),
+            (None, Some(b)) if b.backfill.is_some() => cx.add(
+                format!("field {what}.{}", b.name),
+                format!("added with a backfill (number {k}): a backfill is for a field that was optional and becomes required; add the field optional first"),
+                true,
+            ),
             (None, Some(b)) => cx.warn(
                 format!("field {what}.{}", b.name),
                 format!("added (number {k}; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated"),
             ),
             (Some(a), Some(b)) => {
-                if a.ty != b.ty {
+                // A reference whose `on delete` rule changes: the rule is applied when a node is
+                // deleted, it is not stored with the node, so only future deletes differ.
+                let rule_only = matches!((&a.ty, &b.ty), (Type::Ref { target: x, on_delete: p }, Type::Ref { target: y, on_delete: q }) if x == y && p != q);
+                if rule_only && let (Type::Ref { on_delete: p, .. }, Type::Ref { on_delete: q, .. }) = (&a.ty, &b.ty) {
+                    cx.warn(
+                        format!("field {what}.{}", b.name),
+                        format!("on delete {} -> {}: stored nodes are unchanged; deletes after the change follow the new rule", p.word(), q.word()),
+                    );
+                } else if a.ty != b.ty {
                     let widened = match (&a.ty, &b.ty) {
                         (Type::Enum(x), Type::Enum(y)) => x.iter().all(|m| y.iter().any(|z| z.name == m.name && z.value == m.value)),
                         _ => false,
                     };
                     if widened {
                         cx.add(format!("field {what}.{}", b.name), "enum widened", false);
+                        if let (Type::Enum(x), Type::Enum(y)) = (&a.ty, &b.ty) {
+                            let added: Vec<&str> = y.iter().filter(|z| !x.iter().any(|m| m.name == z.name)).map(|z| z.name.as_str()).collect();
+                            if !added.is_empty() {
+                                // spec/sdk-dsl.md 1: code of the older version reads a node that holds
+                                // one of these members only as a SchemaMismatch naming the member.
+                                cx.warn(
+                                    format!("field {what}.{}", b.name),
+                                    format!(
+                                        "new member{} {}: code generated before the change reads every node except one that holds a new member, which it refuses with SchemaMismatch; regenerate and deploy the services that read it before writing the new member",
+                                        if added.len() == 1 { "" } else { "s" },
+                                        added.join(", ")
+                                    ),
+                                );
+                            }
+                        }
                     } else {
                         let msg = if a.name == b.name {
                             format!(
@@ -187,6 +220,39 @@ fn compare_fields(cx: &mut Ctx, what: &str, tp: &str, o: &NodeType, n: &NodeType
                         };
                         cx.add(format!("field {what}.{}", b.name), msg, true);
                     }
+                }
+                if a.optional != b.optional {
+                    let w = format!("field {what}.{}", b.name);
+                    match (a.optional, &b.backfill) {
+                        (false, _) => {
+                            cx.add(w.clone(), "required -> optional (a new layout with presence bytes; stored versions keep theirs and all have a value)", false);
+                            cx.warn(
+                                w,
+                                "code generated before the change cannot read a node whose value was cleared (it is null): regenerate and deploy the services that read it before any writer clears the field",
+                            );
+                        }
+                        (true, Some(b)) => cx.add(
+                            w,
+                            format!("optional -> required with backfill {b:?}: a version written while the field was optional reads {b:?} where it has no value (the stored bytes get it when the node is next written, or at once with `oliviadb migrate`)"),
+                            false,
+                        ),
+                        (true, None) => cx.add(
+                            w,
+                            "optional -> required is refused: versions written while it was optional may hold no value; add a `backfill` clause to the field, or set a value on every node with `oliviadb migrate` first (spec/schema.md 9)",
+                            true,
+                        ),
+                    }
+                }
+                if a.pii != b.pii {
+                    cx.warn(
+                        format!("field {what}.{}", b.name),
+                        format!(
+                            "pii {} -> {}: readers under a profile with `pii masked` (and SQL and agent readers) see this field {} after the change",
+                            a.pii.as_deref().unwrap_or("-"),
+                            b.pii.as_deref().unwrap_or("-"),
+                            if b.pii.is_some() { "masked" } else { "unmasked" }
+                        ),
+                    );
                 }
                 if a.name != b.name {
                     let g = granted.contains(&(tp.to_string(), a.name.clone()));
@@ -235,12 +301,24 @@ fn compare_fields(cx: &mut Ctx, what: &str, tp: &str, o: &NodeType, n: &NodeType
 
 fn compare_node(cx: &mut Ctx, agg: &str, tp: &str, o: &NodeType, n: &NodeType, granted: &HashSet<(String, String)>) {
     let what = tp.to_string();
-    if o.key_format != n.key_format {
+    // A change of twin kind (ordered, duplicate, unique) is the reason; the key format and the
+    // key parts that go with it are not reported on top of it.
+    if o.twins != n.twins {
+        cx.add(
+            format!("node {what}"),
+            format!(
+                "twins {} -> {}: the stored nodes are keyed by the old kind, so it cannot change; add a new type and copy the nodes",
+                o.twins.word(),
+                n.twins.word()
+            ),
+            true,
+        );
+    } else if o.key_format != n.key_format {
         cx.add(format!("node {what}"), format!("key format {} -> {}", o.key_format, n.key_format), true);
     }
-    if o.key.len() != n.key.len() {
+    if o.twins == n.twins && o.key.len() != n.key.len() {
         cx.add(format!("node {what}"), format!("key has {} parts, was {}", n.key.len(), o.key.len()), true);
-    } else {
+    } else if o.twins == n.twins {
         for (a, b) in o.key.iter().zip(&n.key) {
             if a.ty != b.ty || a.desc != b.desc {
                 cx.add(format!("node {what}"), format!("key part {}: type, collation or direction changes ({} -> {})", a.name, tys(&a.ty), tys(&b.ty)), true);
@@ -248,9 +326,6 @@ fn compare_node(cx: &mut Ctx, agg: &str, tp: &str, o: &NodeType, n: &NodeType, g
                 cx.add(format!("node {what}"), format!("key part {} renamed to {}", a.name, b.name), false);
             }
         }
-    }
-    if o.twins != n.twins {
-        cx.add(format!("node {what}"), format!("twins {} -> {}", o.twins.word(), n.twins.word()), true);
     }
     let len = |t: &NodeType| t.ims.as_ref().and_then(|j| j.get("bytes")).and_then(|b| b.as_int());
     if let (Some(a), Some(b)) = (len(o), len(n))
@@ -356,11 +431,22 @@ pub fn plan(old: &Schema, new: &Schema) -> Plan {
                 _ => &na.subject,
             };
             if k != nv {
-                cx.add(
-                    format!("aggregate {}", na.name),
-                    format!("{what} {} -> {}", k.as_deref().unwrap_or("-"), nv.as_deref().unwrap_or("-")),
-                    what == "subject",
-                );
+                let text = format!("{what} {} -> {}", k.as_deref().unwrap_or("-"), nv.as_deref().unwrap_or("-"));
+                // A shorter history drops what is older than the new window (as_of reads and
+                // change-stream positions older than it answer 410 once it is collected).
+                let shortened =
+                    what == "history" && matches!((k.as_deref().and_then(duration_ms), nv.as_deref().and_then(duration_ms)), (Some(a), Some(b)) if b < a);
+                if shortened {
+                    cx.warn(
+                        format!("aggregate {}", na.name),
+                        format!(
+                            "{text}: the history older than {} is dropped (as_of reads and change-stream positions older than that answer 410)",
+                            nv.as_deref().unwrap_or("-")
+                        ),
+                    );
+                } else {
+                    cx.add(format!("aggregate {}", na.name), text, what == "subject");
+                }
             }
         }
         for (name, (op, ot, oc)) in &on {
@@ -399,6 +485,12 @@ pub fn plan(old: &Schema, new: &Schema) -> Plan {
                 } else if ni.unique && !oi.unique {
                     cx.add(format!("index {}", oi.name), "becomes unique (existing duplicates would fail)", true);
                 } else {
+                    if oi.unique && ni.unique && !oi.asynchronous && ni.asynchronous {
+                        cx.warn(
+                            format!("index {}", oi.name),
+                            "unique -> unique async: uniqueness is no longer checked at commit, so duplicates can be written until the index catches up",
+                        );
+                    }
                     cx.add(format!("index {}", oi.name), "redefined: rebuilt online", false);
                     build.push(ni.name.clone());
                 }

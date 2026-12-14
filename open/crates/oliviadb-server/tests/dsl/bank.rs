@@ -33,8 +33,31 @@ fn tasks(db: &Db) -> Customer {
     assert_eq!(page.next, None);
     // 4. The customer of a card through the unique index, and an untyped read.
     let owner = db.lookup(Index::card_by_pan("4111111111111111")).send().unwrap();
-    assert_eq!(owner.map(|o| o.id), Some("C1".to_string()));
+    assert_eq!(owner.and_then(|o| o.root).map(|o| o.id), Some("C1".to_string()));
     assert_eq!(db.lookup(Index::card_by_pan("0000")).send().unwrap(), None);
+    // count over pages of `limit` examined, one version (native-protocol.md 4.6); where on a page.
+    let txns = || Customer::key("C1").account("A1").txns();
+    assert_eq!(db.list(txns()).count().unwrap(), 3);
+    assert_eq!(db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M1"))).count().unwrap(), 2);
+    let m2 = db.list(txns()).where_(TxnWhere::default().merchant(Ref::new("M2"))).send().unwrap();
+    assert_eq!(m2.nodes.iter().map(|t| t.amount).collect::<Vec<_>>(), [dec("-12")]);
+    // An index range: txn_by_merchant (merchant, posted desc), M1's two entries, then M2's one.
+    assert_eq!(db.list(txns()).where_(TxnWhere::default().amount_cmp(Cmp::Lt, dec("-4"))).count().unwrap(), 2);
+    let by_m1 = || db.lookup(Index::txn_by_merchant_range("M1"));
+    // The index is `async`: its entries appear shortly after the writes.
+    let mut waited = 0;
+    while by_m1().count().unwrap() != 2 && waited < 100 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        waited += 1;
+    }
+    assert_eq!(by_m1().count().unwrap(), 2);
+    assert_eq!(by_m1().page().unwrap().hits.len(), 2);
+    let p1 = by_m1().limit(1).page().unwrap();
+    assert_eq!(p1.hits.len(), 1);
+    let p2 = by_m1().limit(1).after(Cursor::next(p1.next.as_deref().unwrap())).page().unwrap();
+    assert_eq!(p2.hits.len(), 1);
+    assert_ne!(p1.hits[0].path, p2.hits[0].path);
+    assert_eq!(db.lookup(Index::txn_by_merchant_range("M2")).count().unwrap(), 1);
     let any = db.get_untyped(Path::root("Customer").key(["C1"])).send().unwrap();
     assert_eq!((any.type_.as_str(), any.fields["name"].as_str()), ("Customer", Some("Ada Lovelace")));
     c

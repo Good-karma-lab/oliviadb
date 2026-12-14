@@ -17,7 +17,7 @@
 
 mod dsl_server;
 
-use dsl_server::{bank, bank_conflict, bank_next, root, start, start_evolved, start_profiles};
+use dsl_server::{OPTIONAL, STOCK, bank, bank_conflict, bank_next, root, start, start_evolved, start_optional, start_profiles, start_stock};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -156,4 +156,62 @@ fn typed_typescript_code_of_the_bank_example() {
         let err = String::from_utf8_lossy(&o.stdout);
         assert!(!o.status.success() && err.contains(why), "{prog} must not type-check ({why}):\n{err}");
     }
+}
+
+#[test]
+fn typed_typescript_code_of_optional_fields() {
+    let Some((sdk, tsc_bin)) = js_sdk() else { return };
+    let b = start_optional("ts-optional");
+    let dir = b.dir.join("ts");
+    std::fs::create_dir_all(dir.join("node_modules/@olivia-db")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\": \"module\", \"private\": true}\n").unwrap();
+    generate(OPTIONAL, None, &dir, "people.ts");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    std::fs::copy(src.join("optional.ts"), dir.join("prog_optional.ts")).unwrap();
+    ok(&tsc(&tsc_bin, &dir, &["people.ts", "prog_optional.ts"]), "tsc");
+    let o = Command::new("node")
+        .arg("prog_optional.ts")
+        .current_dir(&dir)
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-opt")
+        .output()
+        .unwrap();
+    ok(&o, "node prog_optional.ts");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn typed_typescript_code_of_sum_min_and_max() {
+    let Some((sdk, tsc_bin)) = js_sdk() else { return };
+    let b = start_stock("ts-stock");
+    let dir = b.dir.join("ts");
+    std::fs::create_dir_all(dir.join("node_modules/@olivia-db")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\": \"module\", \"private\": true}\n").unwrap();
+    generate(STOCK, Some("stk"), &dir, "stock_stk.ts");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl");
+    std::fs::copy(src.join("stock.ts"), dir.join("prog_stock.ts")).unwrap();
+    // The generated `ShelfFields` and the program type-check; the masked field has no handle.
+    ok(&tsc(&tsc_bin, &dir, &["stock_stk.ts", "prog_stock.ts"]), "tsc");
+    let generated = std::fs::read_to_string(dir.join("stock_stk.ts")).unwrap();
+    let fields = generated.split("export const ShelfFields = {").nth(1).unwrap().split("} as const;").next().unwrap();
+    assert!(fields.contains("count:") && fields.contains("price:") && !fields.contains("secret"), "{fields}");
+    let o = Command::new("node")
+        .arg("prog_stock.ts")
+        .current_dir(&dir)
+        .env("OLIVIADB_URL", &b.url)
+        .env("OLIVIADB_NATIVE_ADDR", &b.native)
+        .env("OLIVIADB_KEY", "k-stk")
+        .output()
+        .unwrap();
+    ok(&o, "node prog_stock.ts");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
 }

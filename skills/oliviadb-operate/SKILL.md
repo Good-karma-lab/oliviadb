@@ -1,6 +1,6 @@
 ---
 name: oliviadb-operate
-description: Run OliviaDB, the hierarchical database, in production. Use when deploying the container image or the binaries (hardened run line, every environment variable, turning features off), backing up and restoring (oliviadb backup/restore --server-dir), upgrading, rotating API keys, JWT keys and TLS certificates (key ids and expiry), monitoring (/healthz, /readyz, /metrics, /v1/admin/stats and check, the audit log), handling a write freeze, tuning server limits (http_limits, native_limits, txn_limits), sizing memory and disk, running the SQL projection server, or running an Enterprise high-availability pair (setup, failover, failback, outcome-unknown).
+description: Run OliviaDB, the hierarchical database, in production. Use when deploying the container image or the binaries (hardened run line, every environment variable, turning features off), backing up and restoring (oliviadb backup/restore --server-dir), rehearsing point-in-time recovery (oliviadb pitr), compacting installed tables online (oliviadb reorg), exporting and loading data in bulk (oliviadb bulk), upgrading, rotating API keys, JWT keys and TLS certificates (key ids and expiry), monitoring (/healthz, /readyz, /metrics, /v1/admin/stats and check, the audit log), handling a write freeze, tuning server limits (http_limits, native_limits, txn_limits), sizing memory and disk, running the SQL projection server, or running an Enterprise high-availability pair (setup, failover, failback, outcome-unknown).
 ---
 
 # Operating OliviaDB
@@ -15,19 +15,19 @@ key, the master key and the backups apart from the application.
 
 ## 1. Deploy
 
-**The image** (`ghcr.io/oliviadb/oliviadb:<version>`, Linux amd64/arm64; pin `0.4.0`, the tag
-`0.4` moves), hardened:
+**The image** (`ghcr.io/oliviadb/oliviadb:<version>`, Linux amd64/arm64; pin `0.5.0`, the tag
+`0.5` moves), hardened:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 -p 5432:5432 \
+docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   --cap-drop ALL --security-opt no-new-privileges \
-  -e OLIVIADB_NATIVE=1 -e OLIVIADB_DEMO=0 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.4.0
+  -e OLIVIADB_NATIVE=1 -e OLIVIADB_DEMO=0 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.0
 ```
 
 It runs as uid 10001 and writes only `/data`. Ports: 8443 HTTPS (API, `/console`, `/mcp`,
 health, `/metrics`; always on), 7655 native protocol (`OLIVIADB_NATIVE=1`), 5432 SQL
-(`OLIVIADB_SQL=0` turns it off). Your certificate: `server.pem` (chain) and `server.key` in
+(off with `OLIVIADB_DEMO=0` unless all three custom SQL paths are set). Your certificate: `server.pem` (chain) and `server.key` in
 `/data/tls` (or mount `-v /etc/oliviadb/tls:/data/tls:ro`); else a self-signed one is made
 (`OLIVIADB_TLS_NAME`).
 
@@ -42,7 +42,7 @@ container naming it, see `docker logs`):
 | `OLIVIADB_SCHEMA` | none | a mounted `.olv` file |
 | `OLIVIADB_CACHE_MB`, `OLIVIADB_RECALL_INDEX_MB` | 64 MiB per tree, 256 | memory sizing |
 | `OLIVIADB_MODELS` (+ `_EMBEDDER`, `_RERANKER`, `_GUARD`, `_MASKER`), `OLIVIADB_MODELS_BLOCK` | none: lexical embedder | built-in models, or external ones as a JSON `models` block |
-| `OLIVIADB_SQL`, `OLIVIADB_SQL_USER`, `OLIVIADB_SQL_PASSWORD` | `1`, `oliviadb`, generated `/data/sql-password` | `OLIVIADB_SQL=0` |
+| `OLIVIADB_SQL`, `OLIVIADB_SQL_USER`, `OLIVIADB_SQL_PASSWORD` | on with the demo or custom SQL paths, `oliviadb`, generated `/data/sql-password` | `OLIVIADB_SQL=0` |
 | `OLIVIADB_REPLICA`, `OLIVIADB_LIBRARY`, `OLIVIADB_AGENT_PSB` | the demo's | what the SQL projection serves |
 | `OLIVIADB_DEMO` (+ `_CUSTOMERS`, `_DAYS`, `_SEED`) | `1` | `0` in production |
 | `OLIVIADB_DLI_STORE`, `_LIBRARY`, `_PSB`, `_PROGRAMS`, `_SOCKET`, `_LOCK_TIMEOUT`, `_DATABASES`, `_RUNTIME`, `_RANDOMIZERS` | none | DL/I databases served by the server |
@@ -82,6 +82,78 @@ backup --store DIR [--map NAME=DIR]...` / `oliviadb restore --store`. Erasure de
 subject's key: keep key backups no longer than your erasure promise; keep `master.key` apart
 from the data (it cannot be rotated in place yet). Run backups as the server's user.
 
+### Point-in-time recovery (`oliviadb pitr`)
+
+Before writes you may need to recover, stop the owners, list all server trees and mapped
+stores, and run `pitr begin --server-dir DIR --out BASE` (also give `--store DIR` and each
+`--map DBD=DIR` if present). Restart with the retention-aware engine. Stop the owners to
+run `pitr archive --backup BASE --out LOG` with the same inventory. Record its sealed upper
+version. WAL grows until `pitr end --backup BASE` with the stopped inventory; plan space and
+a new baseline. A sealed archive remains usable after retention ends.
+
+Run `pitr restore --backup BASE --log LOG --out NEW --at VERSION` (or `--timestamp-ms MS`).
+For server data also give `--keys-from DIR` with current, offline key state. Do not use keys
+from before an erasure. `pitr verify --restored NEW --server-dir REFERENCE` (and equivalent
+reference mappings) compares every visible key/value with the independent reference at the
+cut. Read `NEW/RECOVERY.json` to configure the mapped stores. Test on a separate copy, and
+check the application before changing the live configuration. See Operations, "Recover to
+a point in time". Do not ask a remote API to read or write server paths.
+
+### Reorganize storage online
+
+Use the server's native Unix socket and an operator profile with `admin`.
+Check free disk first: one tree's old and replacement tables coexist until
+publication. Pass the operator's key via standard input from the configured
+credential source, never as a flag. Start `oliviadb reorg --native-socket FILE`,
+record the returned job ID, then check `oliviadb reorg --native-socket FILE --status --id ID`.
+Or use MCP `admin_reorg_start` and `admin_reorg_status`. The job keeps serving writes,
+but normal flush limits can stall busy writers. Compare before and after bytes
+per tree; they describe installed tables, not WALs or total disk space.
+A failed report may include successful trees; keep the errors and inspect storage
+health before retrying. Don't change history policy to force space reclamation.
+See [Reorganize storage online](https://olivia-db.com/operations/#reorganize-storage-online).
+
+### Export and load data in bulk
+
+Use `oliviadb bulk export` and `oliviadb bulk load` with the server's native Unix socket
+and a key that has `admin` plus `read` (export) or `memory` (load); pass the key through
+standard input from the configured credential source, never as a flag. For native aggregates,
+the operator's access profile must allow `list`, `consistency ..., as_of allowed` and, for a
+load, `insert` with `txn scope cross max 256 records`. For served DL/I databases (`--kind
+dli`), export needs a view PSB with read `PROCOPT` (`G`/`O`/`P`/`A`) and unmasked sequence
+keys (`--path DBD` exports the whole hierarchy in pre-order; `--path DBD/SEG` lists one
+segment type); load needs `PROCOPT` `I` or `A`, full segment visibility (no `SENFLD`, `K` or
+`MASK` on the segment's fields) and `ROWS` satisfied by the loaded records. Choose `--format
+ndjson|csv|parquet|ims-unload`; `ims-unload` uses OliviaDB's portable segment unload format
+(`spec/unload-format.md`) and also takes `--dbd FILE` and optional `--runtime
+ebcdic|ascii-be|ascii-le` (default `ebcdic`). Convert offline between `ims-unload` and bulk
+NDJSON with `oliviadb bulk convert --dbd FILE --from ... --to ... --in FILE --out FILE`.
+An export writes part files (`ims-unload` cuts on level-1 root boundaries so each `.unl` part
+is standalone) and a `MANIFEST.json` into a new `--out` directory at one snapshot version; if
+it stops, run the same command again, and never delete the directory to resume. A load names
+a `--job`; run the same command again after an interruption and it continues at the server's
+checkpoint without duplicating records. The files hold data as the profile or view PSB masks
+it, so store them like a backup; they do not replace `oliviadb backup` or `oliviadb pitr`. A
+refusal about key parts, `as_of`, `txn`, `PROCOPT`, `SENFLD` or `MASK` is the policy speaking:
+ask the schema or PSB owner to change it, don't work around it. Offline DL/I loads without a
+server continue to use `oliviadb load` (or Enterprise `oliviadb-migrate load --format` for
+proprietary HD/HISAM/DEDB unloads). MCP: `admin_bulk_export`, `admin_bulk_load_status`,
+`admin_bulk_load_batch`. See
+[Export and load data in bulk](https://olivia-db.com/operations/#export-and-load-data-in-bulk).
+
+### Count what the database holds
+
+`oliviadb stats --native-socket FILE [--refresh] [--json]` (key on standard input) reports
+records, bytes and growth per node type and per index of the native aggregates, and the
+bytes of agent state, journal, layouts and vector keys. It is a sample, not a live count:
+check `sampled_at_ms` and `scan_ms`, refresh at most once a minute and never in a loop,
+because a refresh reads the whole state tree. Growth exists only after two samples and only
+since the server started. For dashboards use the gauges `oliviadb_type_bytes`,
+`oliviadb_type_records`, `oliviadb_index_bytes`, `oliviadb_index_entries`,
+`oliviadb_system_bytes` and `oliviadb_type_stats_age_seconds` (`deriv()` for growth), or MCP
+`admin_type_stats`. DL/I stores report through `oliviadb stats --server`. See
+[Count what the database holds](https://olivia-db.com/operations/#count-what-the-database-holds).
+
 ## 3. Upgrade
 
 Back up; stop; replace the binaries or pull the new image and start a container on the same
@@ -108,6 +180,14 @@ memory-index reindex --config /data/server.json`).
 
 ## 5. Monitor
 
+For OTLP (off by default), set `OLIVIADB_OTLP=grpc` or `http/protobuf`,
+`OTEL_EXPORTER_OTLP_ENDPOINT`, and `OLIVIADB_TRACE_RATIO`. Use ratio 0 for metrics
+only. Service and collector settings are in "Observability and profiling"; never put
+collector authorization headers into logs or examples. Watch the collector for a sample
+request. To diagnose locally, set `OLIVIADB_SLOW_REQUEST_MS`; for DL/I, set
+`OLIVIADB_DLI_TRACE=1`. Set `OLIVIADB_HOT_PROFILE=1` for admin-only top-N counts;
+hot key IDs are opaque and reset on restart.
+
 | Watch | Route | Key |
 |---|---|---|
 | alive | `GET /healthz` | none |
@@ -116,7 +196,7 @@ memory-index reindex --config /data/server.json`).
 | trees, caches, write freeze | `GET /v1/admin/stats` (`frozen`) | `admin` |
 | storage integrity | `GET /v1/admin/check` (`result`), or `oliviadb check --store DIR --lib DIR [--online]` for DL/I stores | `admin` |
 | layouts and their sources | `GET /v1/admin/layouts[/{id}]` (with the source texts: copybooks, schema declarations), or `oliviadb layouts list`, `show ID`, `copybook ID` with `--store DIR --lib DIR`; `oliviadb layouts copybook --from FILE` writes a COBOL copybook (docs page "Layouts and copybooks") | `admin` |
-| who did what | `"audit_log": FILE`: one JSON line per request (`tenant`, `principal`, `user`, `key` id, `method`, `path`, `status`, `traceparent`); rotate with `copytruncate` | file readers |
+| who did what | `"audit_log": FILE`: one JSON line per request (`tenant`, `principal`, `user`, `key` id, `method`, `path`, `status`, `traceparent`); rotate with `copytruncate`. Looking at an agent's memory: give the operator a key with the profile `memory_audit` (not part of `admin`) and use `POST /v1/admin/memory/view/{read,search,recall,query,list-facts,list-episodes}` with `{"principal", "teams"?, "arguments"}`: read only, through the agent's own masks, one `memory.view` audit line per access, refused without an `audit_log`; teams come from the principal's keys, or from `teams` for a token principal (stated, recorded as such) | file readers |
 
 Alert on: `/readyz` failing, a rising share of 5xx, `"frozen": true`, disk space. **Write
 freeze** (after an I/O error or checksum failure; reads go on): read the cause in
@@ -165,7 +245,7 @@ R replace, D delete, A all, G read only (42501 otherwise); a writer's PCB has no
 keep writes off in production unless a correction procedure needs them, and set
 `dli.programs.lock_timeout_s` so an SQL session never holds records indefinitely (55P03).
 **DBD/PSB, a store no server holds**:
-`oliviadb-sql-server --config sql.json` (the image starts it unless `OLIVIADB_SQL=0`). Keys: `listen` (127.0.0.1:5432),
+`oliviadb-sql-server --config sql.json` (the image starts it with the demo or custom SQL paths, unless `OLIVIADB_SQL=0`). Keys: `listen` (127.0.0.1:5432),
 `replica`, `library`, `databases`, `users` (`name`, `password` verifier, `psb` agent PSB,
 `attrs`, `scan_rows` 100,000, `timeout_ms` 30,000), `tls`, `key_file` (TOKEN masks as the agent
 API), `max_connections` 100, `max_connections_per_address`, `auth_timeout_ms` 60,000,

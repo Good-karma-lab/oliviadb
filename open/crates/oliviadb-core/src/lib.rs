@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! OliviaDB core: the single-node storage engine.
 //!
 //! * [`pathkey`] and [`schema`]: trees of typed nodes stored under hierarchical path keys,
@@ -20,19 +22,24 @@ pub mod db;
 pub mod error;
 mod frame;
 pub mod fxhash;
+pub mod gcommit;
 pub mod journal;
 pub mod json;
 pub mod layout;
 pub mod manifest;
 pub mod memtable;
 pub mod meta;
+pub mod net;
 pub mod node;
 pub mod otx;
 pub mod pathkey;
 pub mod rng;
+pub mod route;
 pub mod schema;
 pub mod sha256;
 pub mod sim;
+pub mod srvcount;
+pub mod syncpub;
 pub mod table;
 pub mod txn;
 pub mod typedkey;
@@ -55,7 +62,7 @@ pub mod iterator_work {
     }
 }
 
-pub use db::{BulkLoad, Db, DbIter, Options, ShortHistory, TreeCheck, Version, VersionCursor};
+pub use db::{BulkLoad, Db, DbIter, DbRevIter, Options, Recovery, ReorgReceiver, ReorgSpace, ShortHistory, TreeCheck, Version, VersionCursor};
 pub use error::{Error, Result};
 pub use node::{Freeze, FreezeKind, Node};
 pub use txn::{Txn, TxnIter};

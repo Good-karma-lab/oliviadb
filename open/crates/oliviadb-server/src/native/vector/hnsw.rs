@@ -10,12 +10,24 @@ use std::sync::Arc;
 
 pub(super) const SMALL: usize = 1024;
 pub(super) const MAX_EF: usize = 4096;
+/// The widest default breadth an operator can configure (a request may ask for `MAX_EF`).
+const MAX_ADAPTIVE_EF: usize = 16_384;
+/// Doublings of the breadth over which the best results must not change before an adaptive search stops (three: two is fooled by a traversal that stays in one cluster).
+const STEADY: usize = 3;
+
+/// How wide a query searches the base layer.
+#[derive(Clone, Copy)]
+pub(super) enum Breadth {
+    Fixed(usize),
+    Adaptive { min: usize, max: usize },
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Params {
     pub m: usize,
     pub construction: usize,
     pub search: usize,
+    pub fallback: usize,
 }
 
 fn setting(name: &str, default: usize, range: std::ops::RangeInclusive<usize>) -> Result<usize, String> {
@@ -34,8 +46,9 @@ impl Params {
     pub fn from_env() -> Result<Self, String> {
         let m = setting("OLIVIADB_VECTOR_M", 32, 4..=64)?;
         let construction = setting("OLIVIADB_VECTOR_EF_CONSTRUCTION", 128, m..=1024)?;
-        let search = setting("OLIVIADB_VECTOR_EF_SEARCH", 4096, 1..=MAX_EF)?;
-        Ok(Self { m, construction, search })
+        let search = setting("OLIVIADB_VECTOR_EF_SEARCH", 8192, 1..=MAX_ADAPTIVE_EF)?;
+        let fallback = setting("OLIVIADB_VECTOR_FALLBACK_ROWS", 250_000, 0..=1_000_000)?;
+        Ok(Self { m, construction, search, fallback })
     }
 }
 
@@ -224,6 +237,90 @@ impl Visited {
     }
 }
 
+/// The state of one best-first traversal of a layer, so a traversal can be resumed with a
+/// larger breadth without visiting again what it has already scored (Algorithm 2 with a
+/// growing `ef`). `spill` keeps the visited vertices that did not fit the beam: a larger
+/// beam starts from them.
+#[derive(Default)]
+struct Beam {
+    open: BinaryHeap<Scored>,
+    best: BinaryHeap<Reverse<Scored>>,
+    spill: BinaryHeap<Scored>,
+    dead: Vec<u32>,
+}
+
+impl Beam {
+    fn visit<E>(&mut self, g: &Graph, query: Metric<'_>, id: u32, ef: usize, seen: &mut Visited, charge: &mut impl FnMut() -> Result<(), E>) -> Result<(), E> {
+        if !seen.insert(id) {
+            return Ok(());
+        }
+        charge()?;
+        if let Some(v) = g.metric(id) {
+            let s = Scored(query.score(v), id);
+            if self.best.len() < ef || s > self.best.peek().unwrap().0 {
+                self.open.push(s);
+                if self.best.len() == ef
+                    && let Some(Reverse(out)) = self.best.pop()
+                {
+                    self.spill.push(out);
+                }
+                self.best.push(Reverse(s));
+            } else {
+                self.spill.push(s);
+            }
+        } else {
+            self.dead.push(id);
+        }
+        Ok(())
+    }
+
+    /// Run to the end of the traversal for breadth `ef`; call again with a larger `ef` to resume.
+    fn expand<E>(
+        &mut self,
+        g: &Graph,
+        query: Metric<'_>,
+        layer: usize,
+        ef: usize,
+        seen: &mut Visited,
+        charge: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        // A larger beam takes the best of what the smaller one set aside.
+        while self.best.len() < ef {
+            let Some(s) = self.spill.pop() else { break };
+            self.open.push(s);
+            self.best.push(Reverse(s));
+        }
+        loop {
+            let id = if let Some(id) = self.dead.pop() {
+                id
+            } else if let Some(candidate) = self.open.pop() {
+                if self.best.len() == ef && candidate < self.best.peek().unwrap().0 {
+                    self.open.push(candidate);
+                    break;
+                }
+                candidate.1
+            } else {
+                break;
+            };
+            for &Scored(_, next) in &g.nodes[id as usize].links[layer] {
+                self.visit(g, query, next, ef, seen, charge)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sorted(self) -> Vec<Scored> {
+        self.best.into_sorted_vec().into_iter().map(|Reverse(s)| s).collect()
+    }
+
+    fn top(&self, k: usize) -> Vec<u32> {
+        let mut all: Vec<_> = self.best.iter().map(|Reverse(s)| *s).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.truncate(k);
+        all.into_iter().map(|s| s.1).collect()
+    }
+}
+
 pub(super) struct Graph {
     p: Params,
     pub accounted: usize,
@@ -268,14 +365,45 @@ impl Graph {
         }
     }
 
-    pub fn search<E>(&self, query: &[f32], ef: usize, shortlist: usize, mut charge: impl FnMut() -> Result<(), E>) -> Result<Option<Vec<Candidate>>, E> {
+    pub fn search<E>(
+        &self,
+        query: &[f32],
+        breadth: Breadth,
+        take: usize,
+        filtered: bool,
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Vec<Candidate>>, E> {
         let Some(entry) = self.entry else { return Ok(None) };
         let signs = Signs::new(query);
         let query = signs.as_ref().map_or(Metric::Float(query), Metric::Packed);
         let mut visited = Visited::default();
         let layer = self.nodes[entry as usize].links.len() - 1;
         let entry = self.descend(query, entry, layer, 0, &mut visited, &mut charge)?;
-        let found = self.layer(query, entry, 0, ef, &mut visited, &mut charge)?;
+        let (mut ef, max) = match breadth {
+            Breadth::Fixed(n) => (n, n),
+            Breadth::Adaptive { min, max } => (min.max(take).min(max), max),
+        };
+        let mut beam = Beam::default();
+        visited.clear(self.nodes.len());
+        beam.visit(self, query, entry, ef, &mut visited, &mut charge)?;
+        let (mut prior, mut steady) = (vec![], 0);
+        loop {
+            beam.expand(self, query, 0, ef, &mut visited, &mut charge)?;
+            if ef >= max {
+                break;
+            }
+            // Adaptive breadth: widen until the best `take` have not changed for two
+            // doublings. Each step resumes the traversal, so the cost is that of the last.
+            let top = beam.top(take);
+            steady = if top == prior { steady + 1 } else { 0 };
+            if steady >= STEADY {
+                break;
+            }
+            prior = top;
+            ef = (ef * 2).min(max);
+        }
+        let shortlist = if filtered { ef } else { (4 * take).max(128).min(ef) };
+        let found = beam.sorted();
         if found.first().zip(found.last()).is_none_or(|(a, b)| a.0 == b.0) {
             // A flat candidate score offers no localization evidence. This includes
             // duplicate-heavy corpora that can otherwise hide isolated outliers.
@@ -337,46 +465,11 @@ impl Graph {
         seen: &mut Visited,
         charge: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<Scored>, E> {
-        let mut open = BinaryHeap::with_capacity(ef);
-        let mut best = BinaryHeap::with_capacity(ef);
-        let mut dead = Vec::new();
+        let mut beam = Beam::default();
         seen.clear(self.nodes.len());
-        let mut visit = |id, seen: &mut Visited, open: &mut BinaryHeap<Scored>, best: &mut BinaryHeap<Reverse<Scored>>, dead: &mut Vec<u32>| {
-            if !seen.insert(id) {
-                return Ok(());
-            }
-            charge()?;
-            if let Some(v) = self.metric(id) {
-                let s = Scored(query.score(v), id);
-                if best.len() < ef || s > best.peek().unwrap().0 {
-                    open.push(s);
-                    if best.len() == ef {
-                        best.pop();
-                    }
-                    best.push(Reverse(s));
-                }
-            } else {
-                dead.push(id);
-            }
-            Ok(())
-        };
-        visit(entry, seen, &mut open, &mut best, &mut dead)?;
-        loop {
-            let id = if let Some(id) = dead.pop() {
-                id
-            } else if let Some(candidate) = open.pop() {
-                if best.len() == ef && candidate < best.peek().unwrap().0 {
-                    break;
-                }
-                candidate.1
-            } else {
-                break;
-            };
-            for &Scored(_, next) in &self.nodes[id as usize].links[layer] {
-                visit(next, seen, &mut open, &mut best, &mut dead)?;
-            }
-        }
-        Ok(best.into_sorted_vec().into_iter().map(|Reverse(s)| s).collect())
+        beam.visit(self, query, entry, ef, seen, charge)?;
+        beam.expand(self, query, layer, ef, seen, charge)?;
+        Ok(beam.sorted())
     }
 
     fn select(&self, candidates: Vec<Scored>, cap: usize) -> Vec<Scored> {
@@ -388,7 +481,11 @@ impl Graph {
         let mut keep = Vec::with_capacity(cap);
         let mut pruned = Vec::new();
         for candidate @ Scored(s, id) in candidates {
-            let v = self.metric(id).unwrap();
+            // A routing-only vertex has no coordinates: it only fills spare slots.
+            let Some(v) = self.metric(id) else {
+                pruned.push(candidate);
+                continue;
+            };
             if keep.iter().all(|Scored(_, other)| v.score(self.metric(*other).unwrap()) <= s) {
                 keep.push(candidate);
                 if keep.len() == cap {
@@ -434,10 +531,17 @@ impl Graph {
                 let edges = &self.nodes[neighbor as usize].links[layer];
                 if edges.len() < cap {
                     self.nodes[neighbor as usize].links[layer].push(edge);
-                } else if let Some((i, prior)) = edges.iter().enumerate().min_by_key(|(_, s)| **s)
-                    && edge > *prior
-                {
-                    self.nodes[neighbor as usize].links[layer][i] = edge;
+                } else if edges.iter().min().is_some_and(|worst| edge > *worst) {
+                    // Algorithm 4 again on the full list plus the new edge, as the paper does
+                    // for a neighbor that overflows. Replacing the weakest edge instead builds
+                    // 25 percent faster at 200 000 vectors but leaves clusters of near-identical
+                    // links: the nearest results then keep changing as the breadth grows, which
+                    // the adaptive search reads as "not yet found" (tests below).
+                    let mut all = edges.clone();
+                    all.push(edge);
+                    all.sort_unstable_by(|a, b| b.cmp(a));
+                    let kept = self.select(all, cap);
+                    self.nodes[neighbor as usize].links[layer] = kept;
                 }
             }
         }
@@ -465,6 +569,223 @@ mod tests {
             let mut raw = vec![];
             v.write(&mut raw);
             assert_eq!(raw, a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        }
+    }
+
+    // Unit vectors drawn around a few centres: the kind of structure text embeddings have.
+    fn clustered(rows: usize, dims: usize, seed: u64) -> Vec<Vec<f32>> {
+        let mut x = seed;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+        };
+        let centres: Vec<Vec<f32>> = (0..24).map(|_| (0..dims).map(|_| next()).collect()).collect();
+        (0..rows)
+            .map(|i| {
+                let mut v: Vec<f32> = centres[i % 24].iter().map(|c| c + 0.25 * next()).collect();
+                let n = v.iter().map(|a| a * a).sum::<f32>().sqrt();
+                v.iter_mut().for_each(|a| *a /= n);
+                v
+            })
+            .collect()
+    }
+
+    fn build(vectors: &[Vec<f32>], m: usize) -> Graph {
+        let mut g = Graph::new(Params { m, construction: 100, search: 4096, fallback: 0 });
+        for (i, v) in vectors.iter().enumerate() {
+            g.insert(Arc::from((i as u64).to_le_bytes().as_slice()), vec![Vector::new(0, [0; 32], v.clone().into_boxed_slice())]);
+        }
+        g
+    }
+
+    fn truth(vectors: &[Vec<f32>], q: &[f32], k: usize) -> Vec<f32> {
+        let mut s: Vec<f32> = vectors.iter().map(|v| dot(q, v)).collect();
+        s.sort_by(|a, b| b.total_cmp(a));
+        s.truncate(k);
+        s
+    }
+
+    fn run(g: &Graph, q: &[f32], mode: Breadth) -> (Vec<f32>, usize) {
+        let mut visits = 0;
+        let found = g
+            .search(q, mode, 10, false, || {
+                visits += 1;
+                Ok::<(), Infallible>(())
+            })
+            .unwrap()
+            .unwrap();
+        let mut got: Vec<f32> = found.iter().map(|c| Metric::Float(q).score(c.vectors[0].metric())).collect();
+        got.sort_by(|a, b| b.total_cmp(a));
+        got.truncate(10);
+        (got, visits)
+    }
+
+    #[test]
+    fn adaptive_breadth_stops_early_where_the_data_is_easy_and_keeps_recall() {
+        let vectors = clustered(12_000, 32, 7);
+        let g = build(&vectors, 16);
+        let queries = clustered(40, 32, 99);
+        let (mut fixed, mut adaptive, mut hit, mut fixedhit) = (0, 0, 0, 0);
+        for q in &queries {
+            let t = truth(&vectors, q, 10);
+            let (fg, fv) = run(&g, q, Breadth::Fixed(4096));
+            fixed += fv;
+            fixedhit += fg.iter().filter(|s| **s >= t[9] - 1e-6).count();
+            let (got, visits) = run(&g, q, Breadth::Adaptive { min: 128, max: 4096 });
+            adaptive += visits;
+            hit += got.iter().filter(|s| **s >= t[9] - 1e-6).count();
+        }
+        assert!(hit + 8 >= fixedhit, "adaptive recall {hit}/400, fixed {fixedhit}/400, visits {adaptive} vs {fixed}");
+        // The reference is a fixed search at the widest breadth, which is what every query cost
+        // before the breadth adapted.
+        assert!(adaptive * 3 < fixed * 2, "adaptive visited {adaptive}, fixed {fixed}");
+    }
+
+    #[test]
+    fn a_resumed_traversal_is_as_good_as_a_fresh_one_at_the_same_breadth() {
+        let vectors = clustered(8_000, 32, 3);
+        let g = build(&vectors, 16);
+        let (mut resumed, mut fresh) = (0, 0);
+        for q in &clustered(40, 32, 5) {
+            let t = truth(&vectors, q, 10);
+            let score = |got: &[f32]| got.iter().filter(|s| **s >= t[9] - 1e-6).count();
+            // Adaptive search that cannot stop early (min == max is fixed), so make it climb:
+            // the same final breadth reached through 16 -> 32 -> 64 -> 128 -> 256.
+            let mut beam = Beam::default();
+            let mut seen = Visited::default();
+            seen.clear(g.nodes.len());
+            let query = Metric::Float(q);
+            let entry = g.entry.unwrap();
+            let layer = g.nodes[entry as usize].links.len() - 1;
+            let mut free = || Ok::<(), Infallible>(());
+            let entry = g.descend(query, entry, layer, 0, &mut seen, &mut free).unwrap();
+            seen.clear(g.nodes.len());
+            beam.visit(&g, query, entry, 16, &mut seen, &mut free).unwrap();
+            for ef in [16, 32, 64, 128, 256] {
+                beam.expand(&g, query, 0, ef, &mut seen, &mut free).unwrap();
+            }
+            let mut got: Vec<f32> = beam.sorted().iter().map(|Scored(s, _)| *s).collect();
+            got.truncate(10);
+            resumed += score(&got);
+            fresh += score(&run(&g, q, Breadth::Fixed(256)).0);
+        }
+        assert!(resumed + 4 >= fresh, "resumed {resumed}, fresh {fresh}");
+    }
+
+    #[test]
+    fn reciprocal_pruning_keeps_degree_caps_through_deletes_and_reinserts() {
+        let vectors = clustered(3_000, 16, 11);
+        let mut g = build(&vectors, 8);
+        for i in (0..3_000u64).step_by(3) {
+            g.delete(&i.to_le_bytes());
+        }
+        for (i, v) in clustered(1_500, 16, 12).into_iter().enumerate() {
+            g.insert(Arc::from((10_000 + i as u64).to_le_bytes().as_slice()), vec![Vector::new(0, [0; 32], v.into_boxed_slice())]);
+        }
+        for node in &g.nodes {
+            for (layer, links) in node.links.iter().enumerate() {
+                assert!(links.len() <= 8 * if layer == 0 { 2 } else { 1 }, "degree {} at layer {layer}", links.len());
+                let mut ids: Vec<_> = links.iter().map(|l| l.1).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(), links.len(), "duplicate link");
+            }
+        }
+        let q = &clustered(1, 16, 13)[0];
+        assert_eq!(run(&g, q, Breadth::Fixed(256)).0.len(), 10);
+    }
+
+    // Opt-in measurement of graph quality without the tree: recall@10 against a brute-force
+    // scan of the same vectors, and search latency, per breadth.
+    //   OLIVIADB_ANN_ROWS=200000 OLIVIADB_ANN_DATA=sign|gauss|clusters \
+    //   cargo test --release -p oliviadb-server --lib ann_quality -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement"]
+    fn ann_quality() {
+        let var = |n: &str, d: usize| std::env::var(n).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+        let rows = var("OLIVIADB_ANN_ROWS", 200_000);
+        let dims = var("OLIVIADB_ANN_DIMS", 256);
+        let data = std::env::var("OLIVIADB_ANN_DATA").unwrap_or_else(|_| "sign".into());
+        let mut x = 88172645463325252u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let gauss = |next: &mut dyn FnMut() -> u64| {
+            let u = |n: u64| ((n >> 11) + 1) as f64 / (1u64 << 53) as f64;
+            ((-2.0 * u(next()).ln()).sqrt() * (std::f64::consts::TAU * u(next())).cos()) as f32
+        };
+        let centers: Vec<Vec<f32>> = (0..64).map(|_| (0..dims).map(|_| gauss(&mut next)).collect()).collect();
+        let make = |next: &mut dyn FnMut() -> u64| -> Vec<f32> {
+            let mut v: Vec<f32> = match data.as_str() {
+                "sign" => (0..dims).map(|_| if next() & 1 == 0 { 1.0 } else { -1.0 }).collect(),
+                "gauss" => (0..dims).map(|_| gauss(next)).collect(),
+                _ => {
+                    let c = &centers[(next() % 64) as usize];
+                    c.iter().map(|m| m + 0.6 * gauss(next)).collect()
+                }
+            };
+            let n = v.iter().map(|a| a * a).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|a| *a /= n);
+            v
+        };
+        let mut g = Graph::new(Params::from_env().unwrap());
+        let all: Vec<Vec<f32>> = (0..rows).map(|_| make(&mut next)).collect();
+        let t = std::time::Instant::now();
+        for (i, v) in all.iter().enumerate() {
+            g.insert(Arc::from(i.to_le_bytes().as_slice()), vec![Vector::new(0, [0; 32], v.clone().into_boxed_slice())]);
+        }
+        eprintln!("{data} {rows}x{dims}: M={} efc={} built in {:.1}s", g.p.m, g.p.construction, t.elapsed().as_secs_f64());
+        let queries: Vec<Vec<f32>> = (0..60).map(|_| make(&mut next)).collect();
+        let truth: Vec<(Vec<usize>, f32)> = queries
+            .iter()
+            .map(|q| {
+                let mut s: Vec<(f32, usize)> = all.iter().enumerate().map(|(i, v)| (dot(q, v), i)).collect();
+                s.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                (s[..10].iter().map(|x| x.1).collect(), s[9].0)
+            })
+            .collect();
+        let max = var("OLIVIADB_ANN_MAX", 4096);
+        let modes = [Breadth::Fixed(256), Breadth::Fixed(1024), Breadth::Fixed(4096), Breadth::Fixed(8192), Breadth::Adaptive { min: 128, max }];
+        for mode in modes {
+            let (mut strict, mut tie, mut times, mut visits) = (0, 0, vec![], 0usize);
+            for (q, (ids, boundary)) in queries.iter().zip(&truth) {
+                let start = std::time::Instant::now();
+                let mut n = 0;
+                let found = g
+                    .search(q, mode, 10, true, || {
+                        n += 1;
+                        Ok::<(), Infallible>(())
+                    })
+                    .unwrap()
+                    .unwrap_or_default();
+                times.push(start.elapsed());
+                visits += n;
+                let mut got: Vec<(f32, usize)> =
+                    found.iter().map(|c| (Metric::Float(q).score(c.vectors[0].metric()), usize::from_le_bytes(c.key[..8].try_into().unwrap()))).collect();
+                got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                got.truncate(10);
+                strict += got.iter().filter(|(_, i)| ids.contains(i)).count();
+                tie += got.iter().filter(|(s, _)| *s >= boundary - 1e-6).count();
+            }
+            times.sort();
+            let label = match mode {
+                Breadth::Fixed(n) => format!("ef {n}"),
+                Breadth::Adaptive { max, .. } => format!("adaptive max {max}"),
+            };
+            let d = (10 * queries.len()) as f64;
+            eprintln!(
+                "{label}: recall@10 strict {:.4} tie-aware {:.4} visits {} p50 {:.2} ms p95 {:.2} ms",
+                strict as f64 / d,
+                tie as f64 / d,
+                visits / queries.len(),
+                times[30].as_secs_f64() * 1e3,
+                times[56].as_secs_f64() * 1e3
+            );
         }
     }
 }

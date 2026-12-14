@@ -13,11 +13,12 @@ use crate::{App, Problem};
 use oliviadb_core::{Db, Txn, journal, json::Json, otx::TxPolicy, pathkey::prefix_successor, sha256::digest};
 use oliviadb_memory::crypto::{open_raw, seal_raw};
 use oliviadb_memory::text::{ApproxTokens, Embedder, HashEmbedder, TokenCounter};
+use oliviadb_observe::{Phase as SpanPhase, phase};
 use oliviadb_schema::guard::Access;
 use oliviadb_schema::ir::Schema;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrder};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +30,13 @@ const PAGES_PER_PASS: usize = 16;
 const MAX_DIMS: usize = 2048;
 const MAX_TEXT_BYTES: usize = 8192;
 const MAX_ROWS: usize = 1_000_000;
+/// A filtered search starts with this graph breadth, then widens by the share of candidates
+/// that pass the filter until it expects `FILTER_DEPTH` matches per requested neighbor.
+const FILTER_EF0: usize = 1024;
+const FILTER_DEPTH: usize = 8;
+/// A filtered search stops widening once its best results have been the same for this many
+/// rounds (each round doubles the breadth at least).
+const FILTER_STEADY: usize = 2;
 const MAX_SCAN_BYTES: u64 = 4 << 30;
 const MAX_NEIGHBORS: usize = 100;
 const MAX_BUDGET: u64 = 100_000;
@@ -332,6 +340,7 @@ impl Native {
     pub(super) fn maintain_vectors(&self) -> Result<usize, Problem> {
         self.local_only("vector index maintenance")?;
         let Ok(_one) = self.vectors.worker.try_lock() else { return Ok(0) };
+        let _phase = phase(SpanPhase::VectorIndex);
         let mut n = 0;
         let removed = self.mem.state.native_read(|db, at| -> Result<_, Problem> {
             let mut keys = cursor(db, at, MARK, b"")?;
@@ -452,7 +461,10 @@ fn embed(ix: &Index, page: Vec<Source>) -> Result<Ops, Problem> {
     let docs: Vec<_> = page.iter().flat_map(|r| r.texts.iter().filter_map(Option::as_deref)).collect();
     let mut vectors = Vec::with_capacity(docs.len());
     for batch in docs.chunks(64) {
-        let output = ix.model.try_embed_batch(batch).map_err(|_| unavailable("vector index embedder failed"))?;
+        let output = {
+            let _phase = phase(SpanPhase::Embed);
+            ix.model.try_embed_batch(batch).map_err(|_| unavailable("vector index embedder failed"))?
+        };
         if output.len() != batch.len() {
             return Err(unavailable("vector index embedder returned the wrong batch size"));
         }
@@ -564,6 +576,7 @@ impl<'a> Query<'a> {
     fn vector(&self, model: &dyn Embedder) -> Result<Vec<f32>, Problem> {
         let dims = model.dims();
         let mut v = if let Some(text) = self.text {
+            let _phase = phase(SpanPhase::Embed);
             model.try_embed_query(text).map_err(|_| unavailable("vector search embedder failed"))?
         } else {
             let raw = self.raw_vector.unwrap();
@@ -730,7 +743,7 @@ impl Native {
         if let Some(filters) = q.filters {
             for (name, value) in filters {
                 if ix.fields.contains(name) || ty.node.field(name).is_none() {
-                    return Err(inv(format!("filter {name}: expected a non-indexed value field of {}", ty.tpath)));
+                    return Err(inv(format!("filter {name}: expected a non-indexed value field of {}", ty.tpath)).with("field", name.clone()));
                 }
                 if matches!(value, Json::Obj(_) | Json::Arr(_) | Json::Null) {
                     return Err(inv(format!("filter {name}: expected a scalar value")));
@@ -784,16 +797,17 @@ impl Native {
         let mut after = Vec::new();
         let masked: Vec<_> = ix.fields.iter().map(|f| Self::mask_of(&view, agg, ty, f).is_some()).collect();
         let ann_decision = ann_admission(&view, agg, ix, &masked, &q);
-        let mut candidates = if let Some(ann) = &ix.ann
-            && ann_decision.is_some()
-        {
-            ann.candidates(&checkpoint, tenant, &query, (q.ef_search, take, q.filters.is_some_and(|f| !f.is_empty())), || {
-                sql.map_or(Ok(()), |b| b.charge(false).map_err(sql_problem))
-            })?
-            .map(Vec::into_iter)
-        } else {
-            None
+        let filtered = q.filters.is_some_and(|f| !f.is_empty());
+        let mut ef_used = q.ef_search.or(filtered.then_some(FILTER_EF0));
+        let ann_search = |ef: Option<usize>| {
+            let Some(ann) = &ix.ann else { return Ok(None) };
+            ann.candidates(&checkpoint, tenant, &query, (ef, take, filtered), || sql.map_or(Ok(()), |b| b.charge(false).map_err(sql_problem)))
         };
+        let mut candidates = if ann_decision.is_some() { ann_search(ef_used)?.map(Vec::into_iter) } else { None };
+        // Rows the graph search already put through the filter and the tree: a wider search skips them.
+        let (mut seen, mut examined, mut passed, mut complete) = (HashSet::<Vec<u8>>::new(), 0usize, 0usize, true);
+        let (mut prior, mut steady) = (Vec::<Vec<u8>>::new(), 0usize);
+        let widest = ix.ann.as_ref().map_or(0, |a| a.widest());
         // One MVCC version throughout. Copy small pages out of the tree and score them
         // without the tree's lock; indexing and writes can commit during the scan.
         loop {
@@ -828,6 +842,9 @@ impl Native {
                 }
                 after.clear();
                 after.extend_from_slice(&key);
+                if candidates.is_some() {
+                    seen.insert(key.clone());
+                }
                 let k = &key[search_prefix.len()..];
                 let relative = k.strip_prefix(&*ns).ok_or_else(|| internal("vector node namespace"))?;
                 let (exact_steps, decision);
@@ -892,6 +909,7 @@ impl Native {
                             }
                             Ok(Some(fields))
                         })?;
+                        examined += 1;
                         if let Some(fields) = fields
                             && q.filters.is_none_or(|o| {
                                 o.iter().all(|(f, x)| {
@@ -899,6 +917,7 @@ impl Native {
                                 })
                             })
                         {
+                            passed += 1;
                             let matched = scores.iter().filter_map(|(i, hash, score)| {
                                 let text = field(&fields, &ix.fields[*i]).and_then(Json::as_str).and_then(doc_text)?;
                                 (*hash == digest(text.as_bytes())).then_some((*score, text))
@@ -915,14 +934,51 @@ impl Native {
                 }
             }
             if !more {
-                if candidates.is_some() && best.len() < take {
-                    // Selective filters, staleness and multiple matching fields can
-                    // all reduce the number of usable graph candidates.
-                    candidates = None;
-                    best.clear();
-                    after.clear();
-                    (rows, bytes) = (0, 0);
-                    continue;
+                if candidates.is_some() {
+                    // Selective filters, staleness and multiple matching fields can all reduce
+                    // the number of usable graph candidates. Widen the graph search by the share
+                    // that qualified, before any scan: an explicit ef_search is the caller's choice.
+                    let share = if examined == 0 { 1.0 } else { passed as f64 / examined as f64 };
+                    let expected = (seen.len() as f64 * share) as usize;
+                    let mut top: Vec<Vec<u8>> = best.iter().map(|h| h.key.clone()).collect();
+                    top.sort_unstable();
+                    steady = if top == prior { steady + 1 } else { 0 };
+                    prior = top;
+                    // Short: too few matches, or too few of them to trust that the graph has
+                    // surfaced the nearest ones (the best have changed within the last rounds).
+                    let short = best.len() < take || (filtered && (expected < FILTER_DEPTH * take || steady < FILTER_STEADY));
+                    let used = ef_used.unwrap_or(0);
+                    if short && q.ef_search.is_none() && used < widest.max(FILTER_EF0) {
+                        let need = (FILTER_DEPTH * take) as f64 / share.max(1e-4);
+                        let next = (need.ceil() as usize)
+                            .clamp(used.max(FILTER_EF0) * 2, widest.max(FILTER_EF0) * 2)
+                            .min(used.max(FILTER_EF0) * 16)
+                            .min(widest.max(FILTER_EF0));
+                        ef_used = Some(next);
+                        if let Some(wider) = ann_search(ef_used)? {
+                            candidates = Some(
+                                wider
+                                    .into_iter()
+                                    .filter(|c| !seen.contains(&[search_prefix.as_slice(), c.key.as_ref()].concat()))
+                                    .collect::<Vec<_>>()
+                                    .into_iter(),
+                            );
+                            continue;
+                        }
+                        candidates = None;
+                    } else if best.len() < take {
+                        if ix.ann.as_ref().is_some_and(|a| !a.scan_is_cheap(tenant)) {
+                            complete = false;
+                        } else {
+                            candidates = None;
+                        }
+                    }
+                    if candidates.is_none() {
+                        best.clear();
+                        after.clear();
+                        (rows, bytes) = (0, 0);
+                        continue;
+                    }
                 }
                 break;
             }
@@ -933,7 +989,10 @@ impl Native {
             && !hits.is_empty()
         {
             let texts: Vec<_> = hits.iter().map(|h| h.passage.as_str()).collect();
-            let scores = model.try_score(text, &texts).map_err(|_| unavailable("vector search reranker failed"))?;
+            let scores = {
+                let _phase = phase(SpanPhase::Rerank);
+                model.try_score(text, &texts).map_err(|_| unavailable("vector search reranker failed"))?
+            };
             if scores.len() != hits.len() || scores.iter().any(|x| !x.is_finite()) {
                 return Err(unavailable("vector search reranker returned invalid scores"));
             }
@@ -967,7 +1026,11 @@ impl Native {
                 used += cost;
                 results.push(node);
             }
-            Ok(json!({"results": results, "version": big(version), "applied_through": big(mark), "tokens": used, "search_method": search_method}))
+            let mut reply = json!({"results": results, "version": big(version), "applied_through": big(mark), "tokens": used, "search_method": search_method});
+            if !complete {
+                reply["complete"] = json!(false);
+            }
+            Ok(reply)
         })
     }
 }

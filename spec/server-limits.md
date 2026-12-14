@@ -130,6 +130,27 @@ they were (the server says so on standard error), so a half-written file does no
 callers out. Keys given inline in the configuration (`jwt.jwks`) are fixed until restart. The
 accepted algorithms are a fixed allow list either way.
 
+When the configuration names the issuer's key set by URL instead (`jwt.jwks_url`; not both with
+`jwks_file`), the server fetches it (RFC 7517) in the background:
+
+* **Where from.** `https://`; `http://` only to a loopback address. No redirect is followed, no
+  user or password in the URL. The answer must be status 200 with a JSON object whose `keys`
+  array is not empty; anything else is a failed fetch. At most 1 MiB is read. `jwks_ca_file`
+  adds trusted certificate authorities to the system's.
+* **When again.** After the freshness the answer states (`Cache-Control: max-age`, less `Age`,
+  RFC 9111; `no-store` and `no-cache` state none), or after `jwks_refresh_s` (default 3600) when
+  it states none, kept within `jwks_min_refresh_s` (default 30) and `jwks_max_refresh_s`
+  (default 86400). A failed fetch is retried after `jwks_min_refresh_s`, doubling up to
+  `jwks_refresh_s`.
+* **Rotation.** A token whose `kid` the set does not hold makes the server fetch again at once,
+  at most once per `jwks_min_refresh_s`, so a stream of tokens with made-up `kid` values cannot
+  make it fetch in a loop. That token is refused (401); a token with the new `kid` is checked
+  against the new set once it has been fetched. A configuration reload fetches again at once.
+* **Failure.** A failed fetch leaves the last good set in use, for at most `jwks_max_stale_s`
+  (default 86400) after the fetch that produced it. After that, and before the first good
+  fetch, every token is refused (401) until a fetch succeeds: the server fails closed. The
+  failures are in the metrics (section 10).
+
 ## 6. Metrics
 
 `GET /metrics` (Prometheus text format, version 0.0.4) is an operator's report, like
@@ -189,7 +210,7 @@ then send nothing, or send slowly, cannot hold the server's connections and task
 | Open connections of the listener | 1024 (`max_connections`) | 1024 (`max_connections`) |
 | Open connections from one client address | 256 (`max_connections_per_address`, 0: none) | 256 (`max_connections_per_address`, 0: none) |
 | From the accepted connection to the end of the TLS handshake | 10 s (`handshake_timeout_ms`) | within `handshake_timeout_ms` (10 s), which also covers HELLO through AUTH_OK |
-| A request's head (HTTP/1.1 request line and headers), from its first byte | 10 s (`header_timeout_ms`) | not applicable |
+| An HTTP/1 request head or a partial native frame | 10 s (`header_timeout_ms`), including the wait for the next head on a keep-alive connection | 10 s (`handshake_timeout_ms`), from the first byte |
 | A request's whole body, from the end of its head | 60 s (`body_timeout_ms`) | not applicable (frames) |
 | No request in flight | 60 s (`idle_timeout_ms`) | 300 s with no frame either way (`idle_timeout_ms`) |
 
@@ -205,7 +226,8 @@ configuration error and the server does not start, naming the key.
 * **Handshake.** A connection that has not finished the TLS handshake within
   `handshake_timeout_ms` of being accepted is closed without an answer.
 * **Request head.** An HTTP/1.1 request whose head has not been received whole within
-  `header_timeout_ms` of its first byte is not served and the connection is closed.
+  `header_timeout_ms` of waiting for an HTTP/1 request head is not served and the
+  connection is closed. This can close a quiet HTTP/1 connection before `idle_timeout_ms`.
 * **Body.** A body not received whole within `body_timeout_ms` is answered **408** (problem
   type `request-timeout`, `retryable` true); the `detail` names the setting. Nothing of the
   request is carried out.
@@ -217,10 +239,10 @@ configuration error and the server does not start, naming the key.
 * **One client address** is the peer's IP address as the listener sees it. Behind a reverse
   proxy or a load balancer every client has the proxy's address: raise
   `max_connections_per_address` there, or set it to 0 and let the proxy limit clients.
-### Request rates and the blocking pool (HTTP)
+### HTTP request rates and the shared blocking pool
 
-Past the connection limits, the HTTP listener bounds how many requests a client may send
-and how many it works on at once:
+Past the connection limits, the HTTP listener bounds how many requests a client may send.
+HTTP and the native REQUEST opcode share one limit on blocking work:
 
 | Limit | Default (`http_limits`) |
 |---|---|
@@ -241,7 +263,9 @@ and how many it works on at once:
 * At most 65 536 buckets are kept for each kind; past that, buckets that are full again (a
   client quiet long enough) are forgotten first.
 * A request that finds no place within `blocking_wait_ms` is answered **503** (problem type
-  `busy`, `retryable` true, `Retry-After: 1`) and is not carried out.
+  `busy`, `retryable` true) and is not carried out. HTTP adds `Retry-After: 1`. Native
+  change streams take a place for each poll, not for the lifetime of the stream. Native
+  reads that can complete on the receiving task need no blocking place.
 * Behind a reverse proxy every client has the proxy's address: raise or switch off the
   address's rate there and let the proxy limit clients.
 
@@ -305,11 +329,39 @@ identity:
 | `id` | a string, unique among the keys | names the key in the audit log (`"key"` of each request's line) instead of the key itself |
 | `expires` | an RFC 3339 timestamp (`2026-12-31T00:00:00Z`) | from that instant the key is refused with **401** (`API key <id> expired`) over every listener, without a restart |
 
+* **Audit line of a request.** Besides `ts_ms`, `tenant`, `principal`, `user`, `auth`, `key`,
+  `method`, `path`, `status` and `traceparent`, every line of the audit log has `protocol`:
+  `http`, `mcp`, `native`, `resp`, `dli` or `sql`. An `mcp` line has an `mcp` array with, per
+  JSON-RPC message, the `rpc` method, the `tool` of a `tools/call` and the arguments that name
+  data (`path`, `paths`, `index`, `namespace`, `namespace_prefix`, `aggregate`); values are
+  never logged. A `sql` line is a login (`method` `SQL LOGIN`, `sqlstate` `28P01` and status 401
+  when it failed, with `peer`) or a statement (`method` `SQL <verb>`, `tables`, `sqlstate` `ok`
+  or the error's, `sql_user`); the statement text and its parameters are not logged. A request
+  refused with 401 for its key carries `key`: the `id` of an expired key of this server, or
+  `sha256:` and 8 hex digits of the hash of an unknown key, never the key itself.
 * Two entries with one `id`, or an `expires` that is not a timestamp, are a configuration error:
   the server does not start and names the key.
 * A rotation with an overlap is two entries of one identity, the old one with `expires`.
+* **Reload without a restart.** `SIGHUP`, and `POST /v1/admin/reload` (admin profile; answers
+  `{"api_keys": N, "added": [...], "removed": [...]}`), read `api_keys` of the configuration
+  file again. The file is read and checked first: when it does not load, the keys stay as they
+  were (the route answers **422**, a `SIGHUP` is logged as refused). A key removed is refused
+  from the next request on over HTTP; a session already authenticated on the native, Redis or
+  SQL listener keeps its identity until it closes. Everything else in the file is read at
+  start only. Each reload writes one audit line: `protocol` `admin`, `method` `RELOAD`,
+  `path` `api_keys`, `status` 200 (or 422), `key` the id of the key that asked (none for
+  `SIGHUP`), `source`, and `added` and `removed` as key ids (a key without an `id` is named
+  `sha256:` and the first 8 hex digits of its stored digest). Keys are never written.
+* **Metrics.** `oliviadb_api_keys` (keys in force), `oliviadb_api_key_expires_in_seconds{key}`
+  (per key with an `expires`; negative once expired: alert on a value below the rotation lead
+  time), `oliviadb_api_key_reloads_total{result="ok|refused"}`. With `jwks_url`:
+  `oliviadb_jwks_fetches_total{result="ok|failed"}`, `oliviadb_jwks_keys`,
+  `oliviadb_jwks_age_seconds` (since the last good fetch; -1 before the first) and
+  `oliviadb_jwks_expired` (1 while tokens are refused for want of a set). The server also
+  warns on standard error at start and at each reload of keys that expire within 14 days.
 * The configuration holds the SHA-256 of each key, which is a lookup, not a password hash: keys
-  are meant to be random (at least 128 bits, for example `openssl rand -hex 24`).
+  are meant to be random (at least 128 bits, for example `openssl rand -hex 24`). A key is
+  compared by digest, without stopping at the first difference.
 
 ## 11. Models behind a network service
 
@@ -320,13 +372,22 @@ rerank API). The server's client of each:
 | Key | Default | Range | Effect |
 |---|---|---|---|
 | `timeout_ms` | 10 000 | 100 to 600 000 | connecting, sending and reading one request together; also the longest wait for a free connection |
-| `retries` | 2 | 0 to 10 | further tries after a refused connection, a timeout, `429`, `500`, `502`, `503` or `504`; none after any other answer |
+| `budget_ms` | 20 000 | 1 000 to 600 000 | the most one request takes in all, its tries and the waits between them included; a wait that would run past it is not started and the request fails as unavailable (retryable) naming the budget. The default is below the 30 s that most HTTP clients of agent frameworks allow |
+| `retries` | 2 | 0 to 10 | further tries after a refused connection, a timeout, `408`, `429`, `500`, `502`, `503` or `504`; none after any other answer |
 | `batch` | 64 texts (embedder), 100 passages (reranker) | 1 to 2048 | texts or passages of one request |
 | `concurrency` | 4 | 1 to 256 | requests to the service at a time, per model |
 | `dims` | required (embedder) | 1 to 16 384 | components of every vector; an answer with another number is a failure |
 
 * The tries wait 250 ms, 500 ms, 1 s, 2 s, 4 s (at most 4 s, plus up to a quarter at random),
   or the answer's `Retry-After` in seconds, at most 10 s.
+* An answer that retrying will not change (a `4xx` other than `408` and `429`, an answer that is not
+  the API's JSON, another number of dimensions than `dims`) fails the memory call as **502**
+  `model-refused` with `"retryable": false` and a text for the operator; a service that does
+  not answer, is slow or answers `408`, `429` or `5xx` fails it as `503` retryable.
+* Per model the server counts requests, failures, failures since the last success and the last
+  error (`GET /v1/admin/stats`, `models.embedder` and `models.reranker`); `/healthz` and
+  `/readyz` stay `200` and add `models_failing` (the model, its id, `consecutive_failures`, the
+  last error) while a model's last 3 or more requests failed.
 * An answer's head is at most 64 KiB and its body at most 256 MiB; more is a failure.
 * The key comes from the environment variable `api_key_env` names, read at start, and is sent
   as `Authorization: Bearer`. It is never written to the log or to an error, and an answer

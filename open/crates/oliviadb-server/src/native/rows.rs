@@ -244,7 +244,12 @@ impl<'a> RowsOut<'a> {
         let mut masks = vec![];
         let mut vis: HashMap<u32, u8> = HashMap::new();
         for f in fields.iter().chain(cases.iter().flat_map(|c| c.fields.iter())) {
-            let at = if f.tail { FieldAt::Tail(f.offset) } else { FieldAt::Fixed { offset: f.offset, length: f.length, scale: f.scale, ty: f.ty.clone() } };
+            let presence = f.presence.map(|(i, b)| (i, 1u8 << b));
+            let at = if f.tail {
+                FieldAt::Tail(f.offset, presence)
+            } else {
+                FieldAt::Fixed { offset: f.offset, length: f.length, scale: f.scale, ty: f.ty.clone(), presence }
+            };
             if !shown(&f.name) {
                 zero.push(at);
                 vis.insert(f.number, 0);
@@ -269,7 +274,7 @@ impl<'a> RowsOut<'a> {
                     if !shown(&f.name) {
                         (f.clone(), 0, vec![])
                     } else if let Some(h) = Native::mask_of(v, agg, t, &f.name) {
-                        let x = oliviadb_schema::codec::default_value(&f.ty);
+                        let x = if f.presence.is_some() { Json::Null } else { oliviadb_schema::codec::default_value(&f.ty) };
                         (f.clone(), 2, oliviadb_memory::policy::mask_value(&h, &text_of(&x), &v.tkey).into_bytes())
                     } else {
                         (f.clone(), 1, t.codec.default_bytes(f.number).unwrap_or_default())
@@ -416,6 +421,21 @@ impl<'a> RowsOut<'a> {
             &stored[hl..]
         };
         let p = &self.plans[pi];
+        // A version written while a field was optional, which is required now with a
+        // `backfill`: the node goes out with the value in its slot and the presence bit set.
+        let cur = &agg.types[ty].codec;
+        let filled;
+        let data = if cur.id != p.codec.id && cur.backfills_over(&p.codec) {
+            match p.codec.backfill_bytes(cur, data).map_err(internal)? {
+                Some(d) => {
+                    filled = d;
+                    &filled[..]
+                }
+                None => data,
+            }
+        } else {
+            data
+        };
         let at = self.body.len();
         put_varint(&mut self.body, p.id);
         put_varint(&mut self.body, depth as u64);
@@ -525,9 +545,13 @@ pub(crate) fn redact(c: &Codec, data: &[u8], zero: &[FieldAt]) -> Result<Vec<u8>
         if let FieldAt::Fixed { offset, length, .. } = z {
             out[*offset..*offset + *length].fill(0);
         }
+        // The presence bit of a hidden or masked optional field would tell whether it has a value.
+        if let Some((i, m)) = z.presence() {
+            out[i] &= !m;
+        }
     }
     for (i, t) in tails.iter().enumerate() {
-        let gone = zero.iter().any(|z| matches!(z, FieldAt::Tail(j) if *j == i));
+        let gone = zero.iter().any(|z| matches!(z, FieldAt::Tail(j, _) if *j == i));
         let t: &[u8] = if gone { &[] } else { t };
         oliviadb_core::codec::put_varint(&mut out, t.len() as u64);
         out.extend_from_slice(t);
@@ -607,6 +631,18 @@ fn describe(
     for &ch in &t.children {
         b.extend_from_slice(&agg.core.types[ch].code.to_be_bytes());
         put_lp(&mut b, agg.types[ch].name.as_bytes());
+    }
+    // The optional fields of the writer's layout (spec/native-protocol.md 5, `presence`); left
+    // out when there are none, so that a descriptor of a layout without them is what it was.
+    let optional: Vec<&Placed> = fields.iter().filter(|f| f.presence.is_some()).collect();
+    if !optional.is_empty() {
+        put_varint(&mut b, optional.len() as u64);
+        for f in optional {
+            let (byte, bit) = f.presence.unwrap_or_default();
+            put_varint(&mut b, f.number as u64);
+            put_varint(&mut b, byte as u64);
+            b.push(bit);
+        }
     }
     b
 }
@@ -698,6 +734,7 @@ impl Native {
                 };
                 if top.cur.is_none_or(|x| x.0 != c.ty) {
                     top.cur = Some((c.ty, 0));
+                    top.last = None;
                 }
                 let read = &mut top.cur.as_mut().unwrap().1;
                 if each.is_some_and(|e| *read >= e) {
@@ -710,14 +747,18 @@ impl Native {
                     continue;
                 }
                 if *budget == 0 {
-                    return Err(inv(format!("the tree has more than {MAX_TREE} nodes: list its children instead")));
+                    // The tree has used its nodes: cut after the last child shown (an empty
+                    // `next` when it showed none: list it from its start).
+                    let n = top.last.take().unwrap_or_default();
+                    out.cut(format!("{}/{}", agg.path_text(steps), agg.types[c.ty].name), n);
+                    let p = k[..type_end].to_vec();
+                    seek_past(&mut it, &p)?;
+                    continue;
                 }
                 *budget -= 1;
                 *read += 1;
                 let s = agg.child_step(body, at, Some(ptype))?;
-                if each == Some(*read) {
-                    top.last = Some(agg.seg_text(&s));
-                }
+                top.last = Some(agg.seg_text(&s));
                 let pi = stack.len() - 1;
                 let cd = &stack[pi].lists[li].1;
                 let depth = steps.len() + 1 - depth0;
@@ -771,6 +812,8 @@ pub mod decode {
         pub length: usize,
         pub scale: u32,
         pub shown: u8,
+        /// An optional field: the byte of the presence bytes and the bit in it (section 5).
+        pub presence: Option<(usize, u8)>,
     }
 
     #[derive(Clone)]
@@ -803,6 +846,7 @@ pub mod decode {
             length: r.varint().unwrap() as usize,
             scale: r.u8().unwrap() as u32,
             shown: r.u8().unwrap(),
+            presence: None,
         }
     }
 
@@ -827,7 +871,7 @@ pub mod decode {
             })
             .collect();
         let fixed = r.varint().unwrap() as usize;
-        let fields = (0..r.varint().unwrap()).map(|_| field(&mut r)).collect();
+        let mut fields: Vec<F> = (0..r.varint().unwrap()).map(|_| field(&mut r)).collect();
         let cases = (0..r.varint().unwrap())
             .map(|_| {
                 let d = r.varint().unwrap() as u32;
@@ -838,6 +882,13 @@ pub mod decode {
             .collect();
         let defaults = (0..r.varint().unwrap()).map(|_| (field(&mut r), r.lp().unwrap().to_vec())).collect();
         let children = (0..r.varint().unwrap()).map(|_| (r.u16().unwrap(), r.str().unwrap().to_string())).collect();
+        // The optional trailing `presence` section.
+        if !r.at_end() {
+            for _ in 0..r.varint().unwrap() {
+                let (number, byte, bit) = (r.varint().unwrap() as u32, r.varint().unwrap() as usize, r.u8().unwrap());
+                fields.iter_mut().find(|f| f.number == number).expect("a presence entry of a field").presence = Some((byte, bit));
+            }
+        }
         r.end().unwrap();
         (id, D { layout: format!("sha256:{h}"), tpath, bucket, ordinal, key, fixed, fields, cases, defaults, children })
     }
@@ -873,6 +924,9 @@ pub mod decode {
 
     /// The JSON value of a field from a node's data.
     fn value(f: &F, data: &[u8], tails: &[&[u8]]) -> Value {
+        if f.presence.is_some_and(|(i, b)| data[i] >> b & 1 == 0) {
+            return Value::Null;
+        }
         if f.tail {
             return json!(std::str::from_utf8(tails[f.offset]).unwrap());
         }
@@ -922,6 +976,12 @@ pub mod decode {
         // value (fixed strings travel trimmed, section 6.3).
         for f in d.fields.iter().filter(|f| !f.tail && f.shown != 1) {
             assert!(data[f.offset..f.offset + f.length].iter().all(|&b| b == 0), "field {} restored with its bytes", f.name);
+        }
+        // And so is its presence bit (section 7): it would tell whether the field has a value.
+        for f in d.fields.iter().filter(|f| f.shown != 1) {
+            if let Some((i, b)) = f.presence {
+                assert_eq!(data[i] >> b & 1, 0, "field {}: the presence bit of a hidden or masked field is clear", f.name);
+            }
         }
         let nf = r.u8().unwrap();
         let lists = (nf & 1 != 0).then(|| (0..r.varint().unwrap()).map(|_| d.children[&r.u16().unwrap()].clone()).collect::<Vec<_>>());
@@ -1190,7 +1250,14 @@ pub mod decode {
         for (f, bytes) in d.defaults.iter().filter(|_| defaults) {
             match f.shown {
                 1 => {
-                    let v = if f.tail { json!("") } else { sv(decode_value(&f.ty, f.scale, bytes).unwrap()) };
+                    // An empty default of a shown field: it is optional and absent (section 5).
+                    let v = if bytes.is_empty() {
+                        Value::Null
+                    } else if f.tail {
+                        json!("")
+                    } else {
+                        sv(decode_value(&f.ty, f.scale, bytes).unwrap())
+                    };
                     fields.insert(f.name.clone(), v);
                 }
                 2 => {
@@ -1493,6 +1560,7 @@ profile paths for service "paths" {
             length,
             scale: 0,
             shown,
+            presence: None,
         };
         let d = D {
             layout: String::new(),

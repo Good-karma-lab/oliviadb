@@ -144,6 +144,11 @@ pub struct Segment {
     /// statement's); `*` is logging only (System Utilities, SC19-4228-02, DBD statement,
     /// EXIT=, p.42).
     pub exits: Vec<String>,
+    /// The data set group the segment type is stored in: 0 is the primary group, where a
+    /// database record is stored clustered; a type of group g > 0 is stored apart from its
+    /// parent and dependents (see `docs/storage-layout.md`). From the DATASET statement that
+    /// precedes the SEGM statement (System Utilities, SC19-3662-04, "DATASET statements").
+    pub group: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +265,10 @@ pub struct Dbd {
     /// HALDB: the partition selection exit named on the DBD statement (PSNAME=), used
     /// when the partition definitions name neither HIKEY nor PARTSEL.
     pub psname: Option<String>,
+    /// The data set groups: the DD1= name (or the label) of each DATASET statement that
+    /// opened one, the primary group first. One entry for a database without secondary
+    /// groups.
+    pub groups: Vec<String>,
     /// The source text the definition was imported from (kept for the catalog hash).
     pub source_hash: u64,
 }
@@ -314,6 +323,10 @@ impl Dbd {
         let mut dbd: Option<Dbd> = None;
         // EXIT= of the DBD statement: the Data Capture exits of segments without their own.
         let mut dbd_exits: Vec<String> = vec![];
+        // The data set group the SEGM statements that follow belong to, and the labels of
+        // DATASET statements (a labelled DATASET without operands names an earlier group).
+        let mut cur_group = 0usize;
+        let mut labels: Vec<(String, usize)> = vec![];
         for s in &st {
             match s.op.as_str() {
                 "DBD" => {
@@ -338,6 +351,7 @@ impl Dbd {
                         recfm: None,
                         msdb: None,
                         psname,
+                        groups: vec![],
                         source_hash: fnv(src),
                     });
                 }
@@ -416,6 +430,9 @@ impl Dbd {
                             }
                         }
                     }
+                    if s.get("DSGROUP").is_some() {
+                        return Err(e(s, "SEGM DSGROUP= (HALDB data set groups) is not supported; HDAM and HIDAM use DATASET statements".into()));
+                    }
                     d.segments.push(Segment {
                         name,
                         parent,
@@ -432,6 +449,7 @@ impl Dbd {
                         ssptr: s.word("SSPTR").and_then(|n| n.parse().ok()).unwrap_or(0),
                         comprtn: s.get("COMPRTN").and_then(|v| v.item_word(0)).map(|w| w.to_ascii_uppercase()),
                         exits: s.get("EXIT").map(exit_names).unwrap_or_else(|| dbd_exits.clone()),
+                        group: cur_group,
                         lparent,
                         lrules,
                         source,
@@ -511,6 +529,43 @@ impl Dbd {
                 }
                 "DATASET" => {
                     let d = dbd.as_mut().ok_or_else(|| e(s, "DATASET before DBD".into()))?;
+                    // Data set groups (System Utilities, SC19-3662-04, "DATASET statements" and
+                    // "Rules for dividing a database into multiple data set groups", PDF p.50-52):
+                    // the first DATASET defines the primary group, each later one with operands a
+                    // secondary group (HDAM and HIDAM: at most 10 in all); a label shared by
+                    // DATASET statements puts the segments after them in the group of the first
+                    // one, which alone has operands. The page does not say what a labelled
+                    // statement without operands that names no earlier label does: refused here.
+                    let label = s.label.as_ref().map(|l| l.to_ascii_uppercase());
+                    let known = label.as_ref().and_then(|l| labels.iter().find(|(n, _)| n == l)).map(|(_, g)| *g);
+                    if s.operands.is_empty() {
+                        match known {
+                            Some(g) => cur_group = g,
+                            None => return Err(e(s, "DATASET without operands must carry the label of an earlier DATASET statement".into())),
+                        }
+                    } else {
+                        if known.is_some() {
+                            return Err(e(s, "a label used on a DATASET statement with operands cannot be used on another one with operands".into()));
+                        }
+                        if d.groups.is_empty() {
+                            cur_group = 0;
+                        } else {
+                            if !matches!(d.access, Access::Hdam | Access::Hidam) {
+                                return Err(e(
+                                    s,
+                                    format!("a second DATASET statement (data set group) is only allowed for HDAM and HIDAM, not {:?}", d.access),
+                                ));
+                            }
+                            if d.groups.len() >= 10 {
+                                return Err(e(s, "an HDAM or HIDAM database has at most 10 data set groups".into()));
+                            }
+                            cur_group = d.groups.len();
+                        }
+                        d.groups.push(s.word("DD1").map(String::from).or_else(|| label.clone()).unwrap_or_else(|| format!("GROUP{}", cur_group + 1)));
+                        if let Some(l) = label {
+                            labels.push((l, cur_group));
+                        }
+                    }
                     if d.dd1.is_none() {
                         d.dd1 = s.word("DD1").map(String::from);
                         d.dd2 = s.word("DD2").map(String::from);
@@ -535,6 +590,25 @@ impl Dbd {
         }
         let d = dbd.ok_or_else(|| GenError { what: what.into(), line: 0, msg: "no DBD statement".into() })?;
         Ok(d)
+    }
+
+    /// Test switch `OLIVIADB_DLI_FORCE_GROUPS=1`: every HDAM or HIDAM database without
+    /// data set groups of its own gets each dependent segment type spread over nine secondary
+    /// groups, so that the DL/I test suites run on the grouped layout. Not a feature of the
+    /// product: a database created under it cannot be opened without it.
+    pub fn force_groups(mut self) -> Dbd {
+        if std::env::var("OLIVIADB_DLI_FORCE_GROUPS").is_ok_and(|v| v == "1")
+            && matches!(self.access, Access::Hdam | Access::Hidam)
+            && self.groups.len() <= 1
+            && self.segments.len() > 1
+        {
+            for (i, sg) in self.segments.iter_mut().enumerate().skip(1) {
+                sg.group = 1 + (i - 1) % 9;
+            }
+            let top = self.segments.iter().map(|s| s.group).max().unwrap_or(0);
+            self.groups = (0..=top).map(|g| format!("FORCED{}", g + 1)).collect();
+        }
+        self
     }
 
     pub fn segment(&self, name: &str) -> Option<usize> {

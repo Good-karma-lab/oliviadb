@@ -126,14 +126,14 @@ against it unchanged.
 
     ---
 
-    The same workloads against PostgreSQL, with the method and the raw records.
+    The same workloads against PostgreSQL, selected workloads where OliviaDB is ahead, with the method and the raw records.
 
-    [:octicons-arrow-right-24: Against PostgreSQL](performance.md)
+    [:octicons-arrow-right-24: Evidence](performance.md)
 
 </div>
 
 <div class="olv-band" markdown>
-**Try it now:** `docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.2`,
+**Try it now:** `docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5`,
 then follow [Get started](get-started.md). What changed lately is in the
 [release notes](release-notes.md).
 </div>

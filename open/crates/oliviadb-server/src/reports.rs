@@ -45,8 +45,24 @@ pub fn storage_report(mem: &Memory, name: &str) -> Option<Value> {
                 stores.push(json!({"path": t, "tables": c.tables, "blocks": c.blocks, "entries": c.entries + c.memtable_entries,
                                    "memtable_entries": c.memtable_entries, "last_version": c.last_ts.to_string()}));
             }
-            let clean = findings.is_empty();
-            Some(json!({"version": checks[0].1.last_ts.to_string(), "result": if clean { "clean" } else { "error" }, "exit_code": if clean { 0 } else { 2 },
+            // A write freeze is a warning, as in the DL/I layer's report (code `frozen`): the data
+            // is intact but the node refuses writes until the cause is fixed and it is restarted.
+            let mut frozen = false;
+            if let Some(why) = mem.frozen() {
+                frozen = true;
+                findings.push(
+                    json!({"severity": "warning", "code": "frozen", "store": null, "database": null, "key": null, "message": format!("writes frozen: {why}")}),
+                );
+            }
+            let clean = !findings.iter().any(|f| f["severity"] == "error");
+            let result = if !clean {
+                "error"
+            } else if frozen {
+                "warning"
+            } else {
+                "clean"
+            };
+            Some(json!({"version": checks[0].1.last_ts.to_string(), "result": result, "exit_code": if !clean { 2 } else if frozen { 1 } else { 0 },
                         "stores": stores, "databases": [], "findings": findings, "suppressed": 0}))
         }
         "stats" => {
@@ -60,9 +76,14 @@ pub fn storage_report(mem: &Memory, name: &str) -> Option<Value> {
                        "bytes_logged": s.bytes_logged, "bytes_flushed": s.bytes_flushed, "bytes_compacted": s.bytes_compacted,
                        "block_cache": {"hits": hits, "misses": misses}})
             });
+            let txs = mem.state.tx_stats();
             let sum = |k: &str| trees.iter().map(|t| t["block_cache"][k].as_u64().unwrap_or(0)).sum::<u64>();
             Some(json!({"version": trees[0]["last_version"].clone(), "frozen": trees.iter().any(|t| !t["frozen"].is_null()),
                         "block_cache": {"hits": sum("hits"), "misses": sum("misses")}, "trees": trees,
+                        "transactions": {"transactions": txs.transactions, "attempts": txs.attempts, "pessimistic_attempts": txs.pessimistic_attempts, "failed": txs.failed},
+                        "models": mem.model_health().into_iter().map(|(role, h)| (role.to_string(), json!({
+                            "id": h.model, "calls": h.calls, "failures": h.failures, "consecutive_failures": h.consecutive_failures,
+                            "last_error": h.last_error, "last_error_at_ms": h.last_error_at_ms, "last_ok_at_ms": h.last_ok_at_ms}))).collect::<serde_json::Map<_, _>>(),
                         "memory": {"index": {"budget_bytes": mem.index_budget_bytes(), "resident_bytes": mem.index_resident_bytes()}}}))
         }
         _ => None,

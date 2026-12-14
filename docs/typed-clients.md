@@ -89,7 +89,13 @@ What is generated, per node type of the profile:
 Decimals are exact (`Decimal`, `BigDecimal`, the client's `Decimal`, `decimal.Decimal`),
 timestamps and dates are the language's own (Python `datetime`, Java `Instant` and
 `LocalDate`, TypeScript `Instant` and `PlainDate` of the client). A tree read fills the child
-lists (`accounts`, `entries`) and sets `is_tree`; a node read leaves them empty.
+lists (`accounts`, `entries`) and sets `is_tree` (`isTree`); a node read leaves them empty (an empty
+list, in every language: check `is_tree` before you take an empty list for data).
+
+A masked value is shown as a string. A masked number, decimal or date (`****`) is a decode error
+naming the field in every language; a masked text field is text like any other (the answer has no
+marker for it, for example `********lace`), so no client can tell it: generate the code with the
+profile of the key that reads, and do not store a masked profile's text back.
 
 ## The program
 
@@ -161,7 +167,7 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
 
         // The unique index: the customer of an account number, or none.
         let owner = db.lookup(Index::account_by_number("TR1-EUR")).send()?;
-        assert_eq!(owner.map(|c| c.id), Some("TR1".to_string()));
+        assert_eq!(owner.and_then(|h| h.root).map(|c| c.id), Some("TR1".to_string()));
 
         // Read, change, write back on the condition that nobody wrote in between (retried if so).
         db.txn(|t| t.update_checked(Customer::key("TR1"), |c| c.email = "grace@example.com".into()))?;
@@ -226,10 +232,10 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
                 String since = http.watch(Customer.any().accounts()).send().position();
 
                 // New nodes are typed, keys included.
-                db.insert(Customer.all(), new Customer.New("TJ1", "Grace Hopper", "B1", "")).send();
+                db.insert(Customer.all(), new Customer.New("TJ1", "Grace Hopper", "B1", ""));
                 var eur = Customer.key("TJ1").account("TJ1-EUR");
                 db.insert(Customer.key("TJ1").accounts(),
-                        new Account.New("TJ1-EUR", "EUR", new BigDecimal("100.00"), AccountStatus.OPEN)).send();
+                        new Account.New("TJ1-EUR", "EUR", new BigDecimal("100.00"), AccountStatus.OPEN));
 
                 // One transaction: the entry and the balance, all or none.
                 db.txn(t -> {
@@ -244,10 +250,10 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
                 check(a.balance().equals(new BigDecimal("87.50")), "balance " + a.balance());
 
                 // Two customers in one transaction (the profile's `txn scope cross`): a transfer.
-                db.insert(Customer.all(), new Customer.New("TJ2", "Alan Turing", "B1", "")).send();
+                db.insert(Customer.all(), new Customer.New("TJ2", "Alan Turing", "B1", ""));
                 var other = Customer.key("TJ2").account("TJ2-EUR");
                 db.insert(Customer.key("TJ2").accounts(),
-                        new Account.New("TJ2-EUR", "EUR", new BigDecimal("0.00"), AccountStatus.OPEN)).send();
+                        new Account.New("TJ2-EUR", "EUR", new BigDecimal("0.00"), AccountStatus.OPEN));
                 db.txn(t -> {
                     t.update(eur, x -> x.addBalance(new BigDecimal("-7.50")));
                     t.update(other, x -> x.addBalance(new BigDecimal("7.50")));
@@ -287,7 +293,7 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
 
                 // Errors carry the server's status: inserting TJ1 again is a conflict.
                 try {
-                    db.insert(Customer.all(), new Customer.New("TJ1", "Grace Hopper", "B1", "")).send();
+                    db.insert(Customer.all(), new Customer.New("TJ1", "Grace Hopper", "B1", ""));
                     check(false, "a second TJ1");
                 } catch (OliviaDbException e) {
                     check(e.status() == 409, "status " + e.status());
@@ -373,7 +379,7 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
 
       // The unique index: the customer of an account number, or undefined.
       const owner = await db.lookup(Index.accountByNumber("TS1-EUR"));
-      if (owner?.id !== "TS1") throw new Error("owner");
+      if (owner?.root?.id !== "TS1") throw new Error("owner");
 
       // Read, change, write back on the condition that nobody wrote in between (retried if so).
       await db.txn(async (t) => {
@@ -474,7 +480,7 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
 
         # The unique index: the customer of an account number, or None.
         owner = db.lookup(Index.account_by_number("TP1-EUR"))
-        assert owner is not None and owner.id == "TP1"
+        assert owner is not None and owner.root is not None and owner.root.id == "TP1"
 
         # Read, change, write back on the condition that nobody wrote in between (retried if so).
         db.run_txn(lambda t: t.update_checked(Customer.key("TP1"), lambda x: dataclasses.replace(x, email="grace@example.com")))
@@ -511,10 +517,20 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   version), `list(collection)` (a page; `after`, `to`, `prefix`, `limit`; give a page's `next`
   back as `after` for the next one), `lookup(Index.name(parts))` (a `unique` index gives the
   record's root or none, another index a list of hits), `search` where the profile grants it.
+* **Cut trees.** A tree read stops at 1000 nodes, and `each(n)` keeps `n` children of every
+  listing; the listings either cut are named with the position to go on from. Java:
+  `Children.page(account.entries())` (a `Page` whose `next()` goes to `afterNext`). Rust:
+  `get(..).tree().send_cuts()` gives the model, the version and the `Cut`s (listing path and
+  `next`), `Raw::children_page` a listing as a `Page`; continue with
+  `list(..).after(Cursor::next(&cut.next))`. TypeScript: `db.getCuts(path, { tree: true })` and
+  `list(path, { after: { next: cut.next }, asOf: version })`. Python: `db.get_cuts(path)` and
+  `db.list(path, after=cut.next, as_of=version)`. A `next` that is the empty text is a listing the
+  limit stopped before its first child: it is listed from its start, and the clients send no
+  `after` for it.
 * **Java specifics.** The decoder reads through typed accessors: a value that is missing or of
   another type is a `DecodeException` that names the node and the field (`Account/A-1.next_seq:
   ...`), never a bare `NullPointerException`. A model read without `tree()` has an empty list for
-  each kind of children (never `null`); `isTree()` and `Children.isRead(list)` tell whether it was
+  each kind of children (never `null`); `isTree()` and `Children.isRead(list)` (or `children.isRead()`; the component is a `Children<T>`, with `next()` and `page()` too) tell whether it was
   read with its subtree, and the model's equality does not depend on it. A listing that
   `each(n)` cut is `Children.page(account.entries())`, a `Page` whose `next()` goes to
   `afterNext`. `lookup` of a `unique` index gives `Optional<LookupHit<R>>`: the path of the node the
@@ -524,14 +540,59 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   profile's `list ... limit N` is the default of that listing and `limit(n)` above it throws before
   sending. In Java every model keeps the path the answer named for it (`path()`, and `node()` for
   the typed path), so a child read in a tree can be addressed without its parent
-  (`db.delete(entry.node())`); fields are described once with typed descriptors
+  (`db.delete(entry.node())`). The path does not affect `equals` or `hashCode`. Use the
+  constructor without a path for a local value; `node()` then throws `IllegalStateException`.
+  Generated packages are JSpecify `@NullMarked` (the Java client supplies the dependency);
+  components marked `@Nullable` can be absent, such as a case field that a profile doesn't
+  always show. Check such accessors for null. A field hidden entirely by the profile has no
+  accessor. A masked value that is shown is a string. An explicitly empty reference is
+  still a `Ref` with `isNone()`, not a missing component.
+  Fields are described once with typed descriptors
   (`ModelType.of(..).field(1, "balance", FieldType.decimal(18, 2))`) and an enum's stored codes
   are in the enum (`OPEN("open", "O")`). Generated classes call `ModelType.requireRuntime` when they load: code generated by one
   release and run with a client of another interface fails there, with both releases in the
   message.
+* **Continue a cut tree listing**: a `get …/**` grant also permits listing the descendants it
+  shows, without a separate `list` grant. In Java, use `Children.page(customer.notes())` and pass
+  its cursor and version to `db.list(customer.node().notes()).afterNext(page.next()).asOf(page.version()).send()`
+  when `page.next()` is non-null and the profile grants `as_of`.
+* **Variant hierarchies in Java.** A `variant on k { .. }` field is one sealed interface of case
+  records (`Kind.Card`, `Kind.Cash`) when the profile's reads and writes show the same fields of
+  every case: the same records are read, inserted and updated. When they differ (a case has a
+  field the profile masks or leaves out of reads, or one it cannot write) the generator makes a
+  second sealed interface, `KindNew`, for what `New` and `Patch` send, and does not merge the two.
+  This is by design, not a missing feature. A read record lacks the masked or left-out fields, so
+  a single record type for both would either have components that are `null` after a read and
+  required in a write, or accept a record read from the server as an insert and fail only when
+  the server refuses it; with two interfaces the compiler refuses `Patch.setKind(readCase)`, and a
+  case of the read hierarchy cannot be written back by mistake. Convert explicitly:
+  `new KindNew.Card(..)` from the fields of the read case. Reads of either shape decode from the same stored
+  bytes; the choice of hierarchy is made per profile when the code is generated.
 * **Writes**: `insert(collection, new node)`, `update(path, patch)` (a patch sets fields and
   adds to numbers: `add` changes a value relative to the stored one, in the transaction, without
-  a read first), `delete(path)` where granted.
+  a read first), `delete(path)` where granted. In Java, name a new node's fields with
+  `Account.newNode("A-3").currency("EUR").build()` rather than positional arguments.
+  Pass the key parts in schema order and choose each variant case explicitly. Omitted
+  scalar fields get their schema type defaults (for an account, `0.00` and the first status
+  member). The builder supplies these fields in the insert; it does not depend on the
+  server accepting omitted fields. The positional `New` constructor still works.
+* **Models in a web handler.** A Python model is a frozen dataclass and a TypeScript model a plain
+  object with `bigint` and `Decimal` fields, which a JSON encoder does not know. FastAPI (and
+  anything that calls `json.dumps`) needs nothing more than the helper: `json.dumps(model,
+  default=oliviadb.dsl.json_default)`; FastAPI's `jsonable_encoder` and response models read a
+  dataclass as it is. In TypeScript use `JSON.stringify(model, jsonReplacer)` or `stringify(model)`
+  (`bigint` is a number up to 2^53 and a string above it, as the HTTP API writes 64-bit integers).
+* **Upsert: `put`** (Rust, TypeScript, Python, Java): `db.put(Shelf::all(), new_shelf).send()?` (TypeScript
+  `await db.put(Shelf.all(), {..})`, Python `db.put(Shelf.all(), Shelf.New(..))`) updates the node
+  named by the key in the new node when it exists and inserts it when it does not, in one transaction
+  (`POST /v1/txn`, op `put`); the result's `op()` (`op`) says `insert` or `update`, and `t.put(..)` in a
+  transaction leaves each one's answer in `ops`. It is generated only where the profile grants
+  `insert` and an `update` that may change every field of the new node (an update of a node that
+  exists sends them all), on a keyed type with unique keys; otherwise it does not compile (in Python it
+  is absent). As with every write, one that was sent and got no answer is never sent again by the
+  client (`OutcomeUnknown`): read the node, then decide. In Java `db.put(path, coll, node)` takes a
+  collection that implements `CanPut` (generated on the same condition, so a `put` the profile does not
+  grant does not compile); `written.op()` says `insert` or `update`.
 * **`txn`** collects operations and sends them as one transaction, all or none, over any
   records the profile may write: one customer under `txn scope aggregate` (the default),
   several under `txn scope cross` (a transfer between two customers, below). **`update_checked`** (`updateChecked`) reads
@@ -539,6 +600,45 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   condition that the node is unchanged since the read; when another writer came first the server
   answers 412 and the transaction runs again, at most three times. In Python, `with db.txn()`
   runs once; `db.run_txn(f)` retries.
+  For Java, `t.check(account, w -> w.status(LedgerStatus.OPEN))` checks the value the
+  transaction sees, without a prior read. A failed field check is not retried. A numeric add
+  result can also be the key of a later insert (the generated `NewFields` supplies just the
+  non-key fields):
+
+  ```java
+  var done = db.txnValue(t -> {
+      t.check(account, w -> w.status(LedgerStatus.OPEN));
+      var seq = t.updateAs(account, p -> p.addNextSeq(1), Ledger.Added.NEXT_SEQ);
+      t.insert(account.entries(), seq, new Entry.NewFields("posted"));
+      return seq;
+  });
+  long allocated = done.value().value();
+  ```
+
+  Generate these APIs with `oliviadb codegen --lang java`, and pass `--profile NAME` to
+  limit them to that profile. A check or binding can only name a field the profile reads
+  unmasked; a binding also needs permission to update that field. Use the bound key only in
+  the transaction that allocated it, on a collection with a single matching numeric key.
+
+  The Rust, TypeScript and Python code has the same operations. Each takes the model's fields
+  the profile reads unmasked:
+
+  | | Rust | TypeScript | Python |
+  | --- | --- | --- | --- |
+  | Check | `t.check(path, \|w\| w.status(S::Open))`, `w.balance_cmp(Cmp::Ge, v)` | `t.check(path, { balance: { ge: v } })` | `t.check(path, {"balance": Cmp(ge=v)})` |
+  | Bind an `add` | `let b = t.update_as(path, patch, "s", "next_seq")?` | `const b = t.updateAs(path, patch, "s", "nextSeq")` | `b = t.update_as(path, patch, "s", "next_seq")` |
+  | Use it as a key | `t.insert_bound(coll, &b, new)?` | `t.insertBound(coll, b, new)` | `t.insert_bound(coll, b, new)` |
+  | Read it | `written.value(&b)` | `b.valueIn(written)` | `b.value_in(written)` |
+
+  A failed check is a 412 that names the `field`; the retrying `txn` forms run the function again
+  only on a 412 of `unchanged_since` or `update_checked`, never on a failed check.
+* **Paths and limits.** A model read from the server carries its `path`, and `node()`
+  (`Account.node(m)` in TypeScript) gives the typed path of that node, so a child read in a
+  tree can be updated or deleted without rebuilding its key. A unique `lookup` gives the hit
+  (`path`, `record`, `root`), as a `lookup` on an index that is not unique does. A listing
+  without `limit` asks for the profile's `list ... limit N`; a `limit` above it is refused by the
+  client before anything is sent (`Error::Config` in Rust, `RequestRefusedError` in TypeScript
+  and Python).
 * **Watch** (`watch` grants): `watch(path)` gives a batch of changes after `from` (`now` by
   default, `start`, or a position a batch gave) with the position after them, over HTTP; over
   the native protocol the changes stream as they come (`stream()`, `watchStream`,
@@ -568,6 +668,86 @@ and nothing to commit or roll back by hand.
 Reconnecting, several connections, keep-alive and async code are the client's business:
 [concurrency and lifecycle of the clients](sdks.md#concurrency-and-lifecycle).
 
+## Patches, async code and tracing
+
+Three things the clients share, in the shape each language has. They are switches of the
+client you opt into: nothing here changes a program that does not use them, except the first
+point for Python callers that passed `None`.
+
+**Leaving a field out of a patch (Python).** A generated `Patch` field defaults to
+`UNSET` (`from oliviadb import UNSET`), not `None`: a field you do not give is not sent, and
+`None` is refused with a `ValueError` that names the field, because a field cannot be set to
+null. A `Patch` with nothing given is refused too. Callers that passed `None` meaning "not
+given" must stop passing it.
+
+**Async code.** The clients block the calling thread; async programs have an adapter that runs
+each request on a worker thread, so the event loop is never blocked:
+
+| | Python | Rust (feature `async`) | TypeScript | Java |
+| --- | --- | --- | --- | --- |
+| the async `Db` | `oliviadb.aio.AsyncDb(db)`: `await adb.get(p)` | `AsyncDb::native(conn)`: `adb.db().get(p).send_async().await` (over HTTP: `adb.run(\|db\| db.get(p).send()).await`) | the client is promise based already | `sendAsync()` on a request, `txnAsync` |
+| a listing as a stream | `async for n in adb.list_all(coll)` | `adb.list(coll)`, a `futures_core::Stream` | `for await (const n of db.listAll(coll))`, pages: `db.pages(coll)` | `list(coll).all()`, `.stream()` |
+| changes as a stream | `async for c in adb.watch_stream(path)` | `adb.changes(path, from)` | `for await (const c of db.changes(path))`, over either protocol | `publisher()` |
+| a transaction | `async with adb.txn() as t` | `adb.run(\|db\| db.txn(..))` | `await db.txn(t => ..)` | `txnAsync` |
+
+Dropping or cancelling an awaited write does not undo it: a write that was sent may have been
+applied, so read before you send it again (the same rule as a lost connection).
+
+**Async and the typed builders (no thread per call).** Over the async native clients
+(Rust `native::AsyncNative` through `AsyncDb::native`, Python `AsyncNativeClient` through
+`AsyncDb.native`) every typed call is a future or a coroutine on the event loop and holds **no
+thread**: in Rust each builder has a `send_async()` beside `send()` (`get`, `list`, `insert`, `put`,
+`delete`, `lookup`, `search`, `get_many`, `insert_many`, `update_async`, `txn_async`,
+`Watch::stream_async`); in Python `AsyncDb`'s methods are the same typed methods. The blocking and
+the async call are one body (Rust: the request is built and decoded by the same `async fn`, which
+the blocking `send` polls on the calling thread; Python: the typed methods are generators of
+requests, answered by a blocking connection or awaited on the async client), so they cannot differ
+in what they send. A dropped future or cancelled task cancels the request on the server (CANCEL).
+Inside `txn_async` / `async with adb.txn()` read with `t.get_async(..)`. Over HTTP or the blocking
+native client the transport is blocking: Rust's `send_async` refuses (an `Error::Config` naming the
+way out) and `AsyncDb::run` holds one thread of tokio's blocking pool per call; Python's `AsyncDb`
+runs each call on a thread of the default executor (`min(32, cpu + 4)`). Tests: 1000 concurrent
+typed calls on a live server, on two Rust worker threads with the blocking pool occupied
+(`tests/generated/async_load.rs`), and on an executor that refuses every job in Python
+(`tests/test_aio_load.py`). TypeScript's builders are `async` and need no thread.
+
+**Tracing.** Every client can send a W3C `traceparent` (Trace Context, section 3.2) per request,
+so that the server's spans are children of the caller's span, and tells a hook of each call when
+it ends, for logs and metrics. The header is asked of a function for each request (the current
+span's context of your tracer; nothing returned sends none), over HTTP as the header and over the
+native protocol as the request's `traceparent` parameter. One call is one event, however often
+the client tried again inside it; a hook that throws cannot fail a request.
+
+| | Rust | Java | TypeScript | Python |
+| --- | --- | --- | --- | --- |
+| a `traceparent` per request | `Client::builder(..).traceparent_with(\|\| ..)`; `Native::observe(..)` | `OliviaDbClient.builder(..).traceparent(supplier)`; `NativeClient.traceparent(supplier)` | `new OliviaDbClient({ traceparent: () => .. })`; `native.observe({ traceparent })` | `traceparent=lambda: ..`; `NativeClient.observe(traceparent=..)` |
+| a hook per call | `.on_request(\|e\| ..)`, again for several; `Native::add_listener` (`RequestEvent`) | `Db.observe(RequestObserver)`, `Db.addObserver(..)` for several | `onRequest: (e) => ..` or an array of hooks (`RequestEvent`) | `on_request=`, `add_listener(fn)` for several (`RequestEvent`) |
+| a path without keys | `e.path_template()`, `trace::path_template(path)` | the observer gets no path | `e.pathTemplate`, `pathTemplate(path)` | `e.path_template`, `path_template(path)` |
+| a fresh one | `new_traceparent(sampled)` | `OliviaDbClient.newTraceparent(sampled)` | `newTraceparent(sampled)` | `new_traceparent(sampled)` |
+| retry and reconnect hooks | `Client::builder(..).on_retry(f)` (`RetryEvent`), `Native::on_reconnect(f)`, `AsyncNative::on_reconnect(f)` (`ReconnectEvent`); the async client also has `observe` / `add_listener` | `Builder.onRetry(hook)` (`RetryEvent`), `NativePool.onReconnect(hook)` (`ReconnectEvent`); the Spring Boot starter counts `oliviadb.client.retries` and `oliviadb.client.reconnects` with Micrometer, and `OliviaDbClientCustomizer` beans add hooks | `onRetry` option (`RetryEvent`), `ReconnectingNativeClient.onReconnected(hook)` | `on_retry=`, `add_retry_listener(fn)` (`RetryEvent`); `add_reconnect_listener(fn)` on the reconnecting clients (`ReconnectEvent`) |
+| the current OpenTelemetry span as `traceparent` | feature `opentelemetry`: `Traceparent::from_fn(trace::otel_traceparent)` | module `oliviadb-otel`: `builder.traceparent(OtelTraceparent.current())` | `traceparent: otelTraceparent(await import("@opentelemetry/api"))` | `traceparent=otel_traceparent` |
+| `tracing` / logging | feature `tracing`: `trace::tracing_hook()`, `tracing_retry_hook()`, `tracing_reconnect_hook()` (events on target `oliviadb`, path as a template) | not yet | not yet | `logging.getLogger("oliviadb")` |
+
+!!! agent "Ask your agent"
+    ```text
+    Using the oliviadb-develop skill, add tracing to my service: give the OliviaDB client a
+    traceparent from the current OpenTelemetry span and log the status and duration of every
+    call, then show that a slow request appears under my span.
+    ```
+
+## Compile-time split of watch and stream
+
+In Java the change stream and the batch of changes are different classes
+(`BankHttpDb.watch(..).send()`, `BankNativeDb.watch(..).stream()`), so the wrong one does not
+compile. Rust and TypeScript keep one `Db` over both transports: `watch` over the native protocol
+and `watchStream` (`stream`) over HTTP fail with an error that names the other call. A split like
+Java's is not made there because it changes the type of `Db`: Rust would need a transport
+parameter on `Db`, `Txn` and every request type, and TypeScript the same on its classes, which
+breaks every program and every generated file of the 0.x line at once. The same is true of
+Python, where `mypy` could check it. TypeScript's `db.changes(..)` and Rust's `AsyncDb::changes`
+take either transport, so a program that only wants the changes needs no choice. Open for the next
+breaking release.
+
 ## After a schema change
 
 Every stored node keeps the layout it was written with. Code generated from the schema the
@@ -578,12 +758,26 @@ layout's fields from the native protocol's type descriptors, or over HTTP from `
 /v1/layouts/{id}`, once per layout. Writes always use the generated (deployed) version: an
 update of an older node writes it back in the new layout.
 
-Two versions can only conflict where `oliviadb schema plan` would have refused the change
-(another type, length or scale under the same field number). Code generated from such a version
-fails on those nodes with `SchemaMismatch` naming the field and both types; it never guesses.
+For Java, widening an enum leaves its existing names and stored codes intact. Older generated
+Java code still reads nodes holding those members. A newly added member has no Java constant in
+that code: a read (including a page or tree that contains the node) throws
+`SchemaMismatchException` (not a `DecodeException`) that names the node (`nodePath()`), the
+field, the member and the layout, like the other clients. To use the new member safely in a
+rolling deployment, regenerate and deploy the readers before writers start using it.
+
+An incompatible layout change (another type, length or scale under the same field number) is
+refused by `oliviadb schema plan`. If the client nonetheless meets such a layout, it fails with
+`SchemaMismatch` naming the field and both types; it never guesses.
 Regenerate after every deployed change, and keep the code of a version until every service
 reading with it is deployed with the new one: code a version behind reads newer nodes too (it
 ignores the fields it does not know).
+
+An enum that gained a member (`schema plan`: `enum widened`, with a warning naming the new
+members) is read the same way: code generated before the change reads every node whose value is
+a member it has, whichever layout the node was written with, and a listing of such nodes. A node
+that holds a new member fails with `SchemaMismatch` naming the node, the field, the member and the layout;
+no client decodes it to a guess. So deploy the regenerated services that read the type before
+anything writes the new member.
 
 ## Errors
 
@@ -597,6 +791,36 @@ An operation the profile does not grant is not a run-time error: it does not exi
 (Rust, Java, TypeScript compile errors; mypy in Python). The server checks the profile again on
 every call, so code generated without `--profile` gets 403 for what the caller's profile does
 not grant.
+
+## Constraints of the schema in the code
+
+The schema's types limit what a write may hold: `string(20)` is at most 20 bytes of UTF-8
+(bytes, not characters: `é` is two), `decimal(18,2)` at most 18 digits and 2 fraction digits,
+the integer types their range, `bytes(4)` exactly 4 bytes. The server refuses a write that
+breaks them (422 `invalid-request`, and inside a transaction the whole transaction fails).
+The generated clients check the same before the request is sent and raise the **same error**
+(`InvalidRequestException`, `InvalidRequestError`: status 422, `detail` as the server words it,
+`field` the field's name), so a test or a web layer sees one kind of failure, and nothing is
+sent:
+
+| | Check before sending | Metadata of the generated types |
+|---|---|---|
+| Java | `New` values and `Patch` sets (an `add` is a delta, checked by the server on the result) | `--validation`: Jakarta Bean Validation annotations on the components of `New` (`@Size(max = 20)`, `@Digits(integer = 16, fraction = 2)`, `@Min`/`@Max` of the small integer types, `@NotNull` of the required fields), so Spring's `@Valid` works on a request that carries them. Add `jakarta.validation:jakarta.validation-api` to the project |
+| Python | `encode_fields` of inserts and patch sets (`dsl.check_limit`) | each field of the generated tables has `limit="string(20)"`, and the `New` class annotates its fields with `typing.Annotated` metadata of `oliviadb.constraints` (`Annotated[str, MaxLen(20)]`, `Digits(18, 2)`, `Ge`/`Le` of an integer's range): pydantic enforces `MaxLen`, `Ge`, `Le` when `annotated-types` is installed |
+| TypeScript | `encodeFields` (`checkLimit`) | each field description has `limit: "string(20)"`, and `New<Type>Schema` is the JSON Schema (draft 2020-12) of the new node's JSON form (`maxLength`, `pattern` of a decimal's fraction digits, `minimum`/`maximum`, `x-oliviadb-limit` with the exact limit) |
+| Rust | `New` values and `Patch` sets (`NewNode::validate()`, `oliviadb::dsl::check_limits`); a required field is a non-`Option` type, so it cannot be missing | each `New*` and `*Patch` lists its limits (`limits()`); derive-style validator integrations are open |
+
+`@Size(max = 20)` counts characters, the server bytes: a string that breaks the annotation
+breaks the server's limit too, but not the other way round, so the annotation is the cheap first
+test and the client's own check, which counts bytes, the exact one. A JSON Schema for a request
+DTO is written the same way: `maxLength` for `string(n)` (characters; use the byte limit with
+a `pattern` or the client check when text may be non-ASCII), `multipleOf` and `maximum` for
+decimals, `minimum` and `maximum` for integers; the limits are in `oliviadb schema json FILE`
+(the types in descriptor form, `string(20)`).
+
+```sh
+oliviadb codegen ledger.olv --lang java --profile teller --out src/main/java --validation
+```
 
 ## By hand or with your coding agent
 

@@ -78,7 +78,8 @@ It prints three answers (your versions and layout id differ):
 * `/healthz` needs no key: it answers as soon as the server is up.
 * In `/v1/aggregates/Shelf/first`, `Shelf` is the aggregate type of the schema and `first` the
   record's key. A child is addressed below its parent: `Shelf/first/Book/9780000000017`.
-* `POST` creates the record (201; 409 when it exists), `GET` reads it, `PATCH` changes fields,
+* `POST` creates the record (201; 409 when it exists), `GET` reads it, `PATCH` changes fields, `PUT` writes the whole node (an insert when it does not exist, 201; an
+  update when it does, 200; each under its own grant, as `put` in `POST /v1/txn`),
   `DELETE` removes it with everything below it.
 * The answer names the record (`path`, `key`), its `fields`, the `layout` the fields were
   decoded with, and the `version` it was read at (a transaction time; pass it as `?as_of=` to
@@ -121,6 +122,25 @@ curl -fsS "$OLIVIADB_URL/v1/search/Shelf" \
   -H "Authorization: Token $OLIVIADB_KEY" -H 'Content-Type: application/json' \
   -d '{"query":"Field guide","budget":500}' \
   | python3 -c 'import json,sys; assert any(r["path"] == "Shelf/first/Book/9780000000093" for r in json.load(sys.stdin)["results"])'
+```
+
+Queries beyond a key (an index range, a filter over a page of a listing, a count) are
+described on [Queries](queries.md); each of these runs against the book above:
+
+<!-- test: http/00e-network-query.sh -->
+```sh
+H="Authorization: Token $OLIVIADB_KEY"
+# A filter: the nodes of one page of the listing whose price is at least 8.00.
+curl -fsS -G "$OLIVIADB_URL/v1/aggregates/Shelf/first/Book" -H "$H" \
+  --data-urlencode 'where={"price":{"ge":"8.00"}}' --data-urlencode 'limit=50' \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); assert [n["path"] for n in r["nodes"]] == ["Shelf/first/Book/9780000000093"] and r["next"] is None'
+# A count of the same page.
+curl -fsS -G "$OLIVIADB_URL/v1/aggregates/Shelf/first/Book" -H "$H" \
+  --data-urlencode 'where={"price":{"lt":"8.00"}}' --data-urlencode 'count=true' \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["count"] == 0 and r["next"] is None'
+# A range of the ISBN index: every ISBN that starts with 97800000000.
+curl -fsS -G "$OLIVIADB_URL/v1/lookup/book_by_isbn" -H "$H" --data-urlencode 'prefix=97800000000' \
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["results"]) == 1'
 ```
 
 <!-- test: http/00e-network-changes.sh -->
@@ -179,6 +199,14 @@ attributes).
 
 ## Routes
 
+**Writing needs the `memory` scope.** Every write, of agent memory and of native aggregates
+alike (`POST`, `PATCH`, `PUT`, `DELETE` of `/v1/aggregates/...`, `POST /v1/txn`, the same
+operations over the native protocol), needs a key or token with the `memory` scope
+(profile `Memory`, scope `oliviadb.memory`) *and* an access profile that grants the
+operation: without the scope the answer is `403 forbidden: writes need the memory scope
+(oliviadb.memory)`, even for a service profile with `insert` grants. The name is historical; the scope
+is not limited to agent memory. A key with only `read` reads.
+
 | route | tool / meaning | profile (scope) |
 |---|---|---|
 | `POST /v1/memory/remember` | `memory_remember` (`Idempotency-Key` = step id when the body has none) | memory |
@@ -195,14 +223,16 @@ attributes).
 | `GET /v1/data/catalog`, `POST /v1/data/recall` | layer-1 catalog and search | read |
 | `POST /v1/watches`, `GET /v1/watches/{id}`, `GET /v1/watches/{id}/events` | watches; events as SSE (`id:` position, resume with `Last-Event-ID`) | memory / read |
 | `GET /v1/changes?path=&from=&limit=` | the change stream (CDC) of layer 1, of native aggregates or of agent memory (`path=MEMORY`) under the paths: a JSON batch, or SSE with `Accept: text/event-stream` (`id:` position, resume with `Last-Event-ID`); see "Change stream" | read |
-| `GET /v1/aggregates/<path>` | native aggregates: a node, a listing (`limit`, `after`, `prefix`), `?as_of=`, `?tree=true`; see "Native aggregates" | read |
-| `POST`, `PATCH`, `DELETE /v1/aggregates/<path>`, `POST /v1/txn` | native aggregates: insert, update, delete, several writes as one transaction | memory |
+| `GET /v1/aggregates/<path>` | native aggregates (every route of the native aggregates, `/v1/dli`, `/v1/path`, `/v1/data/catalog`, `/v1/admin/stats`, `/v1/admin/check` and `/v1/admin/hot` refuses an unknown query parameter the same way, writes take none; `traceparent` and `profile` are read everywhere they apply; the Mem0-compatible routes follow their own API; a query parameter the route does not take, such as a misspelled `limt` or `offset`, is refused with 400 `invalid-request` naming it, member `parameter`): a node, a listing (`limit`, `after`, `prefix`), `?as_of=`, `?tree=true`; see "Native aggregates" | read |
+| `POST`, `PUT`, `PATCH`, `DELETE /v1/aggregates/<path>`, `POST /v1/txn` | native aggregates: insert, update, delete, several writes as one transaction | memory |
+| `POST /v1/aggregates:batchGet` | native aggregates: up to 100 nodes in one snapshot, one item per path with its own status (`aggregate_batch_get`; native route `BATCH_GET`); see "Several nodes at once" below | read |
 | `GET /v1/lookup/<index>`, `POST /v1/search/<aggregate>` | native aggregates: entry through a declared index; ranked text within a token budget | read |
 | `POST /v1/vector-search/<index>` | [native aggregates: nearest neighbors through a vector index](vector-search.md) | read |
 | `GET /v1/layouts/<id>` | a layout of the registry by the id a node answer names: its numbered fields with their types (typed clients read older versions by it) | read |
 | `POST /v1/admin/aggregates/erase` | native aggregates: erase a data subject (crypto-shredding); needs the confirmation of a second admin principal (202, then repeat with `request_state`) | admin |
 | `GET /v1/dli/<path>` | DL/I databases, read only: a segment (`DBD/SEG/key/...`), `?tree=true`, a listing (`limit`, `after`); see "DL/I databases" | read |
 | `POST /mcp` | MCP over HTTP (Streamable HTTP, revision 2026-07-28; `docs/mcp.md`) | as the tool called |
+| `POST /v1/admin/reload` | read `api_keys` of the configuration file again without a restart (what `SIGHUP` does): `{"api_keys": N, "added": [ids], "removed": [ids]}`; 422 when the file does not load (the keys stay), 409 when the server was not started from a file; one audit line, by key id ([operations](operations.md#rotate-keys-and-certificates)) | admin |
 | `GET /v1/admin/stats`, `/v1/admin/check` | operator reports: the server's own storage (each tree of memory, agent state and native aggregates: counters, last version, write freeze; the storage check of `oliviadb check`, same JSON shape, code `storage`; `src/reports.rs`), or the provider's when it has them (`oliviadb-agent-server`: the replica's statistics and integrity check) | admin |
 | `GET /console` | the read-only web console's page and script (no data; `docs/docker.md`) | unauthenticated |
 | `GET /metrics` | request counters by route and status, requests in flight (Prometheus text format) | admin |
@@ -236,7 +266,14 @@ a unique index (the index and the path of the node that has the key: `{"index":
 listing over its grant's limit (`{"grant": "range Account/{n}/Entry", "limit": 100}`),
 `field` and `target` on the 422 of a reference to a node that does not exist (`{"field":
 "customer", "target": "Customer/NOPE"}`), and `path`, `field`, `op` and `expected` on the 412
-of a failed `check` (below). The standard members keep their meaning; a member a problem does
+of a failed `check` (below). Every 422 about one field carries `field` (and `limit` when the
+field overflows its width: `{"field": "name", "limit": 80}`); every refusal over a size carries
+`limit`: the change stream's page, a tree over 1000 nodes, an ordinal over 1024 bytes. A
+transaction that crosses the profile's `txn scope` is a 403 with `scope` (`aggregate`, `cross` or
+`agent`) and, where it names them, `records` (`["Account/A-1", "Account/A-2"]`: what crossed it);
+over a `max N records` bound it is a 413 `txn-too-large` with `scope` `cross`, `grant` `txn scope
+cross` and `limit` N, and over the server's own limits (`txn_limits.max_records`, `max_bytes`) a 413
+with `scope` `server` and the `limit`. The standard members keep their meaning; a member a problem does
 not have is absent. The same document is the body of the native protocol's ERROR and of a
 tool call's error. Test: `open/crates/oliviadb-server/tests/native_problems.rs`.
 
@@ -259,7 +296,9 @@ confirmed) instead of writing the episode twice.
 
 ## Authentication
 
-* OAuth 2.1 bearer JWTs: RS256, PS256, ES256, EdDSA against the issuer's JWKS; `iss`,
+* OAuth 2.1 bearer JWTs: RS256, PS256, ES256, EdDSA against the issuer's JWKS (a file, or its
+  URL fetched in the background with refresh by cache lifetime, a fetch on an unknown `kid`,
+  the last good set for a bounded time and then refusal: [operations](operations.md#rotate-keys-and-certificates)); `iss`,
   `aud` (this server's resource indicator, RFC 8707), `exp`, `nbf` (60 s leeway); `alg:
   none` and critical headers refused. Token exchange (RFC 8693): `act.sub` is the agent
   (principal), `sub` the user; configured claims become user attributes for row
@@ -284,6 +323,10 @@ source applied, as the caller sees it. **`limit`** is the size of one batch: 1 t
 100. A value outside that range, or not a number, is refused with 422 naming the maximum; a
 batch is never silently cut below what was asked. A batch shorter than `limit` means the
 stream is caught up; a full one means ask again from its `position`.
+
+For a native aggregate, pass a path prefix or use `*` in a key position, for example
+`Customer/*` or `Customer/*/Account`. The recursive grant pattern `Customer/**` is not a
+request selector; passing it gives 422.
 
 ```json
 {"key": "5da67ffa22c5b6d5771cbcc2b3bbca59", "position": "cdc_...", "collection": "CUSTDB",
@@ -369,27 +412,54 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
 * **Twins.** A node type with duplicate keys or without a key (`ordered`) orders its
   twins by an ordinal (`spec/path-keys.md`): a path names a twin by `<key>~<ordinal in
   hexadecimal>` (its identity, as reads return it) or `<key>@<n>` (the n-th twin with that
-  key now, from 0); an unkeyed type's level is `~<ordinal>` or `@<n>` alone. An insert of a
+  key now, from 0); an unkeyed type's level is `~<ordinal>` or `@<n>` alone. `@<n>` is
+  resolved when the request runs and is not a stable reference: twins move when others are
+  inserted or deleted. A proposal therefore stores the ordinal of the twin it named at
+  submission (the path in its answer shows `~<ordinal>`), and `unchanged` and `check` of
+  a transaction, and `position`, refuse `@<n>` (422: name the twin by its ordinal). An insert of a
   path without `~` (or of a path ending with an unkeyed type) adds a twin: at the end
   (`"position": "last"`, the default), at the start (`"first"`), or `{"before": <level>}`
   / `{"after": <level>}` a named twin of the same key. A listing gives twins in key order,
-  equal keys in ordinal order.
+  equal keys in ordinal order. Ordinals are fractional keys and grow where inserts crowd one
+  place: appending, prepending and inserting each new twin right after the one just inserted
+  add one byte per about 250 inserts; inserting again and again at one fixed place (always after
+  the same twin) adds one byte per about 8. Every key of the twin's subtree, every `next`
+  cursor and every URL carries the ordinal, a path key beyond 8,192 bytes is refused, and so is an
+  insert whose ordinal would pass 1,024 bytes (422 with `limit` 1024, naming the type; about 8,000
+  inserts at one fixed place, `docs/limits.md`); a list that is rebuilt at one fixed place is better written in the order
+  it is read.
 * **Reads.** `GET` a node: `{"path", "type", "key", "fields", "layout", "version"}`;
   `?tree=true` adds its subtree (`children` by type, each listing the profile must grant;
-  at most 1000 nodes); `&each=N` (1 to 1000) keeps the first N children of every listing in
+  1000 nodes in all, a tree over that is cut and its cut listings named in `next`); `&each=N` (1 to 1000) keeps the first N children of every listing in
   the subtree, in key order (a customer with its accounts and each account's newest 100
   transactions is one request: `?tree=true&each=100`). A listing that `each` cut is not left
   to a guess: the node carries `"next": {"<listing path>": "<next>"}`, one member per cut
   listing (`"Customer/C9/Note": "~06"`), and no `next` member when nothing was cut. Each value
   is the `next` a plain listing of that type would give after the same last child: pass it as
   `after` to `GET <listing path>?limit=...` (and the tree's `version` as `as_of` where the
-  profile allows it) to continue. It is the key's text as the listing prints it (twin types
-  carry their position, `2~02`); pass it back unchanged (the form is the one `next` of a listing documents above). The
+  profile allows it) to continue. It is the key's text as the listing prints it: the key
+  parts of a keyed type, and for a twin type the ordinal with a `~` in front of it, the key
+  parts first when the twin has a key (`~03` for an `ordered` child, `5~03` for a `duplicate`
+  child of key 5; not `2~03`); pass it back unchanged (the form is the one `next` of a listing documents
+  above). A request and its answer, with a customer who has three notes:
+
+  ```text
+  GET /v1/aggregates/Customer/K1?tree=true&each=2
+  {"path": "Customer/K1", "type": "Customer", ..., "version": "117765146455638016",
+   "children": {"Note": [{"path": "Customer/K1/Note/~02", ...}, {"path": "Customer/K1/Note/~03", ...}]},
+   "next": {"Customer/K1/Note": "~03"}}
+
+  GET /v1/aggregates/Customer/K1/Note?limit=2&after=~03
+  {"nodes": [{"path": "Customer/K1/Note/~04", ...}], "next": null, "version": "117765146455638016"}
+  ```
+   The
   native protocol's tree rows carry the same map in the last frame (`cuts`, `spec/native-protocol.md`
   section 6; `open/crates/oliviadb-server/tests/wire.rs`), and the typed clients of the
   other repositories expose it as the listing's page (`Page<Note>` with `next`, continued with
-  `after` and the tree's version as `as_of`). A tree over 1000 nodes is still refused (422),
-  not cut: read the growing child as a listing, or lower `each`. `GET` a listing: `{"nodes", "next", "version"}` in key order
+  `after` and the tree's version as `as_of`). A tree over 1000 nodes is cut, not refused: the answer holds
+  1000 nodes, and `next` names every listing the limit stopped, with the position to continue from
+  (an empty text for a listing it stopped before its first child: list it with no `after`; an empty
+  `after` is no `after`). A DL/I tree read (`GET /v1/dli/...?tree=true`) is still refused (422) above 1000 segments. `GET` a listing: `{"nodes", "next", "version"}` in key order
   (descending key parts reversed), `limit` (1 to 1000, default 100, within the grant's
   limit), `after` (the `next` of the previous page, or the key of any node of the listing), `prefix` (the first key parts), `to`
   (through these first key parts: the listing ends before the first node whose first key
@@ -403,18 +473,33 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   continue from there. The text must name the level the listing is of: `after=06` on a type without a
   key is refused with 422 (`name a node by ~ordinal or @position`). Page with `after`
   and, to see one version of all pages, `as_of` the first page's `version`.
+* **Several nodes at once.** A page of records that each name another record (a `ref` field)
+  costs one request per target if each is read alone: 101 round trips for a page of 100
+  accounts and their customers. `POST /v1/aggregates:batchGet` reads up to 100 nodes (10 with
+  `tree`) in one snapshot: `{"paths": ["Customer/C1", "Customer/C2"]}` answers
+  `{"version": ..., "results": [{"path": "Customer/C1", "status": 200, "node": {...}},
+  {"path": "Customer/C2", "status": 404, "error": {...}}]}`, one item per path in the order
+  asked. Each item is what the single read would answer: the profile's grants, row rules and
+  masks apply per path, and a path that is refused or missing fails alone, with its own
+  status and problem document. Native route `BATCH_GET`, MCP tool `aggregate_batch_get`;
+  `spec/native-protocol.md` 4.4. Test: `open/crates/oliviadb-server/tests/mcp_data.rs`,
+  `wire.rs`. A page's targets: list, collect the distinct `ref` values (a ref holds the target's
+  key below where the reference starts, so build the target's path from it), read them in one
+  batch (the listing's `version` as `as_of` where the profile allows it). See [Designing aggregates: pitfalls](design-pitfalls.md#n1-across-aggregates).
 * **Values** are shown as `oliviadb_schema::codec` decodes them: strings without their padding,
   decimals as strings at their scale (`"100.50"`), dates `YYYY-MM-DD`, timestamps
   `YYYY-MM-DDTHH:MM:SS.ffffffZ`, bytes in hexadecimal, enum members by name, integers as
   numbers (beyond 2^53 - 1 as strings), versions likewise. Writes take the same forms
-  (decimals also as JSON numbers, read without rounding; timestamps with an offset).
+  (decimals also as JSON numbers, read without rounding; timestamps with an offset). A `float64`
+  holds a finite number: JSON has no NaN or infinity, and a write that names one (a string such as
+  `"NaN"` or `"Infinity"`) is refused with 422 ("a number expected").
 * **References.** A `ref` field holds its target's levels below where the reference
   starts (`ref Merchant`: the merchant's key; `ref ../Account`: the account's key under
   the same customer; levels separated by `/`, a twin by `~<ordinal>`), or `""` for none.
   A write checks that the target exists (422 otherwise) and stores the value in its
   canonical form. When a node goes (with its subtree), every node that refers to it is
   found through a reference index in the same transaction and its field's `on delete`
-  rule applies: `restrict` (the default) refuses the delete (409, naming the referrer),
+  rule applies: `restrict` (the default) refuses the delete (409, naming the referrer; members `target` (the node kept), `existing` (the referrer) and `field`),
   `cascade` deletes the referrer with its subtree, `keep` leaves it (the reference then
   names nothing). A cascade into another aggregate record counts for the transaction
   scope (403 under `txn scope aggregate`, counted toward the bound under `txn scope cross`).
@@ -457,7 +542,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   {"balance": "-12.50"}` to the current values of integer, decimal and float64 fields in
   the same transaction (a relative update: no read and conditional write needed; integers
   and decimals exactly, a decimal with more fraction digits than the field's scale and a
-  sum beyond its precision refused with 400); `DELETE` deletes the node and its
+  sum beyond its precision refused with 422); `DELETE` deletes the node and its
   subtree. `POST /v1/txn` with `{"ops": [{"op", "path", "fields"}...]}` runs several as one
   transaction, all or none. Besides `insert`, `update` and `delete` it takes `put` (an
   update when the node exists, an insert when not, each under its own grant), `delete`
@@ -468,7 +553,12 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   the ones the caller's profile shows unmasked), and `"as"` names them for the operations after it in
   the same transaction: `{"op": "update", "path": "Account/A-1", "add": {"next_seq": 1}, "as": "s"}`
   (one added field; with several, `"as": {"s": "next_seq"}`) and then `{"op": "insert", "path":
-  "Account/A-1/Entry/$s", ...}`: a path segment that is exactly `$s` is the bound value's text.
+  "Account/A-1/Entry/$s", ...}`: a path segment that is exactly `$s` is the bound value's text, and so
+  is one key part of a segment of several, after a comma (`Account/A-1/Txn/2026-01-02T03:04:05Z,$s`
+  for a child `Txn [posted: timestamp desc, seq: int64]`; a literal key part that starts with `$`
+  is written `%24`). A sum that does not fit the field's type (a decimal over its precision, an
+  integer over its width) is a 422, not a 400, and nothing is
+  written.
   A server-assigned sequence for child keys, with no read and no `unchanged` precondition: the
   transaction is retried by the server on a conflict, so postings to one hot account all
   commit and take distinct numbers (`open/crates/oliviadb-server/tests/native_txn.rs`: 8 threads
@@ -488,7 +578,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   or `le`: numbers by value (a decimal at the field's scale at most), strings, dates and
   timestamps by their text in the form the node shows them, a boolean, an enum member,
   bytes and a reference only with `eq` and `ne` (422 otherwise). All fields of one `where`
-  must hold. A check reads the node as the transaction sees it, after the operations before
+  must hold. A transaction of `check` operations alone writes nothing: it answers `"version": 0`. A check reads the node as the transaction sees it, after the operations before
   it, needs the `get` grant, refuses a field the profile masks or does not show (403: the
   answer would tell its value), and answers 404 for a node that is missing or that rows hide.
   It needs no `since` version, so no read before it. Writes of the same transaction after it
@@ -761,7 +851,10 @@ On the same listener: the routes of Mem0's platform API that its clients call
 requests as the `mem0ai` 2.2.1 client sends them), authenticated with OliviaDB API keys (`Token`)
 or tokens. An application changes only `host=`. Memories, their history and events are
 private agent-state documents of the caller (`oliviadb-server/src/mem0.rs`); the facade does
-not read tenant-visible documents. The caller's state masks apply to all returned values,
+not read tenant-visible documents. In Mem0 `user_id` is the person the memories are about: an
+administrator's [subject export and erasure](agent-memory.md#what-an-erasure-reaches) find the
+memories of that `user_id` of every principal, with their history and events (an `agent_id` or
+`run_id` alone is not a person and is not matched). The caller's state masks apply to all returned values,
 including write replies and history. The `memory` mask covers history's `old_memory` and
 `new_memory` and withholds the original `input`; the `run_id` mask also covers history's
 `session_id`. Masking `created_at` also withholds the date parts derived from it. Filters and
@@ -795,7 +888,5 @@ of `oliviadb-spec` lists which versions work together.
 
 ## Not built yet
 
-JWKS fetched from the issuer's URL (today the keys come from the file `jwt.jwks_file`, read
-again on use once a second has passed since the last read, so a rotation or a revocation takes
-effect within about a second), MCP Streamable HTTP on the same listener, rate limits, mTLS
+MCP Streamable HTTP on the same listener, rate limits, mTLS
 client identities, gRPC.

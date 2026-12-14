@@ -239,3 +239,93 @@ fn shutdown_and_exit() {
     l.notify("exit", Value::Null);
     assert_eq!(l.child.wait().unwrap().code(), Some(1));
 }
+
+impl Lsp {
+    fn raw(&mut self, body: &[u8]) {
+        write!(self.w, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        self.w.write_all(body).unwrap();
+        self.w.flush().unwrap();
+    }
+}
+
+#[test]
+fn a_body_that_is_not_json_is_answered_and_the_server_goes_on() {
+    // Issue 136. JSON-RPC 2.0, "Error object": -32700 Parse error, id null; the server reads on.
+    let mut l = Lsp::start();
+    let doc = l.set(SHOP, true);
+    assert!(doc.is_empty(), "{doc:?}");
+    for body in [
+        &b"\xff\xfe not utf-8"[..],
+        b"{\"jsonrpc\": \"2.0\", ",
+        // A lone surrogate in a text (VS Code can send one when the document holds broken text).
+        br#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///tmp/shop.olv","version":3},"contentChanges":[{"text":"\ud800"}]}}"#,
+    ] {
+        l.raw(body);
+        let m = l.read();
+        assert_eq!((m["error"]["code"].clone(), m["id"].clone()), (json!(-32700), Value::Null), "{m}");
+    }
+    // Still the same server, with the document it had.
+    let h = l.at("textDocument/hover", 12, 3);
+    assert!(h["contents"]["value"].as_str().unwrap().contains("profile"), "{h}");
+}
+
+#[test]
+fn a_content_length_beyond_the_cap_ends_the_server_with_a_message_not_an_abort() {
+    let mut l = Lsp::start();
+    write!(l.w, "Content-Length: 4611686018427387904\r\n\r\n").unwrap();
+    l.w.flush().unwrap();
+    // Exit code 1 (an abort on allocation would be a signal, no code).
+    assert_eq!(l.child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn requests_before_initialize_and_with_invalid_params_are_errors() {
+    // LSP 3.17, "Initialize Request": ServerNotInitialized -32002 until `initialize`;
+    // JSON-RPC 2.0: -32602 Invalid params.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oliviadb-lsp")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let w = child.stdin.take().unwrap();
+    let r = BufReader::new(child.stdout.take().unwrap());
+    let mut l = Lsp { child, w, r, id: 0 };
+    let m = l.request("textDocument/hover", json!({"textDocument": {"uri": URI}, "position": {"line": 0, "character": 0}}));
+    assert_eq!(m["error"]["code"], -32002, "{m}");
+    let init = l.request("initialize", json!({"processId": null, "rootUri": null, "capabilities": {}}));
+    assert!(init.get("error").is_none());
+    l.notify("initialized", json!({}));
+    for (method, params) in [
+        ("textDocument/hover", json!({})),
+        ("textDocument/hover", json!({"textDocument": {"uri": URI}, "position": {"line": "x", "character": 0}})),
+        ("textDocument/completion", json!({"textDocument": {"uri": 5}, "position": {"line": 0, "character": 0}})),
+        ("textDocument/formatting", json!({"textDocument": {}})),
+    ] {
+        let m = l.request(method, params);
+        assert_eq!(m["error"]["code"], -32602, "{method}: {m}");
+    }
+    assert_eq!(l.request("shutdown", Value::Null)["result"], Value::Null);
+}
+
+#[test]
+fn help_prints_a_usage_and_exits_zero() {
+    let o = Command::new(env!("CARGO_BIN_EXE_oliviadb-lsp")).arg("--help").output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Language Server Protocol"), "{o:?}");
+}
+
+#[test]
+fn keywords_have_hover_and_completion_detail_and_the_top_level_offers_declarations_only() {
+    // Issue 137. Meanings are those of spec/schema.md 2 and 6 (and docs/schema-language.md).
+    let mut l = Lsp::start();
+    let text = "schema s version 1\n\naggregate A {\n  key id: string(4)\n  history 7y\n}\n\nprofile p for service \"p\" {\n  consistency strong\n  txn scope cross\n  quota 5 calls / s\n  get A/{id}\n}\n\n";
+    l.set(text, true);
+    for (line, col, word) in [(4, 3, "history"), (8, 3, "consistency"), (9, 3, "txn"), (10, 3, "quota")] {
+        let h = l.at("textDocument/hover", line, col);
+        assert!(h["contents"]["value"].as_str().unwrap_or("").starts_with(&format!("**{word}**")), "{word}: {h}");
+    }
+    // Between declarations: the declaring keywords, no names of the schema.
+    let items = l.at("textDocument/completion", 14, 0);
+    let labels: Vec<&str> = items.as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+    assert!(labels.contains(&"aggregate") && labels.contains(&"profile"), "{labels:?}");
+    assert!(!labels.contains(&"A") && !labels.contains(&"p"), "{labels:?}");
+    // Inside a profile the names are still offered (grant paths).
+    let items = l.at("textDocument/completion", 11, 7);
+    assert!(items.as_array().unwrap().iter().any(|i| i["label"] == "A"), "{items}");
+}

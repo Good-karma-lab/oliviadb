@@ -52,6 +52,34 @@ pub const TERMS: &[(&str, &str, &str)] = &[
     ("rows", "Hide nodes whose field does not match.", "none (OliviaDB's agent PSB statement ROWS)"),
     ("mask", "Mask a field's value (redact, token, partial).", "none (OliviaDB's agent PSB statement MASK)"),
     ("pii", "Personal data (a class), masked under `pii masked`.", "none (OliviaDB's agent PSB statement PDATA)"),
+    ("consistency", "How fresh the profile's reads must be: `strong` (the leader only) or `follower` with a `max_lag`.", "none"),
+    (
+        "txn",
+        "`txn scope aggregate` (the default): a transaction writes one aggregate record. `txn scope cross`, optionally `on (A, B)` or `max N records`: any records the profile may write.",
+        "none (a PSB's units of work are the program's sync points)",
+    ),
+    ("quota", "How many calls the profile may make: `quota N calls / s`, `min` or `h`; beyond it a call is refused (429, retryable).", "none"),
+    (
+        "tier",
+        "`tier LEVEL after DURATION` on a node type: nodes older than the duration belong to a colder level. Recorded; the core does not act on it yet.",
+        "none",
+    ),
+    ("history", "`history DURATION` on an aggregate: how long old versions are kept for reads as of a past version and the change stream.", "none"),
+    (
+        "subject",
+        "`subject FIELD` on an aggregate: the root key identifies a data subject; its records are sealed under the subject's key, and erasing the key erases them.",
+        "none",
+    ),
+    ("residency", "`residency NAME` on an aggregate: where its data must live (a label). Recorded; the core does not act on it yet.", "none"),
+    ("identity", "Binds the profile to an identity of the server's authentication.", "PSB bound to a program"),
+    ("mode", "`mode enforce` (the default) or `mode observe`: observe lets an undeclared call through and records it.", "none"),
+    ("purpose", "Why the profile reads: recorded with every audited call.", "none"),
+    ("propose", "A write grant that only proposes: applied after simulation and a person's approval (agent profiles).", "none"),
+    ("approve", "`approve proposals of P`: this profile lists, inspects, approves and rejects the proposals of agent profile P.", "none"),
+    ("search", "Ranked text search over an aggregate, within a token budget.", "none"),
+    ("watch", "A stream of changes under a path.", "none"),
+    ("code", "The component code of a node type, fixed at the first deployment.", "SEGM code"),
+    ("scan", "Declares that a grant reads without a key prefix or index, so `profile check` accepts it.", "none"),
 ];
 
 fn term(w: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
@@ -113,6 +141,7 @@ struct Doc {
 pub struct Server {
     docs: HashMap<String, Doc>,
     shutdown: bool,
+    initialized: bool,
 }
 
 /// What a message asks the main loop to do besides answering.
@@ -359,7 +388,10 @@ pub fn completion(text: &str, parsed: Option<&Schema>, line: usize, character: u
             kw(w, &mut items);
         }
     }
-    if let Some(sc) = parsed {
+    // Declared names go where a name can: not between declarations, where only a declaration
+    // (`aggregate`, `index`, `profile`) can start (issue 137).
+    let at_top = !typed.ends_with(':') && blocks(text, off).is_empty();
+    if let Some(sc) = parsed.filter(|_| !at_top) {
         for (n, what) in names(sc) {
             let kind = match what {
                 "aggregate" => 7,
@@ -471,13 +503,39 @@ impl Server {
         let method = msg["method"].as_str().unwrap_or("");
         let id = &msg["id"];
         let p = &msg["params"];
+        // A request before `initialize` is refused (LSP 3.17, "Initialize Request": ServerNotInitialized,
+        // -32002); notifications are dropped, except `exit`.
+        if !self.initialized && method != "initialize" && method != "exit" {
+            return (if id.is_null() { vec![] } else { vec![error(id, -32002, "the server is not initialized")] }, Next::Go);
+        }
+        // Invalid params (JSON-RPC 2.0, -32602): the document and position every text document
+        // request names.
+        if matches!(method, "textDocument/completion" | "textDocument/hover" | "textDocument/definition" | "textDocument/formatting") && !id.is_null() {
+            let uri_ok = p["textDocument"]["uri"].is_string();
+            let pos_ok = method == "textDocument/formatting" || (p["position"]["line"].is_u64() && p["position"]["character"].is_u64());
+            if !uri_ok || !pos_ok {
+                return (
+                    vec![error(
+                        id,
+                        -32602,
+                        &format!(
+                            "{method}: params need textDocument.uri{}",
+                            if method == "textDocument/formatting" { "" } else { " and position {line, character}" }
+                        ),
+                    )],
+                    Next::Go,
+                );
+            }
+        }
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
         let pos = (p["position"]["line"].as_u64().unwrap_or(0) as usize, p["position"]["character"].as_u64().unwrap_or(0) as usize);
         let doc = self.docs.get(&uri);
         let out = match method {
-            "initialize" => vec![response(
-                id,
-                json!({"capabilities": {
+            "initialize" => {
+                self.initialized = true;
+                vec![response(
+                    id,
+                    json!({"capabilities": {
                     "textDocumentSync": {"openClose": true, "change": 1},
                     "completionProvider": {"triggerCharacters": [":", " "]},
                     "hoverProvider": true,
@@ -485,18 +543,23 @@ impl Server {
                     "documentFormattingProvider": true,
                     "positionEncoding": "utf-16"},
                     "serverInfo": {"name": "oliviadb-lsp", "version": env!("CARGO_PKG_VERSION")}}),
-            )],
+                )]
+            }
             "initialized" | "$/cancelRequest" | "$/setTrace" | "workspace/didChangeConfiguration" => vec![],
             "shutdown" => {
                 self.shutdown = true;
                 vec![response(id, Value::Null)]
             }
             "exit" => return (vec![], Next::Exit(if self.shutdown { 0 } else { 1 })),
-            "textDocument/didOpen" => vec![self.set(&uri, p["textDocument"]["text"].as_str().unwrap_or("").to_string())],
-            "textDocument/didChange" => match p["contentChanges"].as_array().and_then(|c| c.last()) {
+            "textDocument/didOpen" if p["textDocument"]["uri"].is_string() => {
+                vec![self.set(&uri, p["textDocument"]["text"].as_str().unwrap_or("").to_string())]
+            }
+            "textDocument/didChange" if p["textDocument"]["uri"].is_string() => match p["contentChanges"].as_array().and_then(|c| c.last()) {
                 Some(c) => vec![self.set(&uri, c["text"].as_str().unwrap_or("").to_string())],
                 None => vec![],
             },
+            "textDocument/didOpen" | "textDocument/didChange" if !id.is_null() => vec![error(id, -32602, &format!("{method}: params need textDocument.uri"))],
+            "textDocument/didOpen" | "textDocument/didChange" => vec![],
             "textDocument/didClose" => {
                 self.docs.remove(&uri);
                 vec![json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})]
@@ -530,14 +593,32 @@ impl Server {
     }
 }
 
-/// Read one framed message (`Content-Length: n` headers, a blank line, n bytes).
-pub fn read_message(r: &mut impl std::io::BufRead) -> std::io::Result<Option<Value>> {
+/// The most bytes of one message body the server reads: a larger `Content-Length` ends the
+/// connection (the stream cannot be read on from it) instead of allocating it.
+pub const MAX_MESSAGE: usize = 64 << 20;
+
+/// What one frame holds.
+#[derive(Debug)]
+pub enum Frame {
+    /// A JSON value.
+    Message(Value),
+    /// A well-framed body that is not JSON (invalid UTF-8, malformed JSON, a lone surrogate): the
+    /// server answers -32700 and reads on (JSON-RPC 2.0, "Error object").
+    Parse(String),
+}
+
+/// Read one frame (`Content-Length: n` headers, a blank line, n bytes). An `Err` is a broken
+/// frame (no length, a length above [`MAX_MESSAGE`], a short body): the stream is lost.
+pub fn read_frame(r: &mut impl std::io::BufRead) -> std::io::Result<Option<Frame>> {
+    use std::io::{BufRead, Error, ErrorKind, Read};
     let mut len = None;
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h)? == 0 {
+        let mut raw = vec![];
+        if r.by_ref().take(8192).read_until(b'\n', &mut raw)? == 0 {
             return Ok(None);
         }
+        h.push_str(&String::from_utf8_lossy(&raw));
         let h = h.trim_end();
         if h.is_empty() {
             break;
@@ -548,10 +629,34 @@ pub fn read_message(r: &mut impl std::io::BufRead) -> std::io::Result<Option<Val
             len = v.trim().parse::<usize>().ok();
         }
     }
-    let Some(n) = len else { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no Content-Length")) };
-    let mut b = vec![0; n];
-    r.read_exact(&mut b)?;
-    serde_json::from_slice(&b).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let Some(n) = len else { return Err(Error::new(ErrorKind::InvalidData, "no Content-Length")) };
+    if n > MAX_MESSAGE {
+        return Err(Error::new(ErrorKind::InvalidData, format!("Content-Length {n} is above the {MAX_MESSAGE} bytes this server reads")));
+    }
+    let mut b = vec![];
+    let got = r.by_ref().take(n as u64).read_to_end(&mut b)?;
+    if got < n {
+        return Err(Error::new(ErrorKind::UnexpectedEof, "the message ends before its Content-Length"));
+    }
+    Ok(Some(match serde_json::from_slice(&b) {
+        Ok(v) => Frame::Message(v),
+        Err(e) => Frame::Parse(e.to_string()),
+    }))
+}
+
+/// Read one framed message; a body that is not JSON is an `InvalidData` error here (the server's
+/// loop uses [`read_frame`] and answers it).
+pub fn read_message(r: &mut impl std::io::BufRead) -> std::io::Result<Option<Value>> {
+    match read_frame(r)? {
+        Some(Frame::Message(v)) => Ok(Some(v)),
+        Some(Frame::Parse(e)) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        None => Ok(None),
+    }
+}
+
+/// The answer to a body that is not JSON: -32700 with a null id.
+pub fn parse_error(detail: &str) -> Value {
+    error(&Value::Null, -32700, &format!("parse error: {detail}"))
 }
 
 /// Write one framed message.

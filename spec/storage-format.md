@@ -61,9 +61,18 @@ state; `CURRENT` is replaced by writing `CURRENT.tmp` and renaming it.
 ## Table
 
 ```
-table  = data_block* filter_partition* index_partition* top_index footer   (format 3)
+table  = (data_block filter_partition)* index_partition* top_index footer   (format 3)
 table  = data_block* filter_partition* index_block footer                  (format 2, read only)
 ```
+
+The order of the parts and the zero padding between them are the writer's choice and a reader takes
+every location from the index (it never assumes that parts are adjacent or in order). The writer
+of a table with a block size of 4096 bytes or more starts every data block and every index partition
+at a multiple of 4096, writes a block's filter partition immediately after the block, and closes a
+data block (with its trailer and its filter partition) and an index partition before they exceed the
+block size and 4096 bytes: a lookup then touches the pages of the disk its block needs. Tables
+written before 2026-12-13 hold the data blocks, then all filter partitions, then the index
+partitions, without padding.
 
 Entries are ordered by key ascending, then version descending.
 
@@ -172,6 +181,10 @@ entry = klen:u32be  key:klen bytes  0x00                       ; the key did not
    durable.
 3. Each tree's marker is removed.
 4. The decision is removed.
+
+For a recovery cut spanning several trees, a prepare's HLC is strictly before the
+next prepare and the decision's HLC; marker removals take strictly newer versions
+than the decision, including after a crash. See [operational utilities](operational-utilities.md).
 
 **Recovery.** When a tree is opened, every marker in it is looked at. If the system's tree
 holds the decision with the same `txid`, the marker is removed: the writes stand. If it

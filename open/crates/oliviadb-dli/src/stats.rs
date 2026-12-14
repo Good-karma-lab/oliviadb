@@ -119,7 +119,7 @@ pub struct CallKey {
 
 #[derive(Debug, Clone, Default)]
 pub struct CallStats {
-    pub rows: HashMap<CallKey, Counter>,
+    pub rows: oliviadb_core::fxhash::FxHashMap<CallKey, Counter>,
     /// Programs scheduled, by PSB.
     pub scheduled: HashMap<String, u64>,
     /// Wall-clock milliseconds since 1970 of the start (or the last reset).

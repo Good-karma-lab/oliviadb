@@ -25,6 +25,7 @@
 use crate::dbd::{Access, InsertRule};
 use crate::index::SecIndex;
 use crate::lock::{LockMode, LockOutcome};
+use crate::mutation::{self, Mutation};
 use crate::pcb::{DB_MASK_FIXED, DbMask, IO_MASK_LEN, IoMask, Runtime};
 use crate::psb::{PcbDef, PcbKind, Psb};
 use crate::ssa::{self, Cond, Op, Qual, Ssa, SsaField, SsaSchema, SsaSeg};
@@ -37,10 +38,11 @@ mod inquire;
 mod multipos;
 mod stat;
 pub use inquire::MaskUpdate;
+use oliviadb_core::fxhash::FxHashMap;
 use oliviadb_core::pathkey::{Comp, key_successor, ordinal_between, prefix_successor};
 use oliviadb_core::{Db, Txn};
 pub use stat::{PoolCounters, stat_io_len};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Commit a load (PROCOPT=L) unit of work every this many inserts: load programs have no
@@ -165,6 +167,27 @@ pub enum PcbRef {
     Db(usize),
 }
 
+/// Maximum length of an ordered database-call group (spec/dli-programs.md 3.7).
+pub const MAX_CALL_GROUP: usize = 4096;
+
+/// The two supported group shapes: an insert run, or a mutation followed by a get hold.
+/// The function codes have already been decoded from the program's character set.
+pub fn call_group_shape(funcs: &[Vec<u8>]) -> bool {
+    let trim = |s: &[u8]| s.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    let is = |i: usize, code: &[u8]| funcs.get(i).is_some_and(|s| &s[..trim(s)] == code);
+    (1..=MAX_CALL_GROUP).contains(&funcs.len())
+        && ((0..funcs.len()).all(|i| is(i, b"ISRT"))
+            || (funcs.len() == 2 && (is(0, b"REPL") || is(0, b"DLET")) && (is(1, b"GHU") || is(1, b"GHN") || is(1, b"GHNP"))))
+}
+
+/// The shape of a group closed by a commit point: an insert run, one REPL or one DLET
+/// (spec/dli-programs.md 3.7).
+pub fn call_group_sync_shape(funcs: &[Vec<u8>]) -> bool {
+    let trim = |s: &[u8]| s.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    let is = |i: usize, code: &[u8]| funcs.get(i).is_some_and(|s| &s[..trim(s)] == code);
+    (1..=MAX_CALL_GROUP).contains(&funcs.len()) && ((0..funcs.len()).all(|i| is(i, b"ISRT")) || (funcs.len() == 1 && (is(0, b"REPL") || is(0, b"DLET"))))
+}
+
 /// A segment held by a get hold call (one per level of a path call).
 #[derive(Debug, Clone)]
 struct HeldSeg {
@@ -172,6 +195,10 @@ struct HeldSeg {
     vt: usize,
     io_off: usize,
     io_len: usize,
+    /// The segment's stored data as the get hold read it from the committed state at the read
+    /// version `.0` (the transaction had no write of its own under the key): a REPL takes the old
+    /// data from here while that is still what a read of the key gives, instead of looking it up.
+    base: Option<(u64, Arc<[u8]>)>,
 }
 
 pub struct PcbState {
@@ -195,7 +222,7 @@ pub struct PcbState {
     /// The segments held by the last successful get hold call.
     hold: Option<Vec<HeldSeg>>,
     /// Load mode: the last key inserted for each segment type.
-    last_loaded: HashMap<usize, Vec<u8>>,
+    last_loaded: FxHashMap<usize, Vec<u8>>,
 
     /// HSAM/SHSAM load: the output data set is rewritten (emptied at the first ISRT).
     rewrite: bool,
@@ -235,6 +262,11 @@ pub struct ReadAheadMark {
 }
 
 impl ReadAheadMark {
+    /// The program's call count at the mark.
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
     /// The PCB's positional locks at the mark.
     pub fn locks(&self) -> &[Vec<u8>] {
         &self.locks
@@ -315,9 +347,14 @@ pub struct Program {
     stat_pos: Option<(usize, stat::Kind)>,
     /// Calls run ahead of the program now ([`Program::speculate`]).
     speculating: bool,
+    /// The read-ahead's forward scan ([`Program::next_any`]).
+    scan: Option<ScanBuf>,
+    /// The data of ancestors a search read, valid while nothing visible to the program changed
+    /// ([`Program::anc_data`]).
+    anc: std::sync::Mutex<AncCache>,
     /// The statistics rows of the program's calls, by PCB (`usize::MAX` the I/O PCB) and
     /// function code bytes, made once.
-    keys: HashMap<(usize, [u8; 4]), crate::stats::CallKey>,
+    keys: FxHashMap<(usize, [u8; 4]), crate::stats::CallKey>,
     /// Per store tree: the codec of version headers (`crate::meta`), when the tree has
     /// stores that keep them.
     codecs: Vec<Option<Arc<crate::meta::MetaCodec>>>,
@@ -370,6 +407,58 @@ struct FirstRoot {
     // Database epoch, read timestamp, and transaction seek epoch.
     epoch: (u64, u64, u64),
     key: Vec<u8>,
+}
+
+/// Entries a read-ahead's scan takes from the cursor at a time.
+const SCAN_AHEAD: usize = 64;
+
+/// The entries of a PCB's space, in key order, from `from` on, within `scope`: what the
+/// calls of one read-ahead walk instead of a cursor of their own.
+/// Ancestor segments' data of one physical PCB, kept across the calls of a walk: a GN that
+/// qualifies on a parent looks the parent up once, not once per candidate. Valid for one
+/// state of the database tree (its epoch, the program's read timestamp and the
+/// program's own buffered writes); anything else clears it.
+#[derive(Default)]
+struct AncCache {
+    stamp: Option<(usize, usize, u64, u64, u64)>,
+    map: FxHashMap<Vec<u8>, Arc<Vec<u8>>>,
+}
+
+/// Entries kept at most.
+const ANC_MAX: usize = 256;
+
+struct ScanBuf {
+    pcb: usize,
+    scope: Vec<u8>,
+    from: Vec<u8>,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    pos: usize,
+    /// The entries run to the end of the scope.
+    end: bool,
+    filled: bool,
+}
+
+impl ScanBuf {
+    /// Read the entries at or after `at` (one seek, then steps), within the scope.
+    fn refill(&mut self, c: &mut dyn Cursor, at: &[u8]) -> Result<()> {
+        self.entries.clear();
+        self.pos = 0;
+        self.from = at.to_vec();
+        self.filled = true;
+        self.end = false;
+        c.seek(at)?;
+        loop {
+            if !c.valid() || !c.key().starts_with(&self.scope) {
+                self.end = true;
+                return Ok(());
+            }
+            self.entries.push((c.key().to_vec(), c.value().to_vec()));
+            if self.entries.len() >= SCAN_AHEAD {
+                return Ok(());
+            }
+            c.next()?;
+        }
+    }
 }
 
 fn seek_or_end(c: &mut dyn Cursor, to: Option<Vec<u8>>) -> oliviadb_core::Result<bool> {
@@ -508,7 +597,9 @@ impl Program {
             sched_na: vec![],
             stat_pos: None,
             speculating: false,
-            keys: HashMap::new(),
+            scan: None,
+            anc: std::sync::Mutex::new(AncCache::default()),
+            keys: FxHashMap::default(),
             dlets: vec![],
             first_root: None,
         };
@@ -663,7 +754,7 @@ impl Program {
             resume: Resume::Start,
             parent: None,
             hold: None,
-            last_loaded: HashMap::new(),
+            last_loaded: FxHashMap::default(),
 
             rewrite: false,
             seq_out: None,
@@ -1063,9 +1154,12 @@ impl Program {
     /// its record's lock before it gives the segment, or returns [`Status::WAIT`] having
     /// changed nothing.
     ///
+    /// A call run ahead of the program ([`Program::speculate`]) is made the same way: the
+    /// lock table keeps each program's read-ahead state apart.
+    ///
     /// `None`: not such a call (the I/O PCB, an update, GSAM, Fast Path, a PCB read in two
-    /// ways or with multiple positioning, an unavailable database, a program that ended,
-    /// calls run ahead): make it with [`Program::call`]. The status is that call's.
+    /// ways or with multiple positioning, an unavailable database, a program that ended):
+    /// make it with [`Program::call`]. The status is that call's.
     pub fn call_shared(&mut self, sys: &System, func: &[u8], pcb: PcbRef, mem: &mut [u8], io: &mut [u8], ssas: &[&[u8]]) -> Option<Status> {
         let PcbRef::Db(i) = pcb else { return None };
         let decoded = self.rt.charset.decode(&func[..func.len().min(4)]);
@@ -1076,9 +1170,6 @@ impl Program {
         let p = self.pcbs.get(i)?;
         let full_function = p.space.as_ref().is_some_and(|sp| sp.store().is_none_or(|st| !matches!(st.dbd.access, Access::Dedb | Access::Msdb)));
         if !full_function || p.gsam.is_some() || p.msdb.is_some() || p.two_readings || p.multi.is_some() || sys.unavailable.contains(&p.def.dbd) {
-            return None;
-        }
-        if self.speculating {
             return None;
         }
         // As call_once does for these calls before it dispatches them.
@@ -1105,9 +1196,12 @@ impl Program {
             st
         };
         // As call does after call_once.
-        let id = self.id;
-        let key = self.call_key(func, pcb);
-        sys.stats.record(id, key, st, t0.elapsed());
+        // A call run ahead is counted when the program is given its result.
+        if !self.speculating {
+            let id = self.id;
+            let key = self.call_key(func, pcb);
+            sys.stats.record(id, key, st, t0.elapsed());
+        }
         if st != Status::WAIT {
             for c in self.codecs.iter().flatten() {
                 c.set_next(None);
@@ -1148,6 +1242,13 @@ impl Program {
             && !p.msdb_view
     }
 
+    /// How many segment types PCB `i` is sensitive to (0 for a PCB that is not a database
+    /// PCB of this program): with one, a program has no dependents to walk under a segment
+    /// it read, so no read-ahead of its GNPs is worth running.
+    pub fn sensitive_types(&self, i: usize) -> usize {
+        self.pcbs.get(i).map_or(0, |p| p.sens.iter().filter(|s| **s).count())
+    }
+
     /// What a read-ahead call on PCB `i` may change, to put it back when the program is not
     /// given its result ([`Program::read_ahead_restore`]): its position, and as its
     /// positional locks the ones the program would hold had it made the calls so far itself.
@@ -1163,14 +1264,14 @@ impl Program {
             calls: self.calls,
             locks: {
                 let l = sys.locks();
-                l.ahead_own().unwrap_or_else(|| l.positional(self.id, i))
+                l.ahead_own(self.id).unwrap_or_else(|| l.positional(self.id, i))
             },
         }
     }
 
     /// Put the program back where `m` was taken: the PCB's position and positional locks
     /// (the read-ahead's extra share locks go).
-    pub fn read_ahead_restore(&mut self, sys: &mut System, m: &ReadAheadMark) {
+    pub fn read_ahead_restore(&mut self, sys: &System, m: &ReadAheadMark) {
         let p = &mut self.pcbs[m.pcb];
         p.cur = m.cur.clone();
         p.resume = m.resume.clone();
@@ -1180,8 +1281,38 @@ impl Program {
         self.calls = m.calls;
         sys.locks().set_positional(self.id, m.pcb, m.locks.clone());
         if self.speculating {
-            sys.locks().set_ahead_own(m.locks.clone());
+            sys.locks().set_ahead_own(self.id, m.locks.clone());
         }
+    }
+
+    /// Whether an update call on PCB `i` leaves the segments a read-ahead of it ran ahead to
+    /// as they are (a REPL on a physical database: it changes the data of the segment the
+    /// program holds, not the hierarchic sequence after it). Logical views and secondary
+    /// indexes are not: their other paths see the change.
+    pub fn read_ahead_repl_ok(&self, i: usize) -> bool {
+        self.pcbs.get(i).is_some_and(|p| matches!(p.space.as_deref(), Some(Space::Phys(_))))
+    }
+
+    /// Put the PCB's position back to where `m` was taken, leaving the program's locks and
+    /// call count as they are ([`Program::read_ahead_restore`] sets those too): for a
+    /// read-ahead kept across an update call.
+    pub fn read_ahead_move(&mut self, m: &ReadAheadMark) {
+        let p = &mut self.pcbs[m.pcb];
+        p.cur = m.cur.clone();
+        p.resume = m.resume.clone();
+        p.parent = m.parent.clone();
+        p.hold = m.hold.clone();
+        self.ix_at = m.ix_at.clone();
+    }
+
+    /// The program's call count, and set it (a read-ahead put back keeps the calls the
+    /// program made meanwhile).
+    pub fn call_count(&self) -> u64 {
+        self.calls
+    }
+
+    pub fn set_call_count(&mut self, n: u64) {
+        self.calls = n;
     }
 
     /// Calls from now on run ahead of the program (`true`) or as its own (`false`): ahead,
@@ -1189,9 +1320,10 @@ impl Program {
     /// nothing (no wait, no deadlock check), the share locks it gets are added to the PCB's,
     /// and the call is not counted in the call statistics until the program is given its
     /// result ([`Program::record_call`]).
-    pub fn speculate(&mut self, sys: &mut System, on: bool) {
+    pub fn speculate(&mut self, sys: &System, on: bool) {
         self.speculating = on;
-        sys.locks().set_ahead(on.then_some(self.id));
+        self.scan = None;
+        sys.locks().set_ahead(self.id, on);
     }
 
     /// The program's number in the lock table.
@@ -1835,6 +1967,10 @@ impl Program {
     /// Programming, SC19-3646-04, "Specifying the DB PCB mask", Table 35 notes 2, 6, 7 and
     /// 9, PDF p.247-248).
     fn report_key(&mut self, i: usize, mask: &mut DbMask, key: &[u8]) {
+        self.report_key_with_kfb(i, mask, key, true);
+    }
+
+    fn report_key_with_kfb(&mut self, i: usize, mask: &mut DbMask, key: &[u8], write_kfb: bool) {
         let space = self.pcbs[i].space.clone().unwrap();
         if !space.split(key, &mut self.comps) || self.comps.is_empty() {
             return;
@@ -1843,9 +1979,11 @@ impl Program {
         let v = &self.pcbs[i].vtypes[vt];
         mask.level(v.level);
         mask.segname(&v.name);
-        let kfb = space.kfb(key, &self.comps);
-        mask.kfb_len(kfb.len());
-        mask.kfb_at(0, &kfb);
+        if write_kfb {
+            let kfb = space.kfb(key, &self.comps);
+            mask.kfb_len(kfb.len());
+            mask.kfb_at(0, &kfb);
+        }
     }
 
     fn report_none(mask: &mut DbMask) {
@@ -2145,12 +2283,85 @@ impl Program {
         Ok(q.eval(value, be))
     }
 
+    /// The data of the segment at `pre` (an ancestor of a candidate of [`Program::search`]):
+    /// from the cache when the tree is in the state the cache was filled in, else a point get.
+    /// Only a physical database is cached.
+    fn anc_data(&self, i: usize, sys: &System, space: &Space, pre: &[u8]) -> Result<Option<Arc<Vec<u8>>>> {
+        let dx = self.dx(i);
+        if !matches!(space, Space::Phys(_)) {
+            return Ok(space.get(Rd::new(&self.txns, sys, dx), pre)?.map(Arc::new));
+        }
+        let stamp = (i, dx, sys.db_at(dx).epoch(), self.txns[dx].read_ts, self.txns[dx].seek_epoch());
+        {
+            let mut c = self.anc.lock().unwrap();
+            if c.stamp != Some(stamp) {
+                c.map.clear();
+                c.stamp = Some(stamp);
+            } else if let Some(d) = c.map.get(pre) {
+                return Ok(Some(Arc::clone(d)));
+            }
+        }
+        let d = space.get(Rd::new(&self.txns, sys, dx), pre)?.map(Arc::new);
+        if let Some(d) = &d {
+            let mut c = self.anc.lock().unwrap();
+            if c.stamp == Some(stamp) {
+                if c.map.len() >= ANC_MAX {
+                    c.map.clear();
+                }
+                c.map.insert(pre.to_vec(), Arc::clone(d));
+            }
+        }
+        Ok(d)
+    }
+
     /// Search forward from `start` for the first node of the last level's type whose
     /// path satisfies every level. Levels `0..fixed.len()` are already established
     /// (their prefixes are given) and `scope` bounds the search. `from` is the PCB's
     /// position (its satisfied ancestors count for GE feedback).
     #[allow(clippy::too_many_arguments)]
     fn search(&self, i: usize, sys: &System, levels: &[Level], fixed: &[Vec<u8>], start: &[u8], scope: &[u8], from: Option<&[u8]>) -> Result<Outcome> {
+        // A walk over one segment type of a grouped database reads that type's group only; a
+        // search that finds nothing is repeated over every group, so that the outcome (the
+        // status, the position after a failure) is the one the clustered layout gives.
+        if let Some(mask) = self.walk_mask(i, levels, fixed, scope) {
+            let r = self.search_inner(i, sys, levels, fixed, start, scope, from, Some(mask))?;
+            if matches!(r, Outcome::Found(..)) {
+                return Ok(r);
+            }
+        }
+        self.search_inner(i, sys, levels, fixed, start, scope, from, None)
+    }
+
+    /// The data set group a search for the last level's type can be limited to: the
+    /// call walks the whole database, the levels above the target need nothing of the
+    /// segments they name (unqualified, no command codes), and the target is not in the
+    /// primary group (a segment's ancestors exist whenever it does). A GN/GHN returns the next
+    /// segment of the SSA's type after the position in hierarchic sequence whatever its
+    /// ancestors, which are only checked against their own SSAs (Application Programming APIs,
+    /// SC19-3647-04, "GN/GHN call", PDF p.27).
+    fn walk_mask(&self, i: usize, levels: &[Level], fixed: &[Vec<u8>], scope: &[u8]) -> Option<u64> {
+        let (Some(Space::Phys(st)), None) = (self.pcbs[i].space.as_deref(), &self.pcbs[i].restrict) else { return None };
+        let (k, last) = (levels.len(), levels.last()?);
+        let g = st.dbd.segments.get(last.vt)?.group;
+        if !st.grouped() || g == 0 || !fixed.is_empty() || scope.len() > NS_LEN {
+            return None;
+        }
+        let plain = |l: &Level| l.qual.is_none() && l.lo.is_none() && l.hi.is_none() && !l.first && !l.last && l.rptr.is_none();
+        levels[..k - 1].iter().all(plain).then_some(1 << g)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner(
+        &self,
+        i: usize,
+        sys: &System,
+        levels: &[Level],
+        fixed: &[Vec<u8>],
+        start: &[u8],
+        scope: &[u8],
+        from: Option<&[u8]>,
+        masked: Option<u64>,
+    ) -> Result<Outcome> {
         let dx = self.dx(i);
         let space = self.pcbs[i].space.clone().unwrap();
         let k = levels.len();
@@ -2168,20 +2379,25 @@ impl Program {
                     break;
                 }
                 let pre = &cur[..c.end];
-                match space.get(Rd::new(&self.txns, sys, dx), pre)? {
-                    Some(d) if self.qualifies(i, sys, &levels[j], pre, &d)? => {}
-                    _ => break,
+                if masked.is_none() || levels[j].qual.is_some() {
+                    match self.anc_data(i, sys, &space, pre)? {
+                        Some(d) if self.qualifies(i, sys, &levels[j], pre, &d)? => {}
+                        _ => break,
+                    }
                 }
                 deepest_level = j + 1;
                 deepest = Some(pre.to_vec());
             }
         }
         let mut it = self.pcb_cursor(i, &space, Rd::new(&self.txns, sys, dx));
+        it.restrict_groups(masked);
         it.seek(start)?;
         let mut stop: Option<Vec<u8>> = None;
         let mut examined: Option<Vec<u8>> = None;
         // Command code L: parents whose last qualifying twin was already found.
+        let probe = oliviadb_observe::dli_probe();
         let mut l_done: Vec<Option<Vec<u8>>> = vec![None; k];
+        let (mut key, mut value): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         loop {
             if !it.valid() {
                 return Ok(Outcome::NotFound { deepest, eod: scope.len() <= NS_LEN, stop, examined });
@@ -2193,8 +2409,13 @@ impl Program {
                 let s = stop.or_else(|| Some(it.key().to_vec()));
                 return Ok(Outcome::NotFound { deepest, eod: scope.len() <= NS_LEN, stop: s, examined });
             }
-            let key = it.key().to_vec();
-            let value = it.value().to_vec();
+            if let Some(probe) = &probe {
+                probe.visit();
+            }
+            key.clear();
+            key.extend_from_slice(it.key());
+            value.clear();
+            value.extend_from_slice(it.value());
             if !space.split(&key, &mut comps) {
                 return Err(Error::Engine(oliviadb_core::Error::Corruption("undecodable segment key".into())));
             }
@@ -2212,7 +2433,13 @@ impl Program {
                     jump = Some(prefix_successor(pre));
                     break;
                 }
-                examined = Some(pre.to_vec());
+                match &mut examined {
+                    Some(e) => {
+                        e.clear();
+                        e.extend_from_slice(pre);
+                    }
+                    None => examined = Some(pre.to_vec()),
+                }
                 if verified.len() > j && verified[j] == pre {
                     continue;
                 }
@@ -2263,8 +2490,14 @@ impl Program {
                         break;
                     }
                 }
-                let data = if j == n - 1 { value.clone() } else { space.get(Rd::new(&self.txns, sys, dx), pre)?.unwrap_or_default() };
-                if !self.qualifies(i, sys, lv, pre, &data)? {
+                let anc;
+                let data: &[u8] = if j == n - 1 {
+                    &value
+                } else {
+                    anc = if masked.is_some() && lv.qual.is_none() { None } else { self.anc_data(i, sys, &space, pre)? };
+                    anc.as_deref().map_or(&[][..], |v| v.as_slice())
+                };
+                if !self.qualifies(i, sys, lv, pre, data)? {
                     jump = Some(prefix_successor(pre));
                     break;
                 }
@@ -2307,7 +2540,7 @@ impl Program {
                         jump = Some(prefix_successor(pre));
                         break;
                     }
-                    return Ok(Outcome::Found(pre.to_vec(), value));
+                    return Ok(Outcome::Found(pre.to_vec(), std::mem::take(&mut value)));
                 }
                 if j + 1 >= deepest_level {
                     deepest_level = j + 1;
@@ -2328,9 +2561,24 @@ impl Program {
     /// The next sensitive node at or after `start` within `scope`, in hierarchic sequence
     /// (top to bottom, left to right: Application Programming APIs, SC19-3647-04, "GN/GHN
     /// call", PDF p.27).
-    fn next_any(&self, i: usize, sys: &System, start: &[u8], scope: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    fn next_any(&mut self, i: usize, sys: &System, start: &[u8], scope: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let dx = self.dx(i);
         let space = self.pcbs[i].space.clone().unwrap();
+        let probe = oliviadb_observe::dli_probe();
+        // A call run ahead of the program reads from a buffer of the entries after its start
+        // ([`ScanBuf`]): the calls of one read-ahead are one forward scan, not a cursor opened
+        // and sought for each.
+        if self.speculating {
+            let mut buf = match self.scan.take() {
+                Some(b) if b.pcb == i && b.scope == scope => b,
+                _ => ScanBuf { pcb: i, scope: scope.to_vec(), from: vec![], entries: vec![], pos: 0, end: false, filled: false },
+            };
+            let r = self.next_any_buffered(i, sys, dx, &space, &mut buf, start, probe.as_ref());
+            if r.is_ok() {
+                self.scan = Some(buf);
+            }
+            return r;
+        }
         let sens = &self.pcbs[i].sens;
         let mut it = self.pcb_cursor(i, &space, Rd::new(&self.txns, sys, dx));
         it.seek(start)?;
@@ -2338,6 +2586,9 @@ impl Program {
         loop {
             if !it.valid() || !it.key().starts_with(scope) {
                 return Ok(None);
+            }
+            if let Some(probe) = &probe {
+                probe.visit();
             }
             let key = it.key().to_vec();
             if !space.split(&key, &mut comps) {
@@ -2350,6 +2601,64 @@ impl Program {
                     }
                 }
                 None => return Ok(Some((key, it.value().to_vec()))),
+            }
+        }
+    }
+
+    /// [`Program::next_any`] for a call run ahead: the same walk over the same keys, taken
+    /// from `buf` (filled from the PCB's cursor by one seek and up to [`SCAN_AHEAD`] steps).
+    /// Nothing changes while a read-ahead runs (it holds the system shared, and the buffer is
+    /// dropped when it ends, [`Program::speculate`]).
+    #[allow(clippy::too_many_arguments)]
+    fn next_any_buffered(
+        &self,
+        i: usize,
+        sys: &System,
+        dx: usize,
+        space: &Space,
+        buf: &mut ScanBuf,
+        start: &[u8],
+        probe: Option<&oliviadb_observe::DliProbe>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let sens = &self.pcbs[i].sens;
+        let mut comps = vec![];
+        let mut at = start.to_vec();
+        loop {
+            // The first buffered entry at or after `at`.
+            if !buf.filled || at.as_slice() < buf.from.as_slice() {
+                buf.refill(self.pcb_cursor(i, space, Rd::new(&self.txns, sys, dx)).as_mut(), &at)?;
+            }
+            let mut p = buf.pos.min(buf.entries.len());
+            while p > 0 && buf.entries[p - 1].0.as_slice() >= at.as_slice() {
+                p -= 1;
+            }
+            while p < buf.entries.len() && buf.entries[p].0.as_slice() < at.as_slice() {
+                p += 1;
+            }
+            buf.pos = p;
+            if p == buf.entries.len() {
+                if buf.end {
+                    return Ok(None);
+                }
+                buf.refill(self.pcb_cursor(i, space, Rd::new(&self.txns, sys, dx)).as_mut(), &at)?;
+                if buf.entries.is_empty() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let (key, value) = &buf.entries[p];
+            if let Some(probe) = probe {
+                probe.visit();
+            }
+            if !space.split(key, &mut comps) {
+                return Err(Error::Engine(oliviadb_core::Error::Corruption("undecodable segment key".into())));
+            }
+            match comps.iter().position(|c| !sens[c.ty]) {
+                Some(j) => match prefix_successor(&key[..comps[j].end]) {
+                    Some(k) => at = k,
+                    None => return Ok(None),
+                },
+                None => return Ok(Some((key.clone(), value.clone()))),
             }
         }
     }
@@ -2410,7 +2719,9 @@ impl Program {
             let at = off.min(io.len());
             let len = self.write_user(i, c.ty, val, &mut io[at..]);
             if hold {
-                held.push(HeldSeg { key: pre.to_vec(), vt: c.ty, io_off: off, io_len: len });
+                let txn = &self.txns[dx];
+                let base = (is_target && matches!(space.as_ref(), Space::Phys(_)) && !txn.writes().contains_key(pre)).then(|| (txn.read_ts, Arc::from(val)));
+                held.push(HeldSeg { key: pre.to_vec(), vt: c.ty, io_off: off, io_len: len, base });
             }
             off += len;
         }
@@ -2508,7 +2819,12 @@ impl Program {
             // SSAs at higher levels are checked against the current position below
             // (Application Programming APIs, IMS 15.5, "GNP/GHNP call", Usage).
             if let Some(last) = parsed.last() {
-                if self.pcbs[i].vtypes[last.seg].level as usize <= parent_comps.len() {
+                let bad_level = if mutation::active(Mutation::GnpBoundaryLevelEq) {
+                    (self.pcbs[i].vtypes[last.seg].level as usize) < parent_comps.len()
+                } else {
+                    (self.pcbs[i].vtypes[last.seg].level as usize) <= parent_comps.len()
+                };
+                if bad_level {
                     Self::report_none(mask);
                     return Ok(Status::GP);
                 }
@@ -2522,6 +2838,16 @@ impl Program {
                 }
             }
         }
+        let probe = oliviadb_observe::dli_probe();
+        if let Some(probe) = &probe {
+            let path = parsed.last().map(|s| self.vpath(i, s.seg)).unwrap_or_default();
+            let path = path.into_iter().map(|t| self.pcbs[i].vtypes[t].name.clone()).collect();
+            let index = match space.as_ref() {
+                Space::Sec(s) => s.index.name.clone(),
+                _ => "primary".to_owned(),
+            };
+            probe.path(path, index);
+        }
         let pcb_resume = self.pcbs[i].resume.clone();
         let parent_key = self.pcbs[i].parent.clone();
         let after = |p: &Vec<u8>| -> Vec<u8> {
@@ -2533,6 +2859,9 @@ impl Program {
             }
         };
         if parsed.is_empty() {
+            if let Some(probe) = &probe {
+                probe.access("sequence");
+            }
             let (start, scope): (Option<Vec<u8>>, Vec<u8>) = match base {
                 Func::Gu => (Some(ns.clone()), ns.clone()),
                 Func::Gn => match &pcb_resume {
@@ -2545,10 +2874,18 @@ impl Program {
                     (Some(after(&p)), p)
                 }
             };
-            let found = match start {
-                Some(s) => self.next_any(i, sys, &s, &scope)?,
+            let mut found = match start.as_ref() {
+                Some(s) => self.next_any(i, sys, s, &scope)?,
                 None => None,
             };
+            if found.is_none()
+                && base == Func::Gnp
+                && mutation::active(Mutation::GnpBoundaryLeakOne)
+                && cur.as_deref().is_none_or(|c| c.starts_with(&scope))
+                && let Some(s) = start.as_ref()
+            {
+                found = self.next_any(i, sys, s, &ns)?;
+            }
             return Ok(match found {
                 Some((key, data)) => {
                     let mode = if f.hold() { LockMode::Hold } else { LockMode::Share };
@@ -2566,10 +2903,12 @@ impl Program {
                         let (la, ta) = (cur_comps.len(), cur_comps.last().unwrap().ty);
                         let (lb, tb) = (b.len(), b.last().map_or(0, |c| c.ty));
                         self.comps = b;
-                        if lb < la {
-                            st = Status::GA;
-                        } else if lb == la && ta != tb {
-                            st = Status::GK;
+                        if !mutation::active(Mutation::StatusGaGkAsOk) {
+                            if lb < la {
+                                st = Status::GA;
+                            } else if lb == la && ta != tb {
+                                st = Status::GK;
+                            }
                         }
                     }
                     self.found(i, sys, mask, io, f, &key, &data, &[], None)?;
@@ -2582,11 +2921,11 @@ impl Program {
                         p.resume = Resume::Start;
                         p.cur = None;
                         p.parent = None;
-                        Status::GB
+                        if mutation::active(Mutation::StatusGbAsGe) { Status::GE } else { Status::GB }
                     }
                     Func::Gnp => {
                         let p = parent_key.unwrap();
-                        self.report_key(i, mask, &p);
+                        self.report_key_with_kfb(i, mask, &p, !mutation::active(Mutation::KfbSkipGe));
                         self.pcbs[i].resume = Resume::From(prefix_successor(&p).unwrap_or_else(|| key_successor(&p)));
                         Status::GE
                     }
@@ -2629,7 +2968,7 @@ impl Program {
             let p = parent_key.clone().unwrap();
             let ok = parent_comps.len() < path.len() && parent_comps.iter().enumerate().all(|(j, c)| c.ty == path[j]);
             if !ok {
-                self.report_key(i, mask, &p);
+                self.report_key_with_kfb(i, mask, &p, !mutation::active(Mutation::KfbSkipGe));
                 return Ok(Status::GE);
             }
             fixed = parent_comps.iter().map(|c| p[..c.end].to_vec()).collect();
@@ -2648,7 +2987,7 @@ impl Program {
                 };
                 if !ok {
                     self.pcbs[i].hold = prev_hold;
-                    self.report_key(i, mask, &p);
+                    self.report_key_with_kfb(i, mask, &p, !mutation::active(Mutation::KfbSkipGe));
                     return Ok(Status::GE);
                 }
             }
@@ -2729,6 +3068,10 @@ impl Program {
             && let Some(k) = self.exact_key(i, &levels)
             && let Some(data) = self.txns[dx].get(sys.db_at(dx), &k)?
         {
+            if let Some(probe) = &probe {
+                probe.access("point");
+                probe.visit();
+            }
             let mode = if f.hold() { LockMode::Hold } else { LockMode::Share };
             if let Err(st) = self.lock(sys, i, &k, mode) {
                 self.pcbs[i].hold = prev_hold;
@@ -2757,11 +3100,27 @@ impl Program {
         } else {
             None
         };
+        if let Some(probe) = &probe {
+            probe.access("key_range");
+        }
         let seek = self.first_root.as_ref().filter(|h| h.pcb == i && Some(h.epoch) == root_epoch).map(|h| h.key.as_slice()).or(start.as_deref());
-        let outcome = match seek {
+        let mut outcome = match seek {
             Some(s) => self.search(i, sys, &levels, &fixed, s, &scope, from.as_deref())?,
             None => Outcome::NotFound { deepest: None, eod: true, stop: None, examined: None },
         };
+        if matches!(outcome, Outcome::NotFound { .. })
+            && base == Func::Gnp
+            && mutation::active(Mutation::GnpBoundaryLeakOne)
+            && cur.as_deref().is_none_or(|c| c.starts_with(&scope))
+            && let Some(s) = seek
+        {
+            let leak_fixed = &fixed[..fixed.len().saturating_sub(1)];
+            let leak_scope = leak_fixed.last().cloned().unwrap_or_else(|| ns.clone());
+            let leaked = self.search(i, sys, &levels, leak_fixed, s, &leak_scope, from.as_deref())?;
+            if matches!(leaked, Outcome::Found(..)) {
+                outcome = leaked;
+            }
+        }
         // Program isolation: a segment another program inserted and has not committed,
         // lying where this call would look (from its start up to what it found, or to the
         // end of its scope), makes the call wait for that program's sync point.
@@ -2770,21 +3129,25 @@ impl Program {
         {
             // A seek hint skips only absent *visible* keys, not another program's
             // pending inserts: the lock/read-ahead range still starts at the original key.
-            let lo = from.clone().or(start.clone()).unwrap_or_else(|| scope.clone());
-            let hi = match &outcome {
-                Outcome::Found(k, _) => Some(k.clone()),
-                _ => prefix_successor(&scope),
+            let lo: &[u8] = from.as_deref().or(start.as_deref()).unwrap_or(&scope);
+            let succ;
+            let hi: Option<&[u8]> = match &outcome {
+                Outcome::Found(k, _) => Some(k.as_slice()),
+                _ => {
+                    succ = prefix_successor(&scope);
+                    succ.as_deref()
+                }
             };
             // Run ahead of the program: where the call looked, so that another program's
             // insert there takes the read-ahead back first (`LockManager::insert_waits`).
-            let ahead_stop = self.speculating && !sys.locks().ahead_scan(self.id, dx, &lo, hi.as_deref());
+            let ahead_stop = self.speculating && !sys.locks().ahead_scan(self.id, dx, lo, hi);
             if ahead_stop {
                 self.pcbs[i].hold = prev_hold;
                 return Ok(Status::WAIT);
             }
             // Uncommitted inserts are made with the system held alone: none at all is known
             // without the lock table.
-            let pending = if sys.any_pending() { sys.locks().pending_between(self.id, dx, &lo, hi.as_deref()) } else { None };
+            let pending = if sys.any_pending() { sys.locks().pending_between(self.id, dx, lo, hi) } else { None };
             if let Some(k) = pending
                 && let Err(st) = self.lock(sys, i, &k, LockMode::Share)
             {
@@ -2819,7 +3182,7 @@ impl Program {
                 let twin_resume = if !gb { self.after_last_twin(i, sys, &levels, fixed.len(), deepest.as_deref())? } else { None };
                 if !gb {
                     match &deepest {
-                        Some(d) => self.report_key(i, mask, d),
+                        Some(d) => self.report_key_with_kfb(i, mask, d, !mutation::active(Mutation::KfbSkipGe)),
                         None => self.report_nothing_at_root(i, mask),
                     }
                 } else {
@@ -2844,39 +3207,45 @@ impl Program {
                     p.resume = Resume::Start;
                     p.cur = None;
                     p.parent = None;
-                    Status::GB
+                    if mutation::active(Mutation::StatusGbAsGe) { Status::GE } else { Status::GB }
                 } else {
-                    // A GNP goes on after the last segment it examined; when it examined
-                    // none of the path's types, position is where it was. Table 41
-                    // (Application Programming, IMS 15.5, p.252), example 1, single
-                    // positioning: after GNP B finds no B to the right of C11, GNP C
-                    // returns C12.
-                    if let Some(r) = twin_resume {
-                        // A sequential get cannot rewind past dependents already returned.
-                        if base == Func::Gu || start.as_ref().is_some_and(|s| r >= *s) {
-                            p.resume = Resume::From(r);
-                            if base == Func::Gnp && fixed.len() + 1 < levels.len() {
-                                // Record the deepest satisfied SSA separately from parentage
-                                // (IMS 15.5 Application Programming, "Position after an
-                                // unsuccessful retrieval or ISRT call", pp. 247–248).
-                                p.cur.clone_from(&deepest);
+                    if base == Func::Gnp && mutation::active(Mutation::PosAfterGnpGeToEnd) {
+                        if let Some(parent) = parent_key {
+                            p.resume = Resume::From(prefix_successor(&parent).unwrap_or_else(|| key_successor(&parent)));
+                        }
+                    } else if !(base == Func::Gn && mutation::active(Mutation::PosAfterGnGeUnchanged)) {
+                        // A GNP goes on after the last segment it examined; when it examined
+                        // none of the path's types, position is where it was. Table 41
+                        // (Application Programming, IMS 15.5, p.252), example 1, single
+                        // positioning: after GNP B finds no B to the right of C11, GNP C
+                        // returns C12.
+                        if let Some(r) = twin_resume {
+                            // A sequential get cannot rewind past dependents already returned.
+                            if base == Func::Gu || start.as_ref().is_some_and(|s| r >= *s) {
+                                p.resume = Resume::From(r);
+                                if base == Func::Gnp && fixed.len() + 1 < levels.len() {
+                                    // Record the deepest satisfied SSA separately from parentage
+                                    // (IMS 15.5 Application Programming, "Position after an
+                                    // unsuccessful retrieval or ISRT call", pp. 247–248).
+                                    p.cur.clone_from(&deepest);
+                                }
                             }
+                        } else if base == Func::Gnp {
+                            if let Some(e) = examined {
+                                p.resume = Resume::From(key_successor(&e));
+                            }
+                        } else {
+                            p.resume = match stop {
+                                Some(s) => Resume::From(s),
+                                None => Resume::End,
+                            };
                         }
-                    } else if base == Func::Gnp {
-                        if let Some(e) = examined {
-                            p.resume = Resume::From(key_successor(&e));
+                        if base != Func::Gnp {
+                            p.cur = deepest;
+                            p.parent = None;
                         }
-                    } else {
-                        p.resume = match stop {
-                            Some(s) => Resume::From(s),
-                            None => Resume::End,
-                        };
                     }
-                    if base != Func::Gnp {
-                        p.cur = deepest;
-                        p.parent = None;
-                    }
-                    Status::GE
+                    if base == Func::Gn && mutation::active(Mutation::StatusGeAsGb) { Status::GB } else { Status::GE }
                 }
             }
         })
@@ -2925,9 +3294,11 @@ impl Program {
             let v = &self.pcbs[i].vtypes[last.ty];
             mask.level(v.level);
             mask.segname(&v.name);
-            let kfb = space.kfb(key, &comps);
-            mask.kfb_len(kfb.len());
-            mask.kfb_at(0, &kfb);
+            if !mutation::active(Mutation::KfbSkipGet) {
+                let kfb = space.kfb(key, &comps);
+                mask.kfb_len(kfb.len());
+                mask.kfb_at(0, &kfb);
+            }
         }
         let held = self.put_path(i, sys, io, key, data, levels, &comps, f.hold());
         let pkey = pmark.and_then(|j| comps.get(j).map(|c| key[..c.end].to_vec()));
@@ -2940,7 +3311,7 @@ impl Program {
         // (Application Programming APIs, SC19-3647-04, "GNP/GHNP call", PDF p.31-32, "P
         // command code", PDF p.235). The manual also sets it when a call ends GE but the P
         // level was satisfied; OliviaDB does not.
-        if f.base() != Func::Gnp || pkey.is_some() {
+        if f.base() != Func::Gnp || pkey.is_some() || mutation::active(Mutation::GnpOverwritesParentage) {
             p.parent = Some(pkey.unwrap_or_else(|| key.to_vec()));
         }
         // A get hold holds every segment the call returned (Application Programming APIs,
@@ -3133,7 +3504,7 @@ impl Program {
                 }
             }
         }
-        self.report_key(i, mask, &last_full);
+        self.report_key_with_kfb(i, mask, &last_full, !mutation::active(Mutation::KfbSkipIsrt));
         self.ssp_after(i, sys, &parsed, &last_full)?;
         let p = &mut self.pcbs[i];
         p.cur = Some(last_full.clone());
@@ -3160,6 +3531,9 @@ impl Program {
 
     /// IMS 15.5 Messages and Codes, "II": current position is just before the duplicate.
     fn ii_position(&mut self, i: usize, duplicate: Vec<u8>, parent: &[u8]) {
+        if mutation::active(Mutation::PosAfterIiUnchanged) {
+            return;
+        }
         let p = &mut self.pcbs[i];
         p.resume = Resume::From(duplicate);
         p.cur = (parent.len() > NS_LEN).then(|| parent.to_vec());
@@ -3250,7 +3624,7 @@ impl Program {
                             // parent (Application Programming, "Position after an
                             // unsuccessful retrieval or ISRT call", pp. 247–248).
                             match &deepest {
-                                Some(d) => self.report_key(i, mask, d),
+                                Some(d) => self.report_key_with_kfb(i, mask, d, !mutation::active(Mutation::KfbSkipGe)),
                                 None => self.report_nothing_at_root(i, mask),
                             }
                             if !load {
@@ -3390,6 +3764,15 @@ impl Program {
             } else {
                 rule.unwrap_or(s.insert_rule)
             };
+            let r = if mutation::active(Mutation::TwinOrderFirstLast) {
+                match r {
+                    InsertRule::First => InsertRule::Last,
+                    InsertRule::Last => InsertRule::First,
+                    InsertRule::Here => InsertRule::Here,
+                }
+            } else {
+                r
+            };
             // Without a sequence field, FIRST/LAST place before/after all physical
             // twins; HERE places before the current twin, or before the first if not
             // positioned on one. With a nonunique sequence field, only equal keys
@@ -3400,7 +3783,11 @@ impl Program {
                 InsertRule::Last => ordinal_between(twins.last().map(|t| t.1.as_slice()), None),
                 InsertRule::First => ordinal_between(None, twins.first().map(|t| t.1.as_slice())),
                 InsertRule::Here => match cur_twin {
+                    Some(at) if mutation::active(Mutation::TwinOrderHereAfter) => {
+                        ordinal_between(Some(twins[at].1.as_slice()), twins.get(at + 1).map(|t| t.1.as_slice()))
+                    }
                     Some(at) => ordinal_between(if at == 0 { None } else { Some(twins[at - 1].1.as_slice()) }, Some(twins[at].1.as_slice())),
+                    None if mutation::active(Mutation::TwinOrderHereUnpositionedLast) => ordinal_between(twins.last().map(|t| t.1.as_slice()), None),
                     None => ordinal_between(None, twins.first().map(|t| t.1.as_slice())),
                 },
             };
@@ -3417,7 +3804,13 @@ impl Program {
                 if !load && self.pcbs[i].space.as_deref().is_some_and(Space::is_phys) {
                     self.ii_position(i, kp, parent);
                 }
-                return Ok(Err(if load { Status::LB } else { Status::II }));
+                return Ok(Err(if load {
+                    Status::LB
+                } else if mutation::active(Mutation::StatusIiAsOk) {
+                    Status::OK
+                } else {
+                    Status::II
+                }));
             }
             kp.clone()
         };
@@ -3425,7 +3818,7 @@ impl Program {
         // inserted too; an existing pair gets II (Database Administration, SC19-3652-04,
         // "Bidirectional physically paired logical relationship", PDF p.254-255; Messages
         // and Codes, Volume 4, GC19-4243-03, "II", PDF p.148).
-        let mut pair_write: Option<(Arc<Store>, Vec<u8>, Vec<u8>)> = None;
+        let mut pair_write = None;
         if !load && let Some(l) = &store.lc_links[seg] {
             // A logical child needs its logical parent (found by the concatenated key at
             // the start of its data), else IX (Messages and Codes, Volume 4, GC19-4243-03,
@@ -3461,9 +3854,9 @@ impl Program {
                 };
                 if self.txns[lst.db_ix].get(sys.db_at(lst.db_ix), &pk)?.is_some() {
                     self.report_key(i, mask, &full);
-                    return Ok(Err(Status::II));
+                    return Ok(Err(if mutation::active(Mutation::StatusIiAsOk) { Status::OK } else { Status::II }));
                 }
-                pair_write = Some((lst, pk, pd));
+                pair_write = Some((lst, pseg, pk, pd));
             }
         }
         // The inserted segment is locked exclusively until the sync point; other programs
@@ -3481,7 +3874,7 @@ impl Program {
             // alters: it is locked too ("On an INSERT or DELETE call, at least one other
             // segment is altered and locked", Database Administration, "Locking to provide
             // program isolation").
-            if let Some((lst, pk, _)) = &pair_write
+            if let Some((lst, _, pk, _)) = &pair_write
                 && let Err(st) = self.lock_segments(sys, i, &[(lst.clone(), pk.clone())], LockMode::Exclusive)
             {
                 return Ok(Err(st));
@@ -3489,9 +3882,15 @@ impl Program {
             sys.locks().add_pending(dx, full.clone(), self.id);
         }
         self.txns[dx].put(&full, &data);
+        if !crate::store::is_plain_ascii_key(&keybytes) {
+            self.txns[dx].put(&store.nonplain_key(seg), &[1]);
+        }
         self.maintain(sys, store, &full, None, Some(&data))?;
-        if let Some((lst, pk, pd)) = pair_write {
+        if let Some((lst, pseg, pk, pd)) = pair_write {
             self.txns[lst.db_ix].put(&pk, &pd);
+            if !crate::store::is_plain_ascii_key(lst.key_of(pseg, &pd)) {
+                self.txns[lst.db_ix].put(&lst.nonplain_key(pseg), &[1]);
+            }
             self.maintain(sys, &lst, &pk, None, Some(&pd))?;
         }
         if load {
@@ -3635,7 +4034,15 @@ impl Program {
                 continue;
             }
             let Some(phys) = space.phys_key(Rd::new(&self.txns, sys, dx), &h.key)? else { return Ok(Status::DJ) };
-            let Some(old) = self.txns[dx].get(sys.db_at(dx), &phys)? else { return Ok(Status::DJ) };
+            // The old data: the get hold's own read while the key still reads as it did, else the
+            // key is looked up (a write of the unit of work under it, a new read version).
+            let old = match &h.base {
+                Some((ts, d)) if *ts == self.txns[dx].read_ts && !self.txns[dx].writes().contains_key(&phys) => d.to_vec(),
+                _ => {
+                    let Some(old) = self.txns[dx].get(sys.db_at(dx), &phys)? else { return Ok(Status::DJ) };
+                    old
+                }
+            };
             let v = &self.pcbs[i].vtypes[h.vt];
             let new = match &v.user {
                 Some(u) => match u.to_phys_repl(io.get(start..(start + h.io_len).min(io.len())).unwrap_or(&[]), &old) {
@@ -3688,7 +4095,7 @@ impl Program {
             // A changed key field: DA (Messages and Codes, Volume 4, GC19-4243-03, "DA", PDF
             // p.141; Database Administration, SC19-3652-04, "Replace rule status codes", PDF
             // p.296).
-            if store.key_of(v.phys, &old) != store.key_of(v.phys, &new) {
+            if !mutation::active(Mutation::ReplAllowKeyChange) && store.key_of(v.phys, &old) != store.key_of(v.phys, &new) {
                 self.pcbs[i].hold = Some(held);
                 return Ok(Status::DA);
             }
@@ -3722,7 +4129,7 @@ impl Program {
         // The segments stay held: a DLET (or another REPL) may follow (Messages and Codes,
         // Volume 4, GC19-4243-03, "DJ", PDF p.142); not in an MSDB (OliviaDB's behaviour,
         // no manual states it: a second REPL gets DJ).
-        self.pcbs[i].hold = if self.pcbs[i].msdb.is_some() { None } else { Some(held) };
+        self.pcbs[i].hold = if self.pcbs[i].msdb.is_some() || mutation::active(Mutation::ReplDropHold) { None } else { Some(held) };
         Ok(Status::OK)
     }
 
@@ -3823,7 +4230,8 @@ impl Program {
                 Some(u) => u.fields.iter().find(|x| x.phys_start == f.start && x.len == f.len).map(|x| x.user_start),
                 None => Some(f.start),
             };
-            if let Some(p) = pos
+            if !mutation::active(Mutation::DletAllowKeyChange)
+                && let Some(p) = pos
                 && user.get(p..p + f.len) != olduser.get(p..p + f.len)
             {
                 self.pcbs[i].hold = Some(held);

@@ -20,7 +20,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --release --locked -p oliviadb-sim -- --seeds 2000
       - run: cargo test --release --workspace --locked -- --ignored
-  # Elle on transactions across records (tools/elle/run.sh): a one-node server, list-append
+  # Elle on transactions across records and under one hot root (tools/elle/run.sh, issue 208):
+  # a one-node server (cross-record and hot-root sibling branches with/without secondary &
+  # unique indexes and cascading deletes) plus DL/I with active read-ahead holders; list-append
   # and rw-register histories checked by elle-cli at its pinned release (checksum verified by
   # tools/elle/fetch-elle.sh) for :serializable and :strict-serializable; then the mutation
   # proof, which Elle must flag. Java 21 is the runner's own. Outside check.sh (JVM-free).
@@ -32,7 +34,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Elle, one node
+      - name: Elle, cross-record
+        env:
+          ELLE_SUITE: cross
+        run: sh tools/elle/run.sh
+      - name: Elle, hot root (a)-(e)
+        env:
+          ELLE_SUITE: hotroot
         run: sh tools/elle/run.sh
       - name: Elle, the mutation proof
         run: sh tools/elle/run.sh --mutation
@@ -54,6 +62,19 @@ jobs:
           OLIVIADB_MODELS: ${{ runner.temp }}/models
           OLIVIADB_REQUIRE_MODELS: "1"
         run: cargo test --release --locked -p oliviadb-server --features oliviadb-server/models --test models --lib
+  # DL/I conformance mutation ratchet (docs/conformance-mutation.md): builds the DL/I crates
+  # with the opt-in conformance-mutation feature, runs every planted fault against the core
+  # DL/I test crates, and fails if any previously caught fault becomes missed.
+  dli-mutation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: DL/I mutation ratchet
+        run: sh tools/dli-mutation.sh
   advisories:
     runs-on: ubuntu-24.04
     steps:

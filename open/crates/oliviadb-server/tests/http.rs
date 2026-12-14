@@ -124,6 +124,103 @@ async fn call(a: std::net::SocketAddr, method: &str, path: &str, auth: Option<&s
     exchange(tokio::net::TcpStream::connect(a).await.unwrap(), method, path, auth, body).await
 }
 
+/// A storage error freezes the node's writes (a full disk): the single server must say so on its
+/// health, readiness and check routes, with the cause (OliviaDB/oliviadb#157).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_frozen_server_is_not_ready_and_the_check_says_why() {
+    let f = fixture("frozen-health");
+    let a = start(&f).await;
+    let adm = Some("Token key-admin");
+    assert_eq!(call(a, "GET", "/readyz", None, None).await.0, 200);
+    assert_eq!(call(a, "GET", "/healthz", None, None).await.2["status"], "ok");
+    f.core
+        .memory()
+        .state
+        .with_tree(|d| d.node().freeze(oliviadb_core::FreezeKind::Write, "/data/state: log append: i/o error: No space left on device (os error 28)"));
+    // Alive, with the cause; not ready for write traffic.
+    let (st, _, h) = call(a, "GET", "/healthz", None, None).await;
+    assert_eq!((st, h["status"].as_str()), (200, Some("frozen")), "{h}");
+    assert!(h["detail"].as_str().unwrap().contains("No space left on device"), "{h}");
+    let (st, _, r) = call(a, "GET", "/readyz", None, None).await;
+    assert_eq!((st, r["retryable"].as_bool()), (503, Some(true)), "{r}");
+    assert!(r["detail"].as_str().unwrap().contains("/data/state"), "{r}");
+    // The check reports the freeze as a warning, as the DL/I layer's does.
+    let (st, _, c) = call(a, "GET", "/v1/admin/check", adm, None).await;
+    assert_eq!(st, 200, "{c}");
+    assert_eq!((c["result"].as_str(), c["exit_code"].as_i64()), (Some("warning"), Some(1)), "{c}");
+    assert!(c["findings"].as_array().unwrap().iter().any(|x| x["code"] == "frozen" && x["severity"] == "warning"), "{c}");
+}
+
+/// Writes while the node is frozen: agent-memory writes answer 503 retryable (not 422), and a
+/// native write answers 503 retryable too (OliviaDB/oliviadb#157).
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_during_a_freeze_answer_503_retryable() {
+    let f = fixture("frozen-writes");
+    let a = start(&f).await;
+    let ka = Some("Token key-a");
+    f.core
+        .memory()
+        .with_tree(true, |d| d.node().freeze(oliviadb_core::FreezeKind::Write, "/data/durable: log append: i/o error: No space left on device (os error 28)"));
+    let rem = json!({"step_id": "s1", "thread": "t", "text": "Ann works at Acme.", "entities": ["Ann"], "facts": [{"entity": "Ann", "attr": "employer", "value": "Acme"}]});
+    let (st, _, r) = call(a, "POST", "/v1/memory/remember", ka, Some(&rem)).await;
+    assert_eq!((st, r["retryable"].as_bool()), (503, Some(true)), "{r}");
+    // Every other write route of agent memory says the same.
+    for (path, key, body) in [
+        ("/v1/memory/facts", ka, json!({"entity": "Ann", "attr": "city", "value": "Lyon", "evidence": "said so"})),
+        ("/v1/memory/attributes", Some("Token key-admin"), json!({"attr": "spoken language", "cardinality": "many"})),
+    ] {
+        let (st, _, r) = call(a, "POST", path, key, Some(&body)).await;
+        assert_eq!((st, r["retryable"].as_bool()), (503, Some(true)), "{path}: {r}");
+    }
+    // Reads go on.
+    let (st, _, r) = call(a, "POST", "/v1/memory/recall", ka, Some(&json!({"query": "Ann", "budget": 100}))).await;
+    assert_eq!(st, 200, "{r}");
+}
+
+#[test]
+fn issue_170_attr_claims_requires_a_string_map() {
+    use oliviadb_server::config::Config;
+
+    let f = fixture("attr-claims");
+    let file = f._dir.join("config.json");
+    std::fs::write(f._dir.join("jwks.json"), r#"{"keys":[]}"#).unwrap();
+    let mut config = json!({"dir": "data", "jwt": {"issuer": ISS, "audience": AUD, "jwks_file": "jwks.json"}});
+    for bad in [json!(["branch"]), json!({"branch": 1}), Value::Null] {
+        config["jwt"]["attr_claims"] = bad;
+        std::fs::write(&file, config.to_string()).unwrap();
+        let err = Config::load(&file).err().expect("bad jwt.attr_claims must stop startup");
+        assert!(err.contains("jwt.attr_claims"), "{err}");
+    }
+    config["jwt"]["attr_claims"] = json!({"department": "branch"});
+    std::fs::write(&file, config.to_string()).unwrap();
+    assert_eq!(Config::load(&file).unwrap().auth.jwt.unwrap().attr_claims["department"], "branch");
+}
+
+#[tokio::test]
+async fn issue_170_empty_tenant_is_not_authenticated() {
+    let f = fixture("empty-tenant");
+    let a = start(&f).await;
+    let mut claims = json!({"iss": ISS, "aud": AUD, "sub": "svc", "scope": "oliviadb.read", "exp": now() + 60});
+    let body = json!({"query": "Ann", "budget": 100});
+    for tenant in [None, Some("")] {
+        if let Some(tenant) = tenant {
+            claims["oliviadb_tenant"] = json!(tenant);
+        }
+        let auth = format!("Bearer {}", jwt(&f.signer, claims.clone()));
+        let (st, _, r) = call(a, "POST", "/v1/memory/recall", Some(&auth), Some(&body)).await;
+        assert_eq!(st, 401, "{r}");
+    }
+}
+
+#[tokio::test]
+async fn issue_170_declaring_a_multi_valued_attribute_requires_admin() {
+    let f = fixture("attr-admin");
+    let a = start(&f).await;
+    let body = json!({"attr": "city", "cardinality": "many"});
+    let (st, _, r) = call(a, "POST", "/v1/memory/attributes", Some("Token key-a"), Some(&body)).await;
+    assert_eq!(st, 403, "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_over_http() {
     let f = fixture("mem");
@@ -466,11 +563,66 @@ async fn storage_reports() {
     let (_, _, s1) = call(a, "GET", "/v1/admin/stats", adm, None).await;
     assert!(s1["trees"][0]["commits"].as_u64().unwrap() > commits0, "{s0} {s1}");
     assert_eq!(s1["frozen"], false);
+    // The server's counters of where a DL/I call's time goes (oliviadb_core::srvcount): sums
+    // since the process started, so they never go down.
+    let (c0, c1) = (&s0["dli_server"], &s1["dli_server"]);
+    for k in [
+        "calls",
+        "engine_ns",
+        "lock_wait_ns",
+        "system_wait_ns",
+        "queue_ns",
+        "queued",
+        "inline",
+        "inline_ns",
+        "read_bytes",
+        "reads",
+        "read_ns",
+        "commits",
+        "commit_ns",
+        "commit_settle_ns",
+        "commit_lock_ns",
+        "commit_log_ns",
+        "commit_wait_ns",
+        "ahead_results",
+        "ahead_ns",
+    ] {
+        assert!(c1[k].as_u64().unwrap() >= c0[k].as_u64().unwrap(), "{k}: {c0} {c1}");
+    }
     let (st, _, c) = call(a, "GET", "/v1/admin/check", adm, None).await;
     assert_eq!(st, 200, "{c}");
     assert_eq!((c["result"].as_str(), c["exit_code"].as_i64(), c["findings"].as_array().map(|x| x.len())), (Some("clean"), Some(0), Some(0)), "{c}");
     assert_eq!(c["stores"].as_array().unwrap().iter().map(|s| s["path"].as_str().unwrap()).collect::<Vec<_>>(), ["durable", "session", "state"]);
     assert!(c["stores"][0]["entries"].as_u64().unwrap() > 0, "{c}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reorg_status_and_start_use_the_operator_profile() {
+    let f = fixture("http-reorg");
+    let a = start(&f).await;
+    let base = "/v1/admin/reorg";
+    let admin = Some("Token key-admin");
+    assert_eq!(call(a, "POST", base, Some("Token key-a"), None).await.0, 403);
+    assert_eq!(call(a, "GET", base, admin, None).await.0, 404);
+    assert_eq!(call(a, "POST", base, admin, Some(&json!({"directory": "unexpected"}))).await.0, 400);
+    let (st, _, job) = call(a, "POST", base, admin, Some(&json!({}))).await;
+    assert_eq!(st, 202, "{job}");
+    let status_path = format!("{base}?id={}", job["id"].as_str().unwrap());
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let (st, _, status) = call(a, "GET", &status_path, admin, None).await;
+            assert_eq!(st, 200, "{status}");
+            if status["state"] != "running" {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reorg finished");
+    assert_eq!(report["state"], "complete", "{report}");
+    assert_eq!(report["trees"].as_array().unwrap().len(), 3);
+    assert_eq!(call(a, "GET", "/v1/admin/reorg?id=1000", admin, None).await.0, 404);
 }
 
 /// Hostile use of watches and event streams (spec server-limits.md): a principal that creates
@@ -649,4 +801,63 @@ async fn idle_streams_do_not_poll_and_a_change_reaches_each() {
         }
         assert!(got.contains("event: change"), "{got}");
     }
+}
+
+/// The admin key declares an attribute many and the assistant adds values and recalls the set
+/// (docs/mcp.md, "Several values for one attribute"): every call is 200 and the recall shows the
+/// set. Recalling a set once answered 500 with a lock-order panic (the durable tree was read
+/// again while the set's keys were being walked), and the assistant's own key is refused the
+/// declaration (403).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multi_valued_attribute_is_declared_by_an_admin_and_recalled_as_a_set() {
+    let f = fixture("attr-many");
+    let a = start(&f).await;
+    let (ka, adm) = (Some("Token key-a"), Some("Token key-admin"));
+    let body = json!({"attr": "spoken language", "cardinality": "many"});
+    let (st, _, r) = call(a, "POST", "/v1/memory/attributes", ka, Some(&body)).await;
+    assert_eq!(st, 403, "{r}");
+    let (st, _, r) = call(a, "POST", "/v1/memory/attributes", adm, Some(&body)).await;
+    assert_eq!((st, r["cardinality"].as_str()), (200, Some("many")), "{r}");
+    for l in ["French", "German", "Spanish"] {
+        let fact = json!({"entity": "Quill Team", "attr": "spoken language", "value": l, "evidence": "docs example", "visibility": "tenant"});
+        let (st, _, r) = call(a, "POST", "/v1/memory/facts", ka, Some(&fact)).await;
+        assert_eq!(st, 200, "{r}");
+    }
+    let (st, _, r) = call(a, "POST", "/v1/memory/recall", ka, Some(&json!({"query": "which languages does Quill Team speak", "budget": 300}))).await;
+    assert_eq!(st, 200, "{r}");
+    let text = r["text"].as_str().unwrap_or_default();
+    assert!(text.contains("several values") && ["French", "German", "Spanish"].iter().all(|l| text.contains(l)), "{r}");
+}
+
+/// A body that announces itself over the limit (1 MiB, spec server-limits.md) is answered 413 at
+/// once, without the `100 Continue` that would have the client send it (OliviaDB/oliviadb#175).
+#[tokio::test]
+async fn an_announced_oversize_body_is_refused_before_it_is_sent() {
+    let f = fixture("big413");
+    let a = start(&f).await;
+    let mut s = tokio::net::TcpStream::connect(a).await.unwrap();
+    s.write_all(b"POST /v1/memory/remember HTTP/1.1\r\nhost: t\r\nconnection: close\r\nauthorization: Token key-a\r\nexpect: 100-continue\r\ncontent-length: 5000000\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_string(&mut out)).await.expect("an answer, not a wait for the body").unwrap();
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
+}
+
+/// The 413 of an unread body says the connection ends (RFC 9110, 9.6 "Connection"): a client that
+/// kept the connection would send its next request into a closed socket and see a reset
+/// (OliviaDB/oliviadb#175; the JavaScript client's live test sends several in a row).
+#[tokio::test]
+async fn a_413_tells_the_client_the_connection_ends() {
+    let f = fixture("big413close");
+    let a = start(&f).await;
+    let mut s = tokio::net::TcpStream::connect(a).await.unwrap();
+    // Keep-alive request (HTTP/1.1 default): the answer must still carry `connection: close`.
+    s.write_all(b"POST /v1/memory/remember HTTP/1.1\r\nhost: t\r\nauthorization: Token key-a\r\nexpect: 100-continue\r\ncontent-length: 5000000\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_string(&mut out)).await.expect("the connection ends after the 413").unwrap();
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
+    assert!(out.to_ascii_lowercase().contains("\r\nconnection: close\r\n"), "{out}");
 }

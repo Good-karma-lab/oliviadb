@@ -88,10 +88,11 @@ Aggregate   { name, root:NodeType, placement?, partition?, residency?, history?,
               subject?, ims?:{dbd, access} }
 NodeType    { name, key_format:1|2, key:[KeyPart], twins:"unique"|"duplicate"|"ordered",
               fields:[Field], variants:[Variant], children:[NodeType],
-              refs:[Ref], tier?, code?:int, listing_index?:{include?:[name]},
+              refs:[Ref], tier?, code?:int, group?:string, listing_index?:{include?:[name]},
               ims?:{segm, bytes, rules} }
 KeyPart     { name, type:Type, desc:bool }            ; format 1: one part of type bytes(n)
-Field       { number:int, name, type:Type, pii?:class, label?, description? }
+Field       { number:int, name, type:Type, optional?:bool, backfill?:string, pii?:class, label?,
+              description? }
 Variant     { discriminator:field-number, cases:[{values:[...], fields:[Field]}] }
 Ref         { name, target:path, on_delete:"restrict"|"cascade"|"keep",
               ims?:{rules:"P"|"L"|"V" x3, pair?} }
@@ -119,6 +120,37 @@ length), `ref`. The *logical* type says what a value is; the *physical* encoding
 packed, binary big- or little-endian, EBCDIC code page, fixed offset) belongs to a layout
 (section 4), because the same logical field is stored differently by a COBOL program and
 by a new service.
+
+The members of an `enum` have distinct names and distinct stored values. Two members that
+store one value cannot be told apart when the value is read, so the schema is refused and
+the error names the value and both members.
+
+**Optional fields.** A field is *required* unless it is declared `optional`. A required field
+always has a value. An optional field may have *no value*: it is **absent**. Absent is not
+the empty value: an empty `string(n)`, a zero, `false` and the epoch are values, and an
+absent field is none of them. Every reader shows an absent field as `null` (JSON, MCP), as
+`NULL` (the SQL projection) or in the language's own form (`Option`, `Optional`, `| null`,
+`None`, section `sdk-dsl.md` 2). Rules:
+
+* Every field of a schema written before this section is required; nothing changes for it,
+  and data written under such a schema has no absent values.
+* A key part, the discriminator of a `variant on` and a field of a variant case are required;
+  `optional` on them is refused by the schema check. A field of any type may otherwise be
+  optional, `text` and `ref` included. An index part must be required for now (an index entry
+  has a key, and the order of absent keys is not specified here; section 9).
+* A write gives an optional field a value, `null` or nothing. `null` and nothing both leave it
+  absent in an insert. In an update (`PATCH`, the typed clients' patches) a field that is not
+  named keeps its value, and `null` clears it: this is the only way to tell "do not touch"
+  from "make absent". A required field given `null` is refused (422, naming the field).
+* `check` (a precondition on a field's value) takes `null` for an optional field: `{"f": null}`
+  holds when it is absent, `{"f": {"ne": null}}` when it has a value. `gt`, `ge`, `lt` and `le`
+  with `null` are refused, and an absent field fails every comparison with a value (it is
+  neither equal to it nor ordered against it).
+* A `rows` predicate (`where f = 'x'`) is false for a node whose `f` is absent, as SQL's
+  comparison with NULL is not true (PostgreSQL, "Comparison Functions and Operators",
+  https://www.postgresql.org/docs/current/functions-comparison.html).
+* `pii` and masks apply to an optional field as to any: a masked field shows the mask whether
+  or not it has a value, so that the mask does not tell whether it does.
 
 `code` is assigned on the first deployment and then never changes: it is the node type's
 format-1/format-2 component code. A new type takes a free code between its neighbours
@@ -173,11 +205,28 @@ selects, zeros otherwise), then a *tail* of the `text` fields:
 Every field of such a layout carries its logical type as `"type"` (the type's canonical
 JSON), and the tail fields are listed under `"tail"` (`number`, `name`, `encoding`,
 `type`); both are part of the canonical JSON and so of the identity. `length` is the fixed
-part (it may be 0). A `ref` field is in the tail too, holding its target's path text
+part (it may be 0, and it includes the presence bytes below). A `ref` field is in the tail too, holding its target's path text
 (`docs/network-api.md`, "References"). `text` and `ref` fields of a variant case are tail
 fields with the case's `discriminator` and `values`, present only when the case is
 selected. A field a newer layout adds reads, in versions written before, as its type's
-default (`oliviadb_schema::codec::default_value`).
+default (`oliviadb_schema::codec::default_value`), or as absent when it is optional.
+
+**Presence bytes.** A node type with at least one optional field has, at the end of its fixed
+area (after the variant areas), `ceil(k/8)` *presence bytes* for its `k` optional fields. The
+optional fields, in field-number order, take the bits 0, 1, 2, ...: bit `i` is bit `i mod 8`
+(0 is the least significant) of presence byte `i div 8`: the bit order is OliviaDB's own choice, which
+the PostgreSQL documentation does not fix for its null bitmap. As there ("Database Page Layout",
+https://www.postgresql.org/docs/16/storage-page-layout.html: "a 1 bit indicates not-null, a 0 bit is
+a null"), a set bit means *has a value*. Unused bits are 0. A field whose bit is
+clear is absent: its fixed slot holds its type's default bytes (the bytes a zero-length write of
+`default_value` gives), and a `text` or `ref` field has the empty tail entry (a varint 0), so that
+a reader that knows nothing of presence parses the node as before and sees the type's default. A
+type without optional fields has no presence bytes: its layout, and so its id, is what it was.
+The layout JSON gets, per optional field, `"optional": true` and `"bit": i`, and, at the top,
+`"presence": {"offset": o, "length": ceil(k/8)}`; they are part of the canonical JSON and so of the
+identity. Making a field optional (or adding an optional one) is therefore a new layout of the
+type (section 4.5); data written with the older layout keeps it, and none of it has an absent
+value.
 
 ### 4.2 Registry
 
@@ -277,15 +326,48 @@ flags        : bit 0 layout present, bit 1 variant present, other bits reserved 
 `oliviadb schema plan --against <store>` compares a candidate schema with the registry and the
 profiles (an analogue of protobuf's `buf breaking`):
 
-* **Refused (breaking):** a key part's type, order, direction or collation changes; a field
+* **Refused (breaking):** an optional field becomes required without a `backfill` clause
+  (versions written while it was optional may hold no value; give the field a `backfill` or set
+  one on every node first); a field added with a `backfill` clause (a backfill is for a field
+  that was optional); a key part's type, order, direction or collation changes; a field
   number is reused with another type; a field that a profile grants is removed; a fixed
   layout gets shorter; a discriminator changes its field or a value moves to another
   variant; a node type changes its parent or code.
-* **Allowed:** a new field with a new number (a default for old versions); a new node type
+* **Allowed with a backfill:** an optional field becomes required when it has a `backfill`
+  clause (section 7: the value in its text form, checked against the type; not for `text` or
+  `ref`, whose values lie after the fixed area). A version written while the field was optional
+  and holds no value for it reads the backfill value in its place: every reader (JSON, MCP, SQL,
+  `check` and `where` of a transaction, and the native rows, which carry the value in the
+  field's slot with its presence bit set) shows it as a value of the field. A version that holds
+  a value (also an empty string or 0) keeps it. The stored bytes are not rewritten by the
+  deploy: a write of the node stores them in the new layout with the value, and a data step
+  (`oliviadb migrate`) completes the nodes nobody writes. The plan reports the change, not
+  breaking.
+* **Allowed:** a required field becomes `optional` (a new layout; every version written before
+  has a value, and readers that cannot show `null` have not been told of one until a node is
+  written without it: the plan warns that code generated before the change must be regenerated
+  before any writer clears the field); a new optional field (older versions read it as absent);
+  a new field with a new number (a default for old versions); a new node type
   in a code gap; a new layout for an existing node type (old versions keep theirs); a new
-  index (built online, `sync` or `async`); a new profile; widening an `enum`.
+  index (built online, `sync` or `async`); a new profile; widening an `enum`. Code generated
+  before a widening reads every node except one that holds a new member (`sdk-dsl.md` 1), so
+  the plan warns of the new members.
 * The plan lists the indexes that will be built, the profiles affected and the layouts
   added.
+
+### 4.5.1 Absent values and DL/I-described data
+
+A segment described by a DBD, a copybook or a Java class (layout kinds `dbd`, `copybook`,
+`java`) is a fixed layout of bytes that a program reads and writes as it is: it has no
+presence bytes and no NULL, as a COBOL record has none. Every field of such a layout is
+required, and it is shown to every reader (SQL projection, JSON, generated clients) with the
+value its bytes decode to; a field of spaces or zeros is the value spaces or zero, not an
+absent one. OliviaDB does not invent a NULL for it: a program that uses a value to mean "none"
+(a blank, a zero date, 9999-12-31, `LOW-VALUES`) keeps that convention, and `docs/migrations.md`
+shows how to state it for a table projection (a `CASE` or `NULLIF` in a view over the
+projection, standard SQL). Only node types declared in the schema language have optional
+fields; a node type that is both declared and described by a DBD takes its layout from the
+declaration, and `optional` on it is refused when `ims` data of the node type is present.
 
 ### 4.6 Unload, reload and IMS formats
 
@@ -413,6 +495,38 @@ an outdated vector. No profile gets a score based on a more privileged projectio
 See [native protocol §4.1](native-protocol.md#41-vector-search) and
 [server limits](server-limits.md#12-aggregate-vector-search).
 
+### 4.10 Storage groups
+
+By default a database record is stored clustered: a root and all its dependents are one
+contiguous key range (`path-keys.md`). A node type can instead be stored in a storage group of
+its own, so that a walk over that type alone does not read past its siblings and dependents. The
+group is a storage choice only: key order, positions, parentage, twin order, locks and every
+status are those of the clustered layout.
+
+`group <name>` on a node type puts that type and its descendants in the group; a descendant can
+name another group, or `primary`, the clustered layout, which is the default and the only
+group of the root. At most 9 groups besides `primary` per aggregate; names are compared without
+regard to case. In the IR it is the node type's `group` (absent: the parent's). An imported DBD
+gives the same through its DATASET statements: the first defines `primary`, each later one with
+operands a further group (IMS System Utilities, SC19-3662-04, "DATASET statements", PDF p.50-52:
+HDAM and HIDAM, one to 10 data set groups; a label shared by DATASET statements puts the segments
+after them in the group of the first). The statement's operands that place the data set (DD1=,
+BLOCK=, SIZE=, DEVICE=, FRSPC=, SCAN=) are not used by OliviaDB: the page defines them for IBM's
+access methods, and a group is a keyspace of the store. The page is silent on a labelled
+DATASET without operands whose label no earlier statement carries: refused. HALDB's DSGROUP= on
+SEGM is refused.
+
+Storage: group g (g >= 1) of a database is stored under a namespace of its own, assigned from the
+same counter as the database's (catalog entry `grp:<database name>:<g>`), with the path key
+unchanged, so a read of a whole record is the root's range in the primary namespace and one range
+in each group, merged in key order. The catalog entry `layout:<database name>` holds, for each
+segment type in DBD order, its group number; a database that holds data keeps its layout: opening
+it with another is refused with an error that says to regroup, and regrouping is an unload
+(`oliviadb ims export`) and reload (`oliviadb ims import`) with the new definition. A layout
+change of a type already deployed is not a compatible schema change (4.5). A unit of work that
+writes several groups is one commit of one tree, atomic as any other. Replication, backup and the
+log carry the physical keys.
+
 ## 5. Import
 
 | input | gives | where |
@@ -502,7 +616,12 @@ transaction of its caller may write (`Guard::txn`):
   records; nothing is written.
 * **`txn scope cross`**: any records the profile may write. Each operation is still checked
   by its own grants (path, `fields`, `except`, `rows`; deny wins), so a cross-record
-  transaction writes nothing a single write of the profile could not. Bounded by:
+  transaction writes nothing a single write of the profile could not. That holds for what
+  the schema's rules write too: a node that an `on delete cascade` rule deletes is checked as
+  a `delete` of its own path against the profile (under either scope), and the delete is
+  refused with **403** (`forbidden`, member `target`: the path of that node) when the profile
+  has no such grant; nothing is deleted. An `on delete restrict` or `keep` rule reads and
+  writes no further node. Bounded by:
   * **`max N records`** (N at least 2): at most N aggregate records, counted as distinct
     (aggregate, root key) pairs and including the records cascades and reference rules
     write. Without `max`, the server's default bound (`server-limits.md` 7, 16 records).
@@ -555,14 +674,20 @@ submit a **proposal**: a change set of inserts, updates and deletes (no `put`, n
   version**: the version the change set was tried at. At submission the whole change set runs
   in a transaction that is then dropped, so a violated reference, unique key, limit or scope
   refuses it at once (the status of the write it would have been). Values of operations on
-  an aggregate with a data subject are sealed under the subject's key.
+  an aggregate with a data subject are sealed under the subject's key. A twin named by
+  position (`@n`, `path-keys.md`) is the node standing there at that moment, so submission
+  replaces it by the twin's ordinal (`key~ordinal`) and stores that: the difference and the
+  approval name the node the author meant whatever the twins do meanwhile (a position that
+  holds no twin is refused with 404, as for a write).
 * **Inspection.** The author and the approvers list and read a proposal; anyone else is told
   404. Each operation is shown as a difference against the record now, by the **viewer's**
   profile: its masks, `fields`, `except` and `rows` rules; an operation on a record the
   viewer's profile does not grant `get` for is shown as `hidden`, with its path for the
   author only. A field the viewer's profile shows masked is listed as changed whatever the
   proposed value is, so that the difference never tells whether a value equals the stored
-  one. The records a proposal touches are listed to an approver only where its profile
+  one. A changed field that the viewer's grant does not show (`fields`, `except`) is not
+  named; the operation says how many there are, `hidden_changes`, so that it never reads as
+  one that changes nothing. The records a proposal touches are listed to an approver only where its profile
   grants `get`. A pending proposal also says whether it applies now.
 * **Decision.** *Approve*, by a profile that approves the author's profile, applies the
   operations in order as one transaction under the author's profile with its propose grants
@@ -605,10 +730,11 @@ aggstmt    = "key" keypart { "," keypart } [ "duplicate" ] [ "format" ("1"|"2") 
            | "residency" name | "history" duration | "subject" name
            | "ims" "aggregate" json
 nodestmt   = field | variant | child | ref | "tier" name "after" duration
-           | "code" int | "ims" json
+           | "code" int | "group" name | "ims" json
            | "listing" "index" [ "include" "(" names ")" ]
-field      = int name ":" type { "pii" [ "(" name ")" ] | string | "description" string
-                                 | "ims" json }
+field      = int name ":" type { "optional" | "backfill" string | "pii" [ "(" name ")" ] | string
+                                 | "description" string | "ims" json }
+                                                    // a backfill is the value's text form: "0", "12.50", "2000-01-01", "false", an enum member's name
 keypart    = name ":" type [ "desc" ]
 type       = "string(" int [ "," collation ] ")" | "bytes(" int ")" | int8..int64
            | uint8..uint64 | "decimal(" int [ "," int ] ")" | "date" | "timestamp"
@@ -693,6 +819,9 @@ text:
 * In the DL/I call path: `get`/`list` taken from some segments of a PCB only, field
   sensitivity narrower than the SENFLDs, profiles that would remove a PCB, and rows or
   masks for programs are refused at start.
+* Optional fields: an index part must be required (the placement of absent keys is not
+  specified; PostgreSQL's rule, `NULLS LAST` ascending, is the intended one); `optional` on a field
+  of a variant case.
 * Cedar or another policy language as an alternative input for complex `rows` predicates.
 * Native aggregates (`docs/network-api.md`): `ref` statements without a field,
   `placement`/`partition`/`residency`/`tier` acted on (one node keeps key order), the

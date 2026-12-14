@@ -1,0 +1,23 @@
+[package]
+name = "oliviadb-embedded"
+description = "OliviaDB native aggregates in the test's own process: the server's handlers on a temporary directory, no socket and no container, with per-test tenants and an NDJSON fixture loader. For tests of a Rust service against its own schema; not a way to run production data"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["oliviadb", "testing", "database", "embedded", "in-process"]
+categories = ["development-tools::testing", "database"]
+
+[dependencies]
+oliviadb-server = { path = "../oliviadb-server", version = "=0.5.0" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-mcp = { path = "../oliviadb-mcp", version = "=0.5.0" }
+oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.0" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
+serde_json = "1.0.128"
+sha2 = "0.11.1"
+
+[package.metadata.docs.rs]
+all-features = true

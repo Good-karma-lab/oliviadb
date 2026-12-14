@@ -77,7 +77,18 @@ nav:
       - A banking application: guide-bank.md
       - 'Designing aggregates: pitfalls': design-pitfalls.md
       - Migrate from a relational database: guide-relational.md
-      - Migrate from the mainframe: guide-mainframe.md
+      - Migrate from the mainframe:
+          - Runbook overview: guide-mainframe.md
+          - 1. Assess: mainframe/assess.md
+          - 2. Prepare the target: mainframe/target.md
+          - 3. Import the definitions: mainframe/definitions.md
+          - 4. Move the data: mainframe/data.md
+          - 5. Run the programs: mainframe/programs.md
+          - 6. Prove parity: mainframe/parity.md
+          - 7. Cut over: mainframe/cutover.md
+          - 8. Operate: mainframe/operate.md
+          - 9. Open the data: mainframe/new-apps.md
+          - Troubleshooting: mainframe/troubleshooting.md
   - Concepts:
       - How OliviaDB stores data: concepts.md
       - Platforms and languages: platforms.md
@@ -86,15 +97,24 @@ nav:
   - Build:
       - Client libraries: sdks.md
       - Typed clients: typed-clients.md
+      - Code-first schemas: code-first.md
+      - Testing: testing.md
+      - Queries: queries.md
+      - Data migrations: migrations.md
       - Spring Boot: spring.md
       - Network API: network-api.md
       - HTTP API by example: http-examples.md
       - SQL projection: sql.md
       - Layouts and copybooks: layouts.md
+      - Storage layout and data set groups: storage-layout.md
       - Protocol facades: facades.md
       - Editor support: editors.md
   - AI agents:
       - Overview: ai-agents.md
+      - "Runbook: Give an AI agent access to your data safely": guide-agent-access.md
+      - "Runbook: Long-term memory for agents": guide-agent-memory.md
+      - "Runbook: AI in the core": guide-ai-core.md
+      - "Runbook: Build with a coding agent": guide-coding-agent.md
       - Agent memory: agent-memory.md
       - Framework adapters: framework-adapters.md
       - Agent data access: agent-data.md
@@ -105,6 +125,7 @@ nav:
       - Overview: legacy.md
       - "Start: a COBOL DL/I program": dli-quickstart.md
       - Status code coverage: dli-coverage.md
+      - Conformance mutation score: conformance-mutation.md
       - Semantic catalog from COBOL: semantic-catalog.md
       - Embedding the DL/I layer: integration.md
       - "Fast Path and HALDB (Enterprise)": fastpath-haldb.md
@@ -114,7 +135,19 @@ nav:
       - Licensing: licensing.md
       - The container image: docker.md
       - Operations: operations.md
+      - Upgrading to 0.5.0: upgrade-0.5.md
+      - Observability and profiling: observability.md
       - "High availability (Enterprise)": ha.md
+  - Runbooks:
+      - Overview: runbooks/index.md
+      - 1. Install and first production setup: runbooks/install.md
+      - 2. Backup and restore: runbooks/backup-restore.md
+      - 3. Point-in-time recovery: runbooks/pitr.md
+      - "4. High availability (Enterprise)": runbooks/high-availability.md
+      - 5. Monitoring and alerting: runbooks/monitoring.md
+      - 6. Incident playbooks: runbooks/incidents.md
+      - 7. Security hardening: runbooks/hardening.md
+      - 8. Capacity and tuning: runbooks/capacity.md
   - Reference:
       - Schema language: schema-language.md
       - Aggregate vector search: vector-search.md
@@ -132,7 +165,7 @@ nav:
       - Compatibility: spec/COMPATIBILITY.md
       - Specification changes: spec/CHANGELOG.md
   - Evidence:
-      - Against PostgreSQL: performance.md
+      - Evidence against PostgreSQL: performance.md
       - Lab notes: benchmarks.md
       - End-to-end answer accuracy: e2e-eval.md
       - "Built-in models: evaluation": models-evaluation.md

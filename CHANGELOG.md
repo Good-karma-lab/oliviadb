@@ -7,17 +7,334 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Breaking
+
+- Upgrade to 0.5.0 and downgrade protection (Refs OliviaDB/oliviadb#154): the memory directory carries a format
+  mark (`memory/FORMAT`: format level, `written_by`, features such as `multi-valued attributes`). Format level is
+  now 2, rewritten on open when raising a lower level or opening after another version so an older level-aware
+  build refuses the directory and names the writer. The published 0.4.0 has no mark and cannot refuse a directory
+  0.5.0 has run on, so **never start 0.4.0 on an upgraded directory**. On first start against a 0.4.0 or earlier
+  directory, `oliviadb-server` takes a copy backup (`<dir>.pre-0.5.0-backup`, or `upgrade_backup` in server
+  configuration) before raising the level and fails to start (leaving the mark unchanged) if the backup fails;
+  `oliviadb upgrade --server-dir DIR --backup BACKUPDIR` runs this offline (`upgrade_without_backup` /
+  `--no-backup` skips it, dangerous). Opening via the library (`oliviadb_memory::Memory::open`) refuses the
+  upgrade unless `Config::allow_format_upgrade` is set. Migration: keep the pre-upgrade backup and restore it to
+  roll back; see `docs/upgrade-0.5.md`.
+- Unknown query parameters are refused with 400 `invalid-request` naming the parameter on every route that takes
+  a fixed set: writes, proposals (list: `status`, `limit`, `after`), layouts, `batchGet`, search, erase,
+  `GET /v1/dli`, `/v1/path`, `/v1/data/catalog` and the admin reports (aggregate reads and lookups already did).
+  Migration: remove stray parameters from clients and scripts. Refs OliviaDB/oliviadb#173.
+- MCP: a tool call with an argument the tool's schema does not declare is a tool error (`isError`) that names it,
+  suggests the nearest declared one and lists the valid ones (every `inputSchema` sets
+  `additionalProperties: false`); it used to succeed with nothing changed. Migration: fix typos and old argument
+  names in agent prompts and tool wrappers. Refs OliviaDB/oliviadb#95.
+- A cascade (`on delete cascade`) deletes only into nodes the profile could delete itself, as a `delete` of their
+  own path; otherwise 403 (member `target` names the node) and nothing is deleted (`spec/schema.md` 6.2).
+  Migration: grant `delete` on the child types (or a subtree grant) for profiles that delete owners. Refs
+  OliviaDB/oliviadb#127.
+- Proposals: a twin named by position (`Alias/K@0`) is pinned at submission as its ordinal (`K~01ff`), a position
+  that holds no twin is 404, and `unchanged` and `check` of `/v1/txn` refuse `@n` with 422. Migration: name the
+  twin by ordinal. Refs OliviaDB/oliviadb#122, #123.
+- SQL projection: with a TLS certificate configured it refuses plaintext connections (`require_tls`, SQLSTATE
+  28000; `require_tls: false` keeps plaintext beside TLS), and a native SQL user whose principal matches no
+  profile is refused at start and at login. Migration: connect with TLS and map every SQL user to a profile. Refs
+  OliviaDB/oliviadb#147.
+- A tree read (`?tree=true`, native `GET`) of more than 1000 nodes is cut, not refused with 422: the answer holds
+  1000 nodes and `next` (HTTP) or `cuts` (native) names each listing the limit stopped, with the position to
+  continue it from (an empty text when it was not started; an empty `after` is no `after`). The DL/I tree read
+  still refuses above 1000 segments. Migration: a client that expected 422 must follow `next`/`cuts`; the 0.5.0
+  SDKs do, and an older native client fails with protocol error P13. Refs OliviaDB/oliviadb#15.
+- Erasing a data subject of a native aggregate (`POST /v1/admin/aggregates/erase`, native route `0x0C`) needs the
+  confirmation of a second principal with the admin profile, as `memory_erase_subject` does: the first call
+  answers 202 with `request_state`, and the repeated request erases. Migration: repeat the request with the
+  returned `request_state` after another admin confirms (valid 15 minutes, single use); update runbooks and
+  clients.
+- `memory_attribute`: declaring cardinality `many` now requires the `admin` profile. Migration: run multi-valued
+  attribute declarations under an `admin` principal.
+- The write whose log append fails and freezes the node answers 503 `retryable` (agent memory was 422; native and
+  agent state were 500) with the cause in the message, as subsequent writes do. `oliviadb stats|status|unfreeze`
+  against `oliviadb-server` state that they target the DL/I server and that a freeze there is cleared by restart.
+  Migration: retry and alert logic keyed on 422 or 500 must accept 503. Refs OliviaDB/oliviadb#157.
+- `oliviadb backup` copies tables instead of hard-linking them (`--link` asks for hard links, which share blocks
+  with live data); `oliviadb restore` verifies checksums, removes partial output on corruption, and names an
+  incomplete backup (missing `BACKUP.json`) instead of an OS error. Migration: allow disk space and time for a
+  copy, or pass `--link` where hard links were relied on. Refs OliviaDB/oliviadb#156.
+- Generated Python `Patch` classes default each field to `UNSET` instead of `None`; `None` raises `ValueError`
+  naming the field for required fields. Migration: omit fields that are not being updated instead of passing
+  `None`, and regenerate. Refs OliviaDB/oliviadb#110.
+- Generated Java code: model `equals` and `hashCode` cover fields only (not server `path`), a constructor without
+  `path` builds a local model whose `node()` throws `IllegalStateException`, `CanList.grantLimit()` returns
+  `OptionalInt`, index methods take `Ref<T>` for reference parts, and child listings use `Children<T>`. Migration: key
+  maps/sets by `path()` or `node()`, update call sites for `OptionalInt`/`Ref`/`Children`, and regenerate with the 0.5.0
+  generator. Refs OliviaDB/oliviadb#92, #115.
+
+### Added
+
+- Testing support (Refs OliviaDB/oliviadb#119): the server's **ephemeral mode** for tests (`"dir": ":memory:"` with `"ephemeral": true`, or `--ephemeral`): a temporary store removed when the server ends, no syncs, empty at every start, refused unless both are given, a warning in the log; an `ephemeral` option on the `OliviaDbContainer` of Java, Python, JavaScript and Rust (the SDK repositories); and `oliviadb-embedded`, the in-process aggregates for Rust tests, published to crates.io with the crates it is built from (`oliviadb-observe`, `-core`, `-memory`, `-schema`, `-shm`, `-backfill`, `-models`, `-mcp`, `-dli`, `-dli-serve`, `-dli-view`, `-ops`, `-sql`, `-server`; release job `crates`, CI job `crates-package`). `docs/testing.md`.
+- Optional fields (Refs OliviaDB/oliviadb#148): `optional` on a field of the schema language; an absent value is
+  `null` in JSON and MCP, carried in a `presence` section of native protocol descriptors (`spec/native-protocol.md`
+  5), `NULL` in the SQL projection (`IS NULL`, `NULLS FIRST`/`LAST`, `is_nullable`), and the language's maybe type
+  in generated code across all four SDKs, where patches clear a field (`clear_x`, `clearX`, `null`, `None`).
+  `schema plan` allows required-to-optional with a warning and refuses optional-to-required unless a `backfill`
+  clause is given (which every reader shows for versions holding no value). Layouts without optional fields keep
+  their ids; DBD/copybook/class data has no `NULL` (`docs/schema-language.md`, `docs/sql.md`,
+  `docs/guide-relational.md`, `oliviadb-migrate` skill).
+- Typed queries and listing aggregates (Refs OliviaDB/oliviadb#114; `docs/queries.md`, `spec/native-protocol.md`
+  4.5–4.7): index ranges (`from`, `to`, `prefix`, `after`, `next` on `GET /v1/lookup/<index>`, up to 10 000
+  entries examined per call), `where` filtering over a listing page (`limit` examined nodes, `next` continues;
+  masked or hidden fields return 403), `count=true`, and bounded listing aggregates (`aggregate=sum:F`, `min:F`,
+  `max:F` on HTTP, native protocol, and MCP `aggregate_read`; exact 38-digit integer/decimal sums with 422 on
+  overflow, `min`/`max` over floats/strings/dates/timestamps, absent values ignored and empty result `null`, 403
+  on masked/hidden fields). Code generators (Rust, Java, TypeScript, Python) emit typed `Where`,
+  `Index.name_range(..)`, and ordered/numeric field handles (`Fields`) for `sum`, `min`, and `max`.
+- Whole-node upsert (`PUT /v1/aggregates/<path>`, OpenAPI `aggregate_put`, and native WRITE `method` `PUT`; 201
+  on insert, 200 on update, `op` in reply) plus `CanPut` / `Puttable` / `[PUT]` in generated code where the
+  profile grants insert and full update. Refs OliviaDB/oliviadb#115.
+- `POST /v1/aggregates:batchGet`, native route `0x12 BATCH_GET`, and MCP tool `aggregate_batch_get` (up to 100
+  nodes, or 10 with `tree`, read in one snapshot with per-path status, grants, rows, and masks;
+  `spec/native-protocol.md` 4.4) plus generated `of(ref)` root paths in Rust, TypeScript, and Python. Refs
+  OliviaDB/oliviadb#116.
+- `oliviadb migrate` (`docs/migrations.md`, crate `oliviadb-backfill`): ordered migrations combining offline
+  `NAME.olv` schema steps (planned against the deployed schema, applied with the server stopped, committed
+  atomically with the layout registry, checksum-verified, `--allow-breaking`, exit 4 at a step of the other kind)
+  and online `NAME.step` guarded data backfills (`for Customer/Account set balance_v2 = balance`, resumable via
+  agent state namespace `migrations`, `--concurrency N`, `--dry-run`, `https://` with `--ca`). Refs
+  OliviaDB/oliviadb#118.
+- `oliviadb export --server URL --aggregate TYPE` and `oliviadb import`: NDJSON export and import over HTTP(S)
+  through the caller's API key and profile (grants, `rows` predicates, and `mask` rules apply; masked exports are
+  not backups), pinned to one snapshot with a resume file. Refs OliviaDB/oliviadb#117.
+- Code-first schemas (`docs/code-first.md`): classes and structs in Java, Rust, TypeScript, and Python emit `.olv`
+  text, with emit, plan, and opt-in development-only deploy; referenced by the `oliviadb-develop` skill.
+- Code generator improvements across SDKs:
+  - Schema constraint metadata and client-side validation: Python `New` classes emit `typing.Annotated`
+    `oliviadb.constraints` (`MaxLen`, `MinLen`, `Ge`, `Le`, `Digits`), TypeScript emits `New<Type>Schema` JSON
+    Schemas and field limits, Rust emits limits on `New` and `Patch` fields, and Java `--validation` emits Bean
+    Validation annotations. Refs OliviaDB/oliviadb#120.
+  - Java codegen: Jackson annotations (`@JsonValue` on enums, `@JsonTypeInfo`/`@JsonSubTypes` on variants,
+    `@JsonIgnore` on `isTree()`; Refs OliviaDB/oliviadb#112), `newNode(keys...)` named builders with scalar
+    defaults, `LAYOUTS` map on `Db` (Refs OliviaDB/oliviadb#135), checked path classes, and no empty `Index`
+    class (Refs OliviaDB/oliviadb#92).
+  - Rust, TypeScript, and Python codegen: `path` and `node()` on models, profile listing grant limits, typed
+    `check`, bound `add` keys, and unique `LookupHit`. Refs OliviaDB/oliviadb#150.
+- `oliviadb-embedded`: in-process Rust test harness (`Embedded::open(schema)`) serving native aggregates directly
+  in the test process with profile sessions, `fresh_tenant`, and an NDJSON fixture loader (`load_ndjson`). Refs
+  OliviaDB/oliviadb#119.
+- Database-wide operational utilities (`docs/operations.md`, `spec/operational-utilities.md`):
+  `oliviadb pitr` (point-in-time recovery from a baseline and sealed WAL archives, verified against an
+  independent copy), `oliviadb reorg` (online table rewrite; native `0x13 ADMIN_REORG`, MCP `admin_reorg_*`,
+  `/v1/admin/reorg`), `oliviadb bulk export|load|convert` (NDJSON, CSV, Parquet, and `ims-unload` over
+  `spec/unload-format.md` for DBD-described DL/I hierarchies, `kind=dli` export/load honouring view PSB grants
+  and masks, checkpointed load jobs, optional `sync=false` unsynced batch commits with `durable: false` synced on
+  the next synced batch; native `0x14 ADMIN_BULK`, MCP `admin_bulk_*`, `/v1/admin/bulk/{export,load}`), streaming
+  offline loader (`oliviadb load --chunk`, `--sorted`/`--unsorted`, `Db::bulk_load_disjoint` writing sorted
+  tables directly into the tree), and per-type statistics (`oliviadb stats --native-socket`,
+  `/v1/admin/stats/types`, MCP `admin_type_stats`, `oliviadb_type_*`, `oliviadb_index_*`,
+  `oliviadb_system_bytes`, `type_stats_interval_secs`).
+- DL/I call groups and read-ahead: ordered groups of prepared inserts or replace/delete followed by a get hold
+  (C ABI 17 frames `0x41`/`0x42`, JNI), commit-closed groups (C ABI 18 `oliviadb_call_group_sync` /
+  `dli_call_group=2`, `spec/dli-programs.md` 3.7), independent reads across distinct database PCBs in one request
+  (C ABI 19 `oliviadb_call_reads` / `dli_call_reads=1`, JNI `Native.callReads`, 3.8), `GHN`/`GHNP` hold-walk
+  read-ahead carried across `REPL` with ahead locks kept (`3.6`), read-ahead after `GU` serving unqualified
+  `GNP`s up to a 1024-call window (was 64), and opt-in `defer_repl` client option.
+- Graceful shutdown (Refs OliviaDB/oliviadb#173): SIGTERM and SIGINT refuse new requests with retryable 503
+  `shutting-down` (HTTP and native), switch `/readyz` to 503, drain in-flight reads up to `shutdown_grace_ms`
+  (default 30 000) and wait for in-flight writes past the deadline so commits are never cut (a second signal exits
+  immediately; `docs/operations.md`). Also drains the Redis-protocol facade, SQL projection (SQLSTATE 57P03),
+  and HA listener (`HaListener::drain`).
+- Key lifecycle: `jwt.jwks_url` fetches issuer key sets in the background (RFC 7517) with `Cache-Control`
+  refresh bounded by `jwks_min_refresh_s`/`jwks_max_refresh_s`, on-demand fetch for unknown `kid`, stale fallback
+  up to `jwks_max_stale_s` before failing closed; `api_keys` and TLS certificates reload on `SIGHUP` (and
+  `api_keys` via `POST /v1/admin/reload`, audited by key id); metrics `oliviadb_api_key_expires_in_seconds{key}`,
+  `oliviadb_api_key_reloads_total`, `oliviadb_jwks_*`; startup/reload warnings for keys expiring within 14 days
+  (`spec/server-limits.md` 5, 10).
+- Container image hardening: health check via `oliviadb-server --health` (no `curl`), documented seccomp profile,
+  hardened `/proc/1/status` verification, keyless `cosign` manifest signing, and `tools/docker-test.sh`.
+- Swarm task claims: MCP tools `swarm_claim`, `swarm_heartbeat`, and `swarm_release` with leases, fencing epochs,
+  and history in agent state (`swarm/claims/<task>`), team-visible by default (`visibility: team|tenant`), team
+  scope in agent state, native route `0x11 SWARM`, and `POST /v1/swarm/{claim,heartbeat,release}`.
+- Operator read-only view of agent memory (`POST /v1/admin/memory/view/{read,search,recall,query,list-facts,list-episodes}`):
+  requires the `memory_audit` profile (`oliviadb.memory_audit`, separate from `admin`), respects the observed
+  principal's teams and masks, allows no writes, and emits a `memory.view` audit line for every request (refused
+  when audit logging is off).
+- `oliviadb check --server-dir DIR [--online] [--json]`: offline/online integrity check of a server data
+  directory (tables, keys against master key, format mark); `oliviadb check --store` on a server tree points to
+  `--server-dir` instead of reporting false `unknown-namespace` errors. Refs OliviaDB/oliviadb#155.
+- OpenTelemetry and request profiling (`docs/observability.md`): opt-in OTLP traces and shared metrics,
+  instrumented request phases, strict W3C Trace Context 3.2.2 `traceparent` validation, audited MCP `profile_hot`,
+  and authorized aggregate, DL/I, and SQL diagnostics.
+- Audit log and metrics: protocol on every audit line, SQL logins and statements, MCP tool and path, key hint on
+  401, and proposal id/approver on approved writes (Refs OliviaDB/oliviadb#168); native protocol load metrics
+  (Refs OliviaDB/oliviadb#177).
+- `oliviadb-mcp` shipped in release archives and container images with a smoke check. Refs OliviaDB/oliviadb#164.
+- Model service hardening (`spec/server-limits.md` 11): per-request total `budget_ms`, 4xx and wrong dimensions
+  returned as non-retryable 502 `model-refused`, and model health in stats and `/readyz`. Refs
+  OliviaDB/oliviadb#163.
+- `schema check`, `schema plan`, `profile check`, and LSP diagnostics: duplicate enum stored values refused
+  (#124), warnings for history cut/PII/unique async/on-delete/widened enums and dedicated twin-kind refusal
+  (#128), width-0 key parts, cross-txn agent without propose grant, duplicate variant discriminators (#129),
+  invalid declarations, node-type and nesting-depth bounds (#136, #137), unbounded child insert under subtree
+  grant (#16), agent PSB error messages naming PSB/line/operand, and LSP resilience (non-JSON replies,
+  `Content-Length` cap, hover/completion details). Refs OliviaDB/oliviadb#16, #124, #128, #129, #136, #137.
+- Console and catalog: console browses native aggregates readable by the profile, returns 404 for unknown paths,
+  supports `HEAD`, and sets `X-Content-Type-Options: nosniff` (Refs OliviaDB/oliviadb#138); `/v1/data/catalog`
+  reports schema name, version, and per-type layout ids.
+- Warning for follower `max_lag 0s` and startup recovery summary after `kill -9` (Refs OliviaDB/oliviadb#160);
+  `send_masked` masks each text once without re-masking placeholders (Refs OliviaDB/oliviadb#162).
+- Data set groups (Refs OliviaDB/oliviadb#204; `docs/storage-layout.md`, `spec/schema.md` 4.10): a node type can be
+  stored in a group of its own (`group <name>` in the schema language, `DATASET` statements of an imported DBD, at
+  most 10 groups), so a walk over one segment type does not read past its siblings and dependents. The group is a
+  storage choice only: keys, positions, parentage, twin order, locks and status codes are those of the clustered
+  layout, which stays the default. A database that holds data cannot change layout in place: unload it, define
+  the groups and reload it (`docs/upgrade-0.5.md`). Sorted bulk loads write each group.
+- DL/I server read-ahead (Refs OliviaDB/oliviadb#198, #199): the read-ahead window is kept per PCB, starts small, grows
+  while the program uses what was sent and shrinks to the calls its walk made when results go unused; the whole
+  record after a `GU` is read ahead in one request, up to `programs.record_prefetch_bytes` (default 256 KiB, 0 is
+  off; client switch `OLIVIADB_DLI_RECORD_PREFETCH=0` or option `record_prefetch`), and not for a PCB sensitive to
+  one segment type. A hold walk's read-ahead (`GHN`, `REPL`) is bounded by the length of the cycle before it, so
+  it does not run past the sync point. Request counters (`requests`, `read_aheads`, `ahead_unused`) are in the DL/I
+  server statistics.
+- DL/I call patterns (Refs OliviaDB/oliviadb#200; `spec/dli-programs.md` 3.6): the client library learns the shape of
+  the `GU`, `GN` and `GNP` calls a program repeats on a PCB and sends it with the first call of a repetition; the
+  server runs the following steps ahead in one answer under the read-ahead's isolation and stopping rules, and the
+  client uses a result only when the program's next call is the predicted one. Off with `OLIVIADB_DLI_PATTERN=0` or
+  the connect option `pattern`; size bound `programs.pattern_bytes`; counters `pattern_learned`, `pattern_aheads`,
+  `pattern_hits`, `pattern_misses`, `pattern_unused`.
+- DL/I engine conformance mutation harness (Refs OliviaDB/oliviadb#207; `docs/conformance-mutation.md`): an opt-in
+  feature `conformance-mutation` (never in default or release builds) injects 19 deliberate DL/I deviations in six
+  classes to show whether the tests notice; scores and the open gaps are recorded, and a nightly job holds them.
+  Hot-root concurrency and serializability tests were added (Refs OliviaDB/oliviadb#208).
+- Spring Data repositories for generated Java code (`oliviadb codegen --lang java --spring`), Spring
+  `@ServiceConnection` for test containers, a tenant of its own per test (`freshTenant`) and an NDJSON fixture
+  loader for Java tests (`docs/spring.md`, `docs/testing.md`). Refs OliviaDB/oliviadb#113, #119.
+
 ### Changed
 
-- Erasing a data subject of a native aggregate (`POST /v1/admin/aggregates/erase`, native route
-  `0x0C`) needs the confirmation of a second principal with the admin profile, as
-  `memory_erase_subject` does: the first call answers 202 with `request_state`, the repeated
-  request erases. Clients that erase must follow it (the SDKs' erase methods do).
-- Proposals: a field the viewer sees masked is always listed as changed; an approver is shown the
-  keys of a proposal's records only where its profile grants `get`; erasing a subject also
-  scrubs the decided proposals that name it.
-- Vector search: a `min_version` above the latest committed version is refused with 422; the wait
-  for readiness holds no search slot; one caller has at most two searches at once.
+- Generated Java code is `@NullMarked` (JSpecify, `org.jspecify:jspecify`) with `@Nullable` optional components,
+  typed field checks, numeric `add` key bindings, and subtree-grant child reads.
+- A write-frozen single server reports `"status":"frozen"` with cause on `/healthz`, 503 retryable on `/readyz`,
+  a `frozen` warning (`exit_code` 1) on `GET /v1/admin/check`, freezes the state tree holding native aggregates,
+  and rate-limits the maintenance log line to once per minute. Refs OliviaDB/oliviadb#157.
+- A native `TXN` or `WRITE` that committed but whose reply exceeds `max_frame` answers 200 with
+  `results_omitted: true` instead of ERROR 413 so callers are not tempted to re-apply. Refs
+  OliviaDB/oliviadb#171.
+- `memory_query` scan and timeout limits are server configuration (`memory_query.scan_rows` 100–10 000 000,
+  `memory_query.timeout_ms` 100–120 000; defaults 100 000 rows and 10 s unchanged).
+- `memory_erase_subject` supports MCP revisions 2025-06-18 and 2025-11-25 via optional `request_state` and
+  `confirm` arguments, returning `structuredContent` `{status: "confirmation_required", request_state,
+  confirm_with}` on the first call instead of a tool error.
+- Vector search: `min_version` above the latest committed version is refused with 422, readiness waits hold no
+  search slot, and each caller is capped at two concurrent searches; searches without `ef_search` widen
+  adaptively up to `OLIVIADB_VECTOR_EF_SEARCH` (default 8192, max 16384), filtered searches widen by pass rate,
+  tenants over `OLIVIADB_VECTOR_FALLBACK_ROWS` (default 250 000) skip full scan and return `"complete": false`,
+  and overflowing graph neighbor lists use diversity pruning.
+- DL/I server and storage engine improvements: retrieval calls and read-aheads take shared holds without
+  acquiring the global lock-table lock, each read-ahead walks a single forward scan, WAL files preallocate
+  zero-filled space (`Options::log_prealloc`, reclaimed on seal), DL/I stores use 4 KiB table blocks with the
+  configured `cache_mb`, server workers (`OLIVIADB_WORKER_THREADS`, default `max(2 * CPUs, 16)`) run bounded
+  inline table reads without starving other connections, and online DL/I bulk load reuses prior parent lineage
+  and twin counts.
+- Hot keys: transactions waiting for locks are served in arrival order, stats track transaction and pessimistic
+  attempts, and blocking native work is shed when the server is busy. Refs OliviaDB/oliviadb#176.
+- SQL projection: `ORDER BY key DESC LIMIT n` uses a reverse key cursor (Refs OliviaDB/oliviadb#145);
+  `key IN (...)` uses per-value lookups and upper bounds stop scans (shown in `EXPLAIN`); added pgJDBC and psql
+  catalog queries (including `array_length` and PostgreSQL 18 `pg_constraint` columns), date/timestamp
+  comparisons, binary parameters, stored enum codes, and plan-time unknown column errors (SQLSTATE 42703). Refs
+  OliviaDB/oliviadb#140, #142, #143, #144, #146.
+- Memory, MCP, and error diagnostics: `memory_recall` names its score scale and explains empty packs under
+  `min_score` 0 (#97); pack item token counts sum to the pack total, repeated retract succeeds, and erasure
+  requires a known subject (#98); `memory_query` returns numeric trust/confidence and documents its SQL subset
+  (#96); field-level 422s carry `field`, limit errors carry `limit`, `txn` scope 403/413 carry `scope`/`records`,
+  `409 restrict` and `proposal-stale` carry structured members, `$name` works as a key part, and refusal messages
+  format paths in native request form. Refs OliviaDB/oliviadb#96, #97, #98.
+- Value edges: `uint64` above `i64::MAX` serialises as a JSON number, timestamps outside years 1–9999 are
+  refused, and `CHAR` padding is documented. Refs OliviaDB/oliviadb#125.
+- CLI and HTTP runners try every address a hostname resolves to.
+- Dependency updates: updated workspace Cargo dependencies including `jsonschema` 0.64.1, `rcgen` 0.14.11,
+  `parking_lot` 0.13.0, `tokio-postgres` 0.7.19, `windows-sys` 0.101.0, and `rustls` 0.23.47 (retaining the
+  TLS 1.3 `EndOfEarlyData` security fix).
+- Writes: group commit (agent memory, agent state and DL/I sync points) lets the leader wait a bounded time for the
+  writers the last sync showed (never for a lone writer; `OLIVIADB_GROUP_COMMIT_DELAY=off` restores the immediate
+  leader); the log is queued and written by the syncing thread in one write per group, and an acknowledgement still
+  follows a covering sync. A state `put` after a `get` of the same key in one attempt reuses the read. A level-0
+  compaction rewrites only the tables of the next level that hold a key of its inputs.
+- DL/I server and protocol CPU: one task per native connection writes its own answers (queued frames go out in
+  one write; a client that does not read is held back at 1 MiB queued), cold point lookups read block and filter in
+  one request, index partitions are searched in their raw bytes, ancestor data is shared across the calls of a
+  walk, and `REPL` takes the old data from the get hold.
+- MCP aggregate reads build the JSON-RPC answer in one pass from the stored bytes, the tool catalogue is built once
+  (the unknown-argument check no longer rebuilds it per call), and small MCP and state reads run on the receiving
+  task. SQL page reads over an OliviaDB schema use the type's listing index in both directions and decode stored
+  nodes straight into SQL values; masked absent fields stay masked. No throughput claim is made for these two
+  paths (not measured against PostgreSQL).
+- Measured for 0.5.0 (`docs/performance.md` has the method and every condition; figures are OliviaDB operations per
+  second divided by PostgreSQL 16 on the same workload, data and machine, each in its own container with full
+  durability on both sides, on one laptop): DL/I programs over a bank of 100 million segments, one Java program
+  against OliviaDB's DL/I server and against a DL/I-to-JDBC adapter on PostgreSQL: a whole database record by `GNP`
+  (86 calls, cold, no added round-trip time) 3.5 with 1 program and 2.1 with 16; the whole record after a `GU`
+  (0, 1 and 2 ms added round-trip time, 1 and 16 programs, median of 3) 2.2 to 6.1; a deep dossier of about 2,600
+  calls over 12 segment types (0 to 2 ms, 1 and 16 programs) 1.9 to 10.9; a large sweep by `GN` (10 million calls,
+  cold, 1 program) 2.5. Over the native protocol, reading a customer with accounts, their last 100 transactions and
+  the card (10,000 customers, 16 clients, TLS) 1.78 (11,685 against 6,573 a second).
+- The DL/I server and the SQL replica use the configured cache for every store (`--cache-mb` on the standalone
+  DL/I server); the memory and state trees read points in 4 KiB blocks.
+- Bulk load under WAL retention: a sorted load is also logged (in bounded chunks, one version), so point-in-time
+  recovery restores it exactly; it used to restore without the loaded data. See Fixed.
+- The distributed engine of OliviaDB Enterprise is a **preview** that runs on one host; this release states no
+  throughput, latency or scaling for it (`docs/performance.md`, `docs/enterprise.md`).
+
+### Fixed
+
+- Oversized HTTP requests (`Content-Length` over 1 MiB) are answered 413 before reading the body and carry
+  `connection: close` so clients do not hit a connection reset ("outcome unknown") on the next request. Refs
+  OliviaDB/oliviadb#175.
+- Table and codec decoding uses checked arithmetic on block restart counts and hardened index/codec bounds so
+  malformed tables return `Error::Corruption` instead of panicking (from `table_read` fuzzing); nightly
+  simulator defaults unset `RAFTLOG_SEED` to `0` and Elle's `mutation.patch` is refreshed and validated.
+- Reading a many-valued memory attribute no longer locks the durable tree twice (lock-order panic, HTTP 500 on
+  `/v1/memory/recall`); each tree locks at its own rank.
+- `memory_query` collects rows under the index lock and visits them after releasing it so self-joins and
+  subqueries work without deadlocking; failed request tasks answer with a plain error message.
+- The native session writer flushes after every frame (preventing hung large replies over TLS) and sends each
+  row descriptor before any rows that reference it.
+- Native maintenance is stopped and joined before reopening a store in the same process.
+- Twin ordinals grow compactly on sequential inserts, and a new twin whose ordinal would exceed 1,024 bytes is
+  refused with its bound. Refs OliviaDB/oliviadb#126.
+- State append retries server-chosen keys on collision instead of returning 409 (Refs OliviaDB/oliviadb#166);
+  `memory_feedback` reports when a pack's feedback was already applied and which refs were ignored (Refs
+  OliviaDB/oliviadb#165).
+- SQL projection: a key part named `seq` no longer collides with the occurrence column.
+- Unload decode refuses segment bytes not covered by any `FIELD`; schema recursion uses smaller stack frames to
+  avoid debug-build stack overflows; wildcard keys in change stream paths are no longer double percent-encoded;
+  `oliviadb-embedded` `Session::request` percent-decodes the query string; null `request_state` on subject
+  erasure asks for confirmation like a missing one; MCP kind filters and string/timestamp edges normalised;
+  native protocol `ROWS` head documents every flag bit (Refs OliviaDB/oliviadb#84).
+- Point-in-time recovery after a sorted bulk load with WAL retention on: the restore now holds the loaded data (see
+  Changed).
+- DL/I `character(n)` keys that hold control characters (bytes below 0x20, 0x7F to 0x9F): SQL key order and bound
+  pushdown trust raw byte order only when every key on the path is plain printable ASCII, and bulk ingest records
+  such keys, so `ORDER BY` the key and key bounds give the engine's key order for them too.
+- A cursor over a grouped database stopped each group at the group's end instead of the caller's bound, so a seek
+  walked the dead keys of every later parent.
+
+### Security
+
+- macOS release binaries and libraries are signed with a Developer ID certificate (hardened runtime) and
+  notarised by Apple so Gatekeeper no longer blocks downloaded archives (`tools/macos/sign-notarize.sh` and
+  manual `macos-sign` dry-run workflow). Refs OliviaDB/oliviadb#139.
+- SQL text matching and memory/MCP hardening: `LIKE` uses a linear two-pointer matcher and `~` / `SIMILAR TO`
+  run as an automaton (no regex backtracking) with pattern length caps; earlier MCP revisions check that
+  `Mcp-Method`/`Mcp-Name` headers match the request body; without an injection guard, tools returning episode
+  text mark it `trust: unchecked`.
+- Proposals: an approver is shown the keys of a proposal's records only where its profile grants `get`; a field
+  the viewer sees masked is always listed as changed; erasing a subject also scrubs decided proposals naming it.
+- JWT: an empty tenant claim is rejected; malformed JWT attributes and change selectors are rejected. Refs
+  OliviaDB/oliviadb#170.
+- Partial native frames are bounded and malformed request values are rejected. Refs OliviaDB/oliviadb#173.
+- Subject export and erasure reach agent state (Mem0 memories and marked documents; Refs OliviaDB/oliviadb#169)
+  and verify the subject at the first step (Refs OliviaDB/oliviadb#161).
+- Demo SQL is disabled on hardened containers without a demo. Refs OliviaDB/oliviadb#172.
 
 ## [0.4.0] - 2026-12-10
 

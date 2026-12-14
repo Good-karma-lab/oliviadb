@@ -98,7 +98,10 @@ mod signals {
         let text = std::fs::read_to_string(&log).unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&st), None, "{text}");
         assert_eq!(st.code(), Some(128 + libc::SIGTERM), "{text}");
-        assert!(text.contains("oliviadb-server: received SIGTERM, exiting"), "{text}");
+        // The first line of the graceful shutdown (tests/shutdown.rs, docs/operations.md), then the
+        // end of the wait: an idle server has nothing in work.
+        assert!(text.contains("oliviadb-server: received SIGTERM: no new requests"), "{text}");
+        assert!(text.contains("oliviadb-server: exiting: every request finished"), "{text}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -121,17 +124,58 @@ mod signals {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The status of `POST /v1/memory/recall` with `Authorization: Bearer key`.
+    fn recall_status(port: u16, key: &str) -> u16 {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = r#"{"query": "x"}"#;
+        let req = format!(
+            "POST /v1/memory/recall HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = String::new();
+        let _ = s.read_to_string(&mut got);
+        got.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    /// SIGHUP is logged, does not end the server, and reads the API keys again (a key removed
+    /// from the configuration is refused, one added is accepted) without a restart; a
+    /// configuration that does not load leaves the keys as they were (security review SEC-13).
     #[test]
-    fn sighup_is_logged_and_ignored() {
+    fn sighup_is_logged_and_reloads_the_api_keys() {
         let d = dir("huplog");
         let log = d.join("server.log");
         let (mut child, port) = start(&d, Stdio::from(std::fs::File::create(&log).unwrap()), "");
+        let wait_for = |what: &str| {
+            let t0 = Instant::now();
+            while !std::fs::read_to_string(&log).unwrap().contains(what) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "no {what:?} in the log: {}", std::fs::read_to_string(&log).unwrap());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(recall_status(port, "k"), 200);
+        let hash = |k: &str| -> String { oliviadb_server::auth::sha256(k.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() };
+        let cfg = |id: &str, k: &str| {
+            format!(
+                r#"{{"listen": "127.0.0.1:{port}", "dir": "data", "api_keys": [{{"id": "{id}", "sha256": "{}", "tenant": "acme", "principal": "agent-a", "profiles": ["read", "memory"]}}]}}"#,
+                hash(k)
+            )
+        };
+        std::fs::write(d.join("config.json"), cfg("second", "k2")).unwrap();
         signal(&child, libc::SIGHUP);
-        let t0 = Instant::now();
-        while !std::fs::read_to_string(&log).unwrap().contains("received SIGHUP, ignored") {
-            assert!(t0.elapsed() < Duration::from_secs(10), "no SIGHUP line in the log");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for("received SIGHUP, reloading the API keys");
+        wait_for("reload of the API keys (SIGHUP): 1 keys, added [\"second\"]");
+        assert_eq!(recall_status(port, "k"), 401, "the removed key is still accepted");
+        assert_eq!(recall_status(port, "k2"), 200, "the added key is not accepted");
+        // A configuration that does not load: refused, the keys stay.
+        std::fs::write(d.join("config.json"), "{not json").unwrap();
+        signal(&child, libc::SIGHUP);
+        wait_for("refused, the keys stay as they were");
+        assert_eq!(recall_status(port, "k2"), 200);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(!text.contains(&hash("k2")) && !text.contains("\"k2\""), "key material in the log: {text}");
         assert!(child.try_wait().unwrap().is_none() && healthy(port));
         let _ = child.kill();
         let _ = child.wait();

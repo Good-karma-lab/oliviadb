@@ -106,3 +106,148 @@ fn refusals() {
     let e = model(&bank(), "nobody").unwrap_err();
     assert!(e.contains("no profile nobody") && e.contains("teller"), "{e}");
 }
+
+/// `put` (OliviaDB/oliviadb#115) is generated where the profile grants `insert` and an `update`
+/// of every field a new node sets, on a type with a unique key: a `put` of a node that exists
+/// sends all of them. Expected: the grant rules of `spec/sdk-dsl.md` 3 (the `put` row).
+#[test]
+fn put_is_generated_only_where_insert_and_a_full_update_are_granted() {
+    let sc = oliviadb_schema::load(
+        r#"schema shelves version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 count: int32
+  child Book [isbn: string(13)] unique { 1 title: string(80) 2 price: decimal(9,2) }
+  child Log ordered { 1 note: text }
+}
+profile full for service "full" {
+  insert Shelf
+  insert Shelf/{id}/Book
+  insert Shelf/{id}/Log
+  update Shelf/{id} fields(label, count)
+  update Shelf/{id}/Book/{n} fields(price)
+  update Shelf/{id}/Log/{n} fields(note)
+}
+profile insert_only for service "io" {
+  insert Shelf
+}
+"#,
+    )
+    .unwrap();
+    let opts = DslOptions { profile: Some("full".into()), ..Default::default() };
+    let gen_ = |lang, opts: &DslOptions| generate(&sc, lang, opts).unwrap().into_iter().map(|(_, t)| t).collect::<String>();
+    for (lang, yes, no) in [
+        (Lang::Rust, "impl CanPut for ShelfColl", "impl CanPut for BookColl"),
+        (Lang::Ts, "declare readonly [PUT]: true;", "declare readonly [PUT]: true;\n  }\n\n  /** The `Shelf/Book`"),
+        (Lang::Python, "_d.Puttable[Shelf, Shelf.New]", "_d.Puttable[Book"),
+    ] {
+        let text = gen_(lang, &opts);
+        assert!(text.contains(yes), "{lang:?}: Shelf has insert and an update of every field");
+        if lang != Lang::Ts {
+            assert!(!text.contains(no), "{lang:?}: a Book's update does not grant the title, a Log is unkeyed");
+        }
+        assert!(!text.contains("CanPut for LogColl") && !text.contains("Puttable[Log"), "{lang:?}: an unkeyed type has no put");
+    }
+    let ts = gen_(Lang::Ts, &opts);
+    assert_eq!(ts.matches("[PUT]: true").count(), 1, "only Shelf");
+    let io = DslOptions { profile: Some("insert_only".into()), ..Default::default() };
+    for lang in [Lang::Rust, Lang::Ts, Lang::Python] {
+        let text = gen_(lang, &io);
+        assert!(!text.contains("CanPut") && !text.contains("[PUT]: true") && !text.contains("Puttable"), "{lang:?}: no update, no put");
+    }
+    // Java: `CanPut` on the collection records (OliviaDB/oliviadb#115), the client's `put` takes only those.
+    let java: std::collections::BTreeMap<String, String> = generate(&sc, Lang::Java, &opts).unwrap().into_iter().collect();
+    let coll = |m: &std::collections::BTreeMap<String, String>, n: &str| {
+        m.iter().find(|(k, _)| k.ends_with(&format!("/{n}.java"))).map(|(_, v)| v.clone()).unwrap_or_default()
+    };
+    assert!(coll(&java, "ShelfColl").contains("CanPut"), "Shelf has insert and an update of every field");
+    assert!(!coll(&java, "BookColl").contains("CanPut") && !coll(&java, "LogColl").contains("CanPut"));
+    let java_io: std::collections::BTreeMap<String, String> = generate(&sc, Lang::Java, &io).unwrap().into_iter().collect();
+    assert!(java_io.values().all(|t| !t.contains("CanPut")), "no update, no put");
+    // Without a profile every grant is given, so every keyed type has put.
+    let all = gen_(Lang::Rust, &DslOptions::default());
+    assert!(all.contains("impl CanPut for ShelfColl") && all.contains("impl CanPut for BookColl") && !all.contains("CanPut for LogColl"));
+}
+
+/// Each aggregate root has `of(ref)`, the typed path of the node a reference names, so that
+/// `list(..).include(..)` and `get` take it (OliviaDB/oliviadb#116); a type that is not a root has
+/// none (a reference names the key levels below where it starts, and a root has no level above).
+/// Where the profile grants no read, the path has no `get` and the call does not compile.
+#[test]
+fn a_root_has_of_for_the_target_of_a_reference() {
+    let sc = oliviadb_schema::load(
+        r#"schema shelves version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  child Book [isbn: string(13)] unique { 1 title: string(80) }
+}
+profile full for service "full" {
+  get Shelf/{id}
+  list Shelf
+}
+"#,
+    )
+    .unwrap();
+    let opts = DslOptions { profile: Some("full".into()), ..Default::default() };
+    for (lang, of, not) in [
+        (Lang::Rust, "pub fn of(r: &Ref<Shelf>) -> ShelfPath", "Ref<Book>) -> BookPath"),
+        (Lang::Ts, "of(ref: Ref<Shelf>): ShelfPath", "of(ref: Ref<Book>)"),
+        (Lang::Python, "def of(ref: _d.Ref[Shelf]) -> ShelfPath:", "def of(ref: _d.Ref[Book])"),
+    ] {
+        let text = generate(&sc, lang, &opts).unwrap().into_iter().map(|(_, t)| t).collect::<String>();
+        assert!(text.contains(of), "{lang:?}: {of}");
+        assert!(!text.contains(not), "{lang:?}: only a root has of");
+    }
+}
+
+/// `sum`, `min` and `max` of a listing (`spec/sdk-dsl.md` 3): a handle per field the profile shows
+/// as stored that has an order; none for a masked field, a bool or an enum; `sum` only on integer
+/// and decimal handles (a float has `min` and `max`).
+#[test]
+fn field_handles_exist_for_stored_ordered_fields_only() {
+    let sc = oliviadb_schema::load(
+        r#"schema shelves version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 count: int32
+  3 weight: float64
+  4 price: decimal(9,2)
+  5 open: bool
+  6 secret: string(20)
+}
+profile full for service "full" {
+  list Shelf
+  mask Shelf.secret redact
+}
+profile none for service "none" {
+  get Shelf/{id}
+}
+"#,
+    )
+    .unwrap();
+    let opts = DslOptions { profile: Some("full".into()), ..Default::default() };
+    let text = |lang| generate(&sc, lang, &opts).unwrap().into_iter().map(|(_, t)| t).collect::<String>();
+    let rust = text(Lang::Rust);
+    assert!(rust.contains("pub struct ShelfFields;"));
+    assert!(rust.contains("pub fn count() -> Field<Shelf, i32>"), "{rust}");
+    assert!(rust.contains("pub fn price() -> Field<Shelf, Decimal>"));
+    assert!(rust.contains("pub fn weight() -> Field<Shelf, f64>"));
+    assert!(!rust.contains("pub fn open() -> Field") && !rust.contains("pub fn secret() -> Field"));
+    let ts = text(Lang::Ts);
+    assert!(ts.contains("count: new SumField<Shelf, number, bigint>(\"count\", V.int, \"int\")"), "{ts}");
+    assert!(ts.contains("price: new SumField<Shelf, Decimal, Decimal>"));
+    assert!(ts.contains("weight: new OrdField<Shelf, number>(\"weight\", V.float)"));
+    assert!(!ts.contains("secret: new") && !ts.contains("open: new"));
+    let py = text(Lang::Python);
+    assert!(py.contains("count: _d.SumField[\"Shelf\", int] = _d.SumField(\"count\", _d.c_int)"), "{py}");
+    assert!(py.contains("weight: _d.Field[\"Shelf\", float] = _d.Field(\"weight\", _d.c_float)"));
+    assert!(!py.contains("secret: _d.Field") && !py.contains("open: _d.Field"));
+    let java = text(Lang::Java);
+    assert!(java.contains("public static IntegerField<Shelf, Integer> count()"), "{java}");
+    assert!(java.contains("public static DecimalField<Shelf> price()"));
+    assert!(java.contains("public static OrderedField<Shelf, Double> weight()"));
+    assert!(!java.contains(" secret() {\n            return new OrderedField") && !java.contains("open() {\n            return new"));
+}

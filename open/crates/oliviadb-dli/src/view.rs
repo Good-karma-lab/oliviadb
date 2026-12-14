@@ -170,6 +170,9 @@ pub trait Cursor {
     fn valid(&self) -> bool;
     fn key(&self) -> &[u8];
     fn value(&self) -> &[u8];
+    /// Read only the data set groups in `mask` (bit g: group g) of a grouped database, from
+    /// the next seek on; other cursors ignore it.
+    fn restrict_groups(&mut self, _mask: Option<u64>) {}
 }
 
 /// A cursor that shows only keys in `[lo, hi)` (a PCB restricted to one HALDB
@@ -221,6 +224,9 @@ impl Cursor for PhysCursor<'_> {
     }
     fn value(&self) -> &[u8] {
         self.0.value()
+    }
+    fn restrict_groups(&mut self, mask: Option<u64>) {
+        self.0.restrict_groups(mask);
     }
 }
 

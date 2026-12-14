@@ -21,6 +21,13 @@ Work in this order, and verify each step by running it. Never invent API names: 
 below are the ones the clients have. If something is not here, read the docs page named, or
 the client's source, before writing code.
 
+For query debugging, see "Observability and profiling". The native query map and the
+MCP `aggregate_read` and `dli_read` tools accept `profile=explain` (plan without data)
+or `profile=stats` (result and stats) for an admin caller who has the ordinary data
+rights. The native diagnostic reply is JSON, not ROWS. SQL `EXPLAIN ANALYZE SELECT`
+executes the read and reports actual output rows only; the user needs the operator's
+`"profile": true` grant. Do not copy real data or credentials into telemetry or examples.
+
 ## 1. Run a server
 
 Container (Linux amd64/arm64; ports 8443 HTTPS, 7655 native protocol):
@@ -29,7 +36,7 @@ Container (Linux amd64/arm64; ports 8443 HTTPS, 7655 native protocol):
 docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 \
   -e OLIVIADB_NATIVE=1 -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
   -e OLIVIADB_SCHEMA=/etc/oliviadb/bank.olv -v "$PWD/bank.olv:/etc/oliviadb/bank.olv:ro" \
-  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+  -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
 docker exec oliviadb cat /data/api-key > api-key
 docker cp oliviadb:/data/tls/server.pem server.pem
 ```
@@ -180,6 +187,19 @@ keys, reuse a field number with another type, or remove a granted field (the pla
 A new child type may go anywhere: the server keeps the codes the existing types' keys were
 written with and gives the new one a free code; a server started with a breaking change
 refuses to start and names it. Plan, then restart the server with the new file.
+
+### Code-first (the schema from classes)
+
+When the application already has its record classes, describe them with the client's code-first
+marks and emit the `.olv` instead of writing it by hand (docs page "Code-first schemas"): Java
+annotations (`@Aggregate`, `@Child`, `@Key`, `@Field`, `@Index`, `@Profile`; Maven goal
+`oliviadb:schema`), Rust `#[derive(oliviadb::Node)]` with `#[olv(...)]`, TypeScript the builder of
+`@olivia-db/client/schema` (`oliviadb-schema` command), Python `oliviadb.schema` dataclasses
+(`oliviadb-schema` entry point). Every field number and size is written out, never guessed. The
+emitted `.olv` is the source of truth: run `oliviadb schema check`, then `oliviadb schema plan NEW
+--against DEPLOYED` (each emit command has `--plan`), and deploy the reviewed file. The
+development-only auto-deploy (`OLIVIADB_DEV_AUTO_DEPLOY=1`) is off by default: never set it for
+the user, never in an environment with real data.
 
 ## 5. Application code
 
@@ -353,7 +373,12 @@ transaction function that `run_txn` / `txn` repeats on 412).
 
 * Test against a real server: start `oliviadb-server` (binary, `dir` in a temporary
   directory, a random key) in the test's setup, wait for `/readyz`, stop it after; or the
-  container. Use one tenant per test run, or distinct keys, to keep runs apart.
+  container. Use one tenant per test run, or distinct keys, to keep runs apart. Do not write
+  the harness by hand: Java `OliviaDbContainer` (`com.olivia-db:oliviadb-testcontainers`, a
+  Testcontainers module), Python `oliviadb.testing.OliviaDbContainer`, JavaScript
+  `@olivia-db/client/testing` start the container with the schema and keys, give clients that
+  trust its certificate, restart it with another schema on the same data and run `oliviadb`
+  in it (docs/testing.md).
 * Derive expected values by hand from the operations (balances, counts), not from what the
   server printed.
 * Cover: the happy path, the retry of the same operation (no double effect), a refused
@@ -440,7 +465,7 @@ Every server has agent memory; no setting switches it on. Page: Agent memory.
   `memory_watch` (`expires_ms`), `memory_watch_list` and `memory_watch_delete` manage watches
   (old names `oliviadb_path`, `watch_create` are deprecated aliases for one release).
 * Framework adapters: use one when the application already uses that framework (table on the
-  Agent memory page). How to install each (0.4.0):
+  Agent memory page). How to install each (0.5.0):
   * PyPI: `pip install oliviadb-langgraph`, `oliviadb-llamaindex`, `oliviadb-crewai`,
     `oliviadb-agent-framework`, `oliviadb-google-adk`, `oliviadb-openai-agents`.
   * npm: `npm install @olivia-db/ai-sdk`, `@olivia-db/mastra`.

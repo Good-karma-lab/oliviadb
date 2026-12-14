@@ -277,7 +277,7 @@ impl System {
         self.groups.get(&ix).map_or(0, |g| g.syncs())
     }
 
-    pub(crate) fn commit_multi(&mut self, parts: Vec<(usize, Ops)>) -> Result<()> {
+    pub fn commit_multi(&mut self, parts: Vec<(usize, Ops)>) -> Result<()> {
         if parts.len() == 1 {
             let (ix, ops) = parts.into_iter().next().unwrap();
             self.db_mut(ix).commit(&ops)?;
@@ -299,6 +299,9 @@ impl System {
         let marker = [&CATALOG_NS[..], b"xtx:", txid.as_bytes()].concat();
         let decision = [&CATALOG_NS[..], b"xdc:", txid.as_bytes()].concat();
         let mut prepared: Vec<(usize, Vec<u8>)> = vec![];
+        // A recovery cut between phases must see all prepares before the decision,
+        // even when separate clocks have consumed different logical counters.
+        let mut after = self.db.last_ts();
         for (ix, ops) in &parts {
             let db = self.db_mut(*ix);
             let mut undo = vec![];
@@ -308,22 +311,29 @@ impl System {
             let u = encode_undo(&undo);
             let mut all = ops.clone();
             all.push((marker.clone(), Some(u.clone())));
-            if let Err(e) = db.commit(&all) {
-                // Roll back the stores already prepared, then report.
-                for (pix, pu) in prepared {
-                    let _ = self.undo(pix, &marker, &pu);
+            db.observe_version(after);
+            match db.commit(&all) {
+                Ok(ts) => after = ts,
+                Err(e) => {
+                    for (pix, pu) in prepared {
+                        let _ = self.undo(pix, &marker, &pu);
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
             }
             prepared.push((*ix, u));
             step!();
         }
-        self.db.commit(&[(decision.clone(), Some(b"c".to_vec()))])?;
+        self.db.observe_version(after);
+        after = self.db.commit(&[(decision.clone(), Some(b"c".to_vec()))])?;
         step!();
         for (ix, _) in &prepared {
-            self.db_mut(*ix).commit(&[(marker.clone(), None)])?;
+            let db = self.db_mut(*ix);
+            db.observe_version(after);
+            after = db.commit(&[(marker.clone(), None)])?;
             step!();
         }
+        self.db.observe_version(after);
         self.db.commit(&[(decision, None)])?;
         step!();
         Ok(())
@@ -354,7 +364,10 @@ impl System {
             let txid = &k[pre.len()..];
             let decided = self.db.get(&[&CATALOG_NS[..], b"xdc:", txid].concat(), u64::MAX)?.is_some();
             if decided {
-                self.db_mut(ix).commit(&[(k, None)])?;
+                let after = self.db.last_ts();
+                let db = self.db_mut(ix);
+                db.observe_version(after);
+                db.commit(&[(k, None)])?;
             } else {
                 self.undo(ix, &k, &u)?;
                 self.notes.push(format!("rolled back an interrupted multi-store unit of work in store {ix}"));
@@ -407,6 +420,16 @@ impl System {
         Ok(None)
     }
 
+    /// Open every configured mapping, including those not yet used by a program.
+    pub fn open_mapped_stores(&mut self) -> Result<()> {
+        let mut names: Vec<_> = self.mapping.keys().cloned().collect();
+        names.sort_unstable();
+        for name in names {
+            self.db_index(&name)?;
+        }
+        Ok(())
+    }
+
     /// Number of stores open (the default one and mapped ones).
     pub fn db_count(&self) -> usize {
         1 + self.extra.len()
@@ -445,7 +468,7 @@ impl System {
 
     /// Import a database description from DBDGEN source.
     pub fn define_dbd(&mut self, src: &str) -> Result<Arc<Dbd>> {
-        let d = Arc::new(Dbd::parse(src)?);
+        let d = Arc::new(Dbd::parse(src)?.force_groups());
         self.stores.remove(&d.name);
         self.aggregates.remove(&d.name);
         self.dbds.insert(d.name.clone(), d.clone());
@@ -460,7 +483,7 @@ impl System {
     pub fn define_schema(&mut self, sc: &oliviadb_schema::Schema) -> Result<(Vec<String>, Vec<String>)> {
         let (mut dn, mut pn) = (vec![], vec![]);
         for a in &sc.aggregates {
-            let d = Arc::new(crate::ir::to_dbd(a, &sc.indexes).map_err(|e| Error::Invalid(format!("aggregate {}: {e}", a.name)))?);
+            let d = Arc::new(crate::ir::to_dbd(a, &sc.indexes).map_err(|e| Error::Invalid(format!("aggregate {}: {e}", a.name)))?.force_groups());
             self.stores.remove(&d.name);
             self.aggregates.insert(d.name.clone(), Arc::new(a.clone()));
             dn.push(d.name.clone());
@@ -631,12 +654,15 @@ impl System {
         let nk = [&CATALOG_NS[..], nsname.as_bytes()].concat();
         let fresh = self.db_at(ix).get(&nk, u64::MAX)?.is_none();
         let ns = self.namespace(ix, &nsname, d.source_hash)?;
+        let kk = [&CATALOG_NS[..], b"kchk:", &ns.to_be_bytes()].concat();
         if fresh {
             let mut t = Txn::latest();
             t.put(&mk, &[1]);
+            t.put(&kk, &[1]);
             t.commit(self.db_mut(ix))?;
         }
         let meta = self.db_at(ix).get(&mk, u64::MAX)?.is_some();
+        let keys_tracked = self.db_at(ix).get(&kk, u64::MAX)?.is_some();
         let part = if matches!(d.access, crate::dbd::Access::Phidam | crate::dbd::Access::Phdam) { self.partitions(dbd)? } else { None };
         let ir = self.aggregates.get(dbd).cloned();
         // Exit routines of segments, loaded when the database is opened (Exit Routines,
@@ -661,6 +687,8 @@ impl System {
         let mut st = Store::new_from(d.clone(), ns, &self.randomizers, part, ir.as_deref()).map_err(Error::Invalid)?;
         st.db_ix = ix;
         st.meta = meta;
+        st.keys_tracked = keys_tracked;
+        self.install_groups(&mut st, ix, &nsname)?;
         for (si, seg) in d.segments.iter().enumerate() {
             for x in &seg.xdflds {
                 let ins = self.namespace(ix, &format!("idx:{}:{}:{}", dbd, x.index_dbd, x.name), d.source_hash)?;
@@ -731,6 +759,67 @@ impl System {
         Ok(s)
     }
 
+    /// Data set groups: each secondary group of the DBD is stored under a namespace of its
+    /// own, the tree is told how to route the keys, and the layout is kept in the catalog: a
+    /// database that holds data keeps the layout it was loaded with (regroup it by unload and
+    /// reload, `docs/storage-layout.md`).
+    fn install_groups(&mut self, st: &mut Store, ix: usize, nsname: &str) -> Result<()> {
+        let d = st.dbd.clone();
+        let layout: Vec<u8> = d.segments.iter().map(|s| s.group as u8).collect();
+        let lk = [&CATALOG_NS[..], b"layout:", nsname.as_bytes()].concat();
+        let stored = self.db_at(ix).get(&lk, u64::MAX)?;
+        let has_groups = layout.iter().any(|&g| g > 0);
+        if stored.is_none() && !has_groups {
+            return Ok(());
+        }
+        let was = stored.clone().unwrap_or_else(|| vec![0; layout.len()]);
+        let ns_of = |sys: &mut System, g: usize| sys.namespace(ix, &format!("grp:{nsname}:{g}"), d.source_hash);
+        if was != layout {
+            let top = was.iter().copied().max().unwrap_or(0) as usize;
+            let mut spaces = vec![st.ns];
+            for g in 1..=top {
+                spaces.push(ns_of(self, g)?);
+            }
+            for ns in spaces {
+                let mut it = self.db_at(ix).iter(u64::MAX);
+                it.seek(&ns.to_be_bytes())?;
+                if it.valid() && it.key().starts_with(&ns.to_be_bytes()) {
+                    return Err(Error::Invalid(format!(
+                        "DBD {}: its data set groups changed (loaded with {:?}, declared {:?} per segment type) and the database holds data; regroup it by export and import (docs/storage-layout.md)",
+                        d.name, was, layout
+                    )));
+                }
+            }
+            let mut t = Txn::latest();
+            t.put(&lk, &layout);
+            t.commit(self.db_mut(ix))?;
+        } else if stored.is_none() {
+            let mut t = Txn::latest();
+            t.put(&lk, &layout);
+            t.commit(self.db_mut(ix))?;
+        }
+        if !has_groups {
+            return Ok(());
+        }
+        let top = layout.iter().copied().max().unwrap_or(0) as usize;
+        let mut gns = vec![];
+        for g in 1..=top {
+            gns.push(ns_of(self, g)?);
+        }
+        let seg_group = layout.clone();
+        let schema = st.schema.clone();
+        let classify = move |key: &[u8]| -> u8 {
+            let mut comps = vec![];
+            if key.len() < 2 || oliviadb_core::pathkey::split(&schema, &key[2..], &mut comps).is_err() {
+                return 0;
+            }
+            comps.last().and_then(|c| seg_group.get(c.ty)).copied().unwrap_or(0)
+        };
+        st.group_ns = gns.clone();
+        self.db_at(ix).set_group_route(st.ns, Arc::new(oliviadb_core::route::GroupRoute::new(Arc::new(classify), gns)));
+        Ok(())
+    }
+
     /// The value codec of store tree `ix` for a writer (a program name, for its layout
     /// bindings): every store of `ix` that keeps version headers (also those opened later),
     /// each segment type of those opened now with the layout this writer records (binding,
@@ -753,6 +842,15 @@ impl System {
     pub(crate) fn data_txn(&mut self, ix: usize) -> Result<Txn> {
         let c = self.meta_codec(ix, None)?;
         Ok(Txn::latest().with_codec(c.map(|c| c as Arc<dyn oliviadb_core::meta::ValueCodec>)))
+    }
+
+    /// Wrap segment data with the default layout header when the store keeps version headers.
+    pub fn wrap_segment_data(&mut self, store: &Store, seg: usize, data: &[u8]) -> Result<Vec<u8>> {
+        if !store.meta {
+            return Ok(data.to_vec());
+        }
+        let layout = self.writer_layout(None, &store.dbd.name, &store.dbd.segments[seg].name)?;
+        Ok(oliviadb_core::meta::Meta { layout, variant: None }.wrap(data))
     }
 
     /// A store already opened (no catalog change).
@@ -864,7 +962,7 @@ pub enum LockLevel {
 }
 
 /// A batch of writes: (key, value or `None` for a delete).
-pub(crate) type Ops = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+pub type Ops = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 fn encode_undo(u: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<u8> {
     let mut b = (u.len() as u32).to_be_bytes().to_vec();
@@ -977,6 +1075,24 @@ mod tests {
                 assert!(!(it.valid() && it.key().starts_with(&pre)), "crash {crash}: a marker left in store {ix}");
             }
         }
+    }
+
+    #[test]
+    fn decision_is_after_all_prepares_even_with_unequal_clocks() {
+        let vfs = SimVfs::new(73);
+        let clock = Arc::new(oliviadb_core::clock::ManualClock::new(100));
+        let mut s = System::open_with_clock(vfs, "sys", Options::tiny(), clock).unwrap();
+        s.map_database("A", "storeA").unwrap();
+        let a = s.db_index("A").unwrap();
+        s.db_mut(a).commit(&[(b"old".to_vec(), Some(vec![1]))]).unwrap();
+        s.db_mut(a).commit(&[(b"old".to_vec(), Some(vec![2]))]).unwrap();
+        // Stop after the synced decision so both prepares are still present.
+        s.crash_after = Some(3);
+        s.commit_multi(vec![(0, vec![(b"sys-key".to_vec(), Some(vec![1]))]), (a, vec![(b"a-key".to_vec(), Some(vec![2]))])]).unwrap_err();
+        let decision = s.db.last_ts();
+        assert!(decision > s.db_at(a).last_ts());
+        assert_eq!(s.db_at(a).get(b"a-key", decision - 1).unwrap(), Some(vec![2]));
+        assert_eq!(s.db.get(b"sys-key", decision - 1).unwrap(), Some(vec![1]));
     }
 
     #[test]

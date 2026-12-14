@@ -99,13 +99,45 @@ impl LockSet {
 #[derive(Default)]
 struct Locks {
     held: Vec<(u64, LockSet)>,
+    /// Pessimistic attempts waiting for their locks, in the order they came: one that
+    /// conflicts with an earlier waiter waits for it too, so a hot key is passed on in
+    /// turn and no transaction is overtaken again and again (the tail of a hot key).
+    queue: std::collections::VecDeque<(u64, LockSet)>,
     next_owner: u64,
 }
 
 impl Locks {
+    /// Blocked by a holder, or by a waiter that came before `owner` and wants the same.
+    fn must_wait(&self, owner: u64, want: &LockSet) -> bool {
+        self.blocked(owner, want) || self.queue.iter().take_while(|(o, _)| *o != owner).any(|(_, s)| s.conflicts(want))
+    }
+
     fn blocked(&self, owner: u64, want: &LockSet) -> bool {
         self.held.iter().any(|(o, s)| *o != owner && s.conflicts(want))
     }
+}
+
+/// What the transactions of a tree have done since it was opened: `attempts` over
+/// `transactions` is the retry factor of contention, `pessimistic_attempts` the attempts that
+/// ran with locks after the optimistic ones were beaten, `gave_up` the transactions that ended
+/// `Busy` (docs/limits.md, hot keys).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxStats {
+    /// Transactions that committed (or read only).
+    pub transactions: u64,
+    /// Attempts of all transactions, the last of each committed one included.
+    pub attempts: u64,
+    pub pessimistic_attempts: u64,
+    /// Transactions that failed (no attempt committed, a lock timeout, an error of the body).
+    pub failed: u64,
+}
+
+#[derive(Default)]
+struct TxCounters {
+    transactions: std::sync::atomic::AtomicU64,
+    attempts: std::sync::atomic::AtomicU64,
+    pessimistic: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicU64,
 }
 
 /// A tree shared by threads, with optimistic transactions and plain writes.
@@ -113,6 +145,7 @@ pub struct TxDb {
     db: RwLock<Db>,
     locks: Mutex<Locks>,
     freed: Condvar,
+    counters: TxCounters,
 }
 
 /// A range read and what it held.
@@ -247,12 +280,34 @@ enum Attempt<R> {
 
 impl TxDb {
     pub fn new(db: Db) -> TxDb {
-        TxDb { db: RwLock::new(db), locks: Mutex::new(Locks::default()), freed: Condvar::new() }
+        TxDb { db: RwLock::new(db), locks: Mutex::new(Locks::default()), freed: Condvar::new(), counters: TxCounters::default() }
+    }
+
+    /// How the transactions have gone since the tree was opened.
+    pub fn tx_stats(&self) -> TxStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = &self.counters;
+        TxStats {
+            transactions: c.transactions.load(Relaxed),
+            attempts: c.attempts.load(Relaxed),
+            pessimistic_attempts: c.pessimistic.load(Relaxed),
+            failed: c.failed.load(Relaxed),
+        }
     }
 
     /// The tree for reads.
     pub fn read(&self) -> RwLockReadGuard<'_, Db> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
         self.db.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tree for reads, or `None` while a writer holds it (a probe must not wait).
+    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, Db>> {
+        match self.db.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The tree for work outside transactions. Writes made through it bypass the locks of
@@ -269,6 +324,7 @@ impl TxDb {
     /// `timeout`): for writers outside transactions. The guard must be used for those keys
     /// only.
     pub fn lock_for_write(&self, keys: &[&[u8]], timeout: Duration) -> Result<RwLockWriteGuard<'_, Db>> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
         let want = LockSet { keys: keys.iter().map(|k| k.to_vec()).collect(), spans: BTreeSet::new() };
         let end = Instant::now() + timeout;
         let mut l = self.locks.lock().unwrap();
@@ -324,6 +380,17 @@ impl TxDb {
             }
         };
         self.release(owner);
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let c = &self.counters;
+            c.attempts.fetch_add(u64::from(rep.attempts), Relaxed);
+            c.pessimistic.fetch_add(u64::from(rep.pessimistic), Relaxed);
+            if r.is_ok() {
+                c.transactions.fetch_add(1, Relaxed)
+            } else {
+                c.failed.fetch_add(1, Relaxed)
+            };
+        }
         r.map(|r| (r, rep))
     }
 
@@ -351,18 +418,24 @@ impl TxDb {
     }
 
     fn acquire(&self, owner: u64, want: &LockSet, timeout: Duration) -> Result<()> {
+        let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
         let end = Instant::now() + timeout;
         let mut l = self.locks.lock().unwrap();
         // What it already holds stays held; the whole set is taken at once.
         l.held.retain(|(o, _)| *o != owner);
-        while l.blocked(owner, want) {
+        l.queue.push_back((owner, want.clone()));
+        while l.must_wait(owner, want) {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                l.queue.retain(|(o, _)| *o != owner);
+                self.freed.notify_all();
                 return Err(Error::Busy(format!("transaction locks not granted within {} ms", timeout.as_millis())));
             }
             l = self.freed.wait_timeout(l, left).unwrap().0;
         }
+        l.queue.retain(|(o, _)| *o != owner);
         l.held.push((owner, want.clone()));
+        self.freed.notify_all();
         Ok(())
     }
 

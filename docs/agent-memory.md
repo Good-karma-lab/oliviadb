@@ -133,7 +133,8 @@ These steps run on your machine in a few minutes. You need `oliviadb-server` on 
 ### 1. Run a server with three keys
 
 One key for the assistant (`read`, `memory`), one for the data protection officer
-(`read`, `admin`), one for a second administrator who confirms erasures (`admin`):
+(`read`, `memory`, `admin`: it also declares tenant-wide memory settings, such as an attribute with
+several values), one for a second administrator who confirms erasures (`admin`):
 
 <!-- test: guide-memory/01-run.sh -->
 ```sh
@@ -150,7 +151,7 @@ cat > config.json <<JSON
  "tls": {"cert": "server.pem", "key": "server.key"},
  "api_keys": [
   {"sha256": "$(hash assistant)", "tenant": "acme", "principal": "assistant", "profiles": ["read", "memory"]},
-  {"sha256": "$(hash dpo)", "tenant": "acme", "principal": "dpo", "profiles": ["read", "admin"]},
+  {"sha256": "$(hash dpo)", "tenant": "acme", "principal": "dpo", "profiles": ["read", "memory", "admin"]},
   {"sha256": "$(hash security)", "tenant": "acme", "principal": "security", "profiles": ["admin"]}]}
 JSON
 oliviadb-server --config config.json >> server.log 2>&1 &
@@ -228,7 +229,9 @@ field text < recall.json | grep -q 'Ann Lee location: Lyon'
 
 `text` is what you put into the model's prompt. Each line starts with its reference; ask the
 model to cite them, and pass the answer to `POST /v1/memory/feedback` with the pack handle
-(`pack`) so that memory learns what helped. A few attribute names are folded into one
+(`pack`) so that memory learns what helped. The answer is `{"credited": N, "already_applied": false, "ignored_refs": []}`: a pack's
+feedback counts once, so a repeat answers `already_applied: true` with the first count and changes
+nothing, and refs that are not items of the pack are listed in `ignored_refs` and not credited. A few attribute names are folded into one
 (`city`, `home`, `residence`, `lives_in` become `location`; `company`, `workplace`, `works_at`
 become `employer`), so the same fact told in different words stays one fact. `budget` is
 a number of tokens (at least 16); the pack never exceeds it.
@@ -322,7 +325,27 @@ The link is built from the server's `public_url` (default: its `listen` address)
 confirmation is refused for the requester itself, for a key without `admin`, and for another
 tenant; it is used once. `"purge": true` (given with the first request) also compacts the
 storage afterwards. Before erasing, `POST /v1/admin/subjects/export` with `{"entity": ...}`
-gives everything memory holds about the person.
+gives everything memory holds about the person. A subject the store does not hold is refused
+(404) by the first request, before a second administrator is asked to confirm.
+
+#### What an export and an erasure reach {#what-an-erasure-reaches}
+
+| Where the person's data lives | Found by | Exported and erased |
+|---|---|---|
+| Facts and aliases | the entity name | yes |
+| Episodes that list the person in `entities` | the entity name | yes |
+| Episodes that only name the person in their text | the personal-data detector of the [built-in models](models.md) (`"masker": true`), which records the people it finds as mentions of the episode | yes with the detector on; **no** with it off: then tag the person in `entities` |
+| Mem0-compatible memories (`/v3/memories/add/` with `user_id`) | `user_id` equal to the name (compared as words, ignoring case and punctuation), whichever principal wrote them and whatever their `agent_id` or `run_id`; their history and add events go with them | yes |
+| Agent-state documents | a top-level `subject` field that is the name (a string, or an array that holds it), whichever principal wrote the document | yes |
+| Agent-state documents that only mention the person in their text or in another field | nothing: the store cannot know a name inside free text | **no**: put `subject` in the document, or find and delete them with `state_search` and `state_delete` |
+| Native aggregate rows | the aggregate's own subject key | by `POST /v1/admin/aggregates/erase` |
+| Exports and backups already taken, the audit log, the change stream, and an index kept by an external vector store | not reached | no (see [Operations](operations.md) for the keys that stay in logs) |
+
+The erase answer carries `state_items_deleted` (the state documents removed) and `not_reached`,
+the list of what the erasure did not and could not reach, so a request is never answered as
+complete when it is not. A subject under legal hold is restricted, and its state documents are
+kept (the answer says so). A person that memory has no entity for but that has state documents
+is exported and erased through those.
 
 ### 7. The same from Python and TypeScript
 
@@ -540,8 +563,9 @@ text), `chars`, `risk`, `entities`, `recorded_ts`; `memory.facts` has `id`, `ent
 `visibility`. The SQL is the one of the [SQL projection](sql.md) (PostgreSQL syntax, the same
 engine), over a view of the caller's own records and the shared ones; `INSERT`, `UPDATE`,
 `DELETE`, DDL and transactions are refused. A statement with `thread = '...'` reads only that
-thread's episodes; any other scan reads at most 100 000 records and runs at most 10 seconds,
-then ends with SQLSTATE 54000 or 57014 (add a condition). An answer holds at most 1000 rows
+thread's episodes; any other scan reads at most 100 000 records and runs at most 10 seconds by default (the
+server sets both: `"memory_query": {"scan_rows": 100 to 10 000 000, "timeout_ms": 100 to 120 000}`
+in its configuration, [Limits](limits.md)), then ends with SQLSTATE 54000 or 57014 (add a condition). An answer holds at most 1000 rows
 (`max_rows`, default 100; `truncated` says more existed). Facts are the current ones unless
 `valid_at` or `known_at` says otherwise.
 
@@ -645,6 +669,68 @@ task (`task-42-step-3`) so that an agent's retry repeats its own step and nothin
   send `expected_version`.
 * **One key per agent, never one shared key.** A key that several agents share cannot tell their
   private notes apart, and a retracted or erased record cannot be traced to its writer.
+
+### Task claims
+
+Two workers must not do the same task. `swarm_claim` gives a task to one agent for a **lease**; the
+others are told who holds it and until when.
+
+| Call | What it does |
+|---|---|
+| `swarm_claim {task, lease_ms, visibility, team}` | `claimed: true` with the claim's `epoch` and `lease_until_ms` when the task is free, its last lease has ended or you hold it already (a renewal keeps the epoch). `claimed: false` with `owner`, `epoch` and `lease_until_ms` when another agent's lease is still running; that is an answer, not an error |
+| `swarm_heartbeat {task, epoch, lease_ms, visibility, team}` | extends the lease of the claim you hold. A tool error when it is not yours at that epoch: stop working on the task |
+| `swarm_release {task, epoch, visibility, team}` | gives the claim up so that another agent can claim at once; a tool error when it is not yours |
+
+The **epoch** grows by one each time a different holder (or the same one after its lease ended or a
+release) takes the task, and it is the fence of the work: an agent that was slow and lost its
+lease sends the old epoch, and its heartbeat and release are refused. Pass the epoch on to
+whatever the work writes (`expected_version`, a `step_id` such as `task-42-e2-step-1`) so that a
+write of an old epoch is also recognised there.
+
+A claim is the state document `swarm/claims/<task>` (`owner`, `epoch`, `lease_until_ms`), changed only
+by a transaction that read it first, so two simultaneous claims cannot both succeed. **Who sees it
+is your team's choice**: by default (`visibility` `team`) it lives in your team's scope of agent state,
+which the agents of that team read (`state_get`, with the history of the task, one entry per epoch
+under `swarm/claims/<task>/log/<epoch>`, `<epoch>.end` at a release, with `state_list`) and an agent
+of no other team neither reads nor changes. With several teams, `team` names the one. Only when
+you ask (`visibility` `tenant`) is it visible to every agent of the tenant. An agent in no team
+has to ask for `tenant`. A task name is a claim per scope: `build` of team A, `build` of team B
+and `build` of the tenant are three claims, so send the same `visibility` and `team` on heartbeat and
+release as on claim. Team scope is a scope of agent state (`visibility` `team` in a read result), written
+by the swarm tools; the principals' teams are those of their API keys or token. A holder that
+stops sending heartbeats loses the task when the lease ends; choose `lease_ms` as a few times the
+heartbeat period. Lease times are read from the server's clock.
+
+### Looking at an agent's memory (operators)
+
+An operator who has to see what an agent knows (an incident, a complaint, a review) does not
+borrow the agent's key. A key with the profile `memory_audit` (`"profiles": ["memory_audit"]`, or the
+scope `oliviadb.memory_audit` of a token) reads it through a route that is read only:
+
+```
+POST /v1/admin/memory/view/{read|search|recall|query|list-facts|list-episodes}
+{"principal": "agent-1", "teams": ["ops"], "arguments": {"entity_prefix": "Ann"}}
+```
+
+The answer is `{principal, teams, result}`, where `result` is what the tool of that name answers
+to `agent-1` itself: the same session, so its masks, attribute grants and entity predicates apply and a
+fact the agent cannot see is not shown to the operator either. The profile is a separate right
+(`admin` does not include it, and it includes no other), and it reaches nothing that writes: any
+action but the six reads is 404.
+
+* **What each action shows.** The same as the tool does for the principal itself: `search`, `recall`, `read` and
+  `query` the records it can see (its own, its teams', the tenant's); `list-facts` and `list-episodes` the
+  records it wrote.
+* **Teams.** What a principal sees of team-visible records depends on its teams. For a principal that
+  has API keys in the configuration they are those keys' teams, and a `teams` you send must be among
+  them (it narrows the view). A principal that comes with a token has no key here and the server holds
+  no token of it: its teams are the `teams` you send, and the audit line says they were stated by the
+  request (`"teams_from": "request"`) rather than taken from keys.
+* **Audit.** Every access, refused ones too, writes one line to the audit log: `event`
+  `memory.view`, who (`tenant`, `principal`, `key`), whom (`observed`), the tool, the `teams` and where
+  they came from, the `status` and, for an answer, the number of `rows`. A server without an
+  `audit_log` refuses the view (503): an unaudited look at another principal's memory is not offered.
+* Erasure, export and every change stay with `admin` and the confirmation of a second principal.
 
 ### Try it: two agents of a team and an outsider
 
@@ -835,7 +921,7 @@ everyone of the tenant: to keep a record out of it, write it `private` or `team:
 | **Framework adapters** | an agent framework you already use keeps its memory and history in OliviaDB | the table below |
 | **The plain API** | any language, scripts, your own agent loop | HTTP routes below; the Python, TypeScript, Java and Rust clients ([Client libraries](sdks.md)) |
 
-| Framework | Package | What it stores in OliviaDB | Install (0.4.0) |
+| Framework | Package | What it stores in OliviaDB | Install (0.5.0) |
 |---|---|---|---|
 | LangGraph | `oliviadb-langgraph` (Python) | a checkpointer (`OliviaDBSaver`) and a store (`OliviaDBStore`: long-term memories with TTL, filters, ranked search) | PyPI |
 | LlamaIndex | `oliviadb-llamaindex` (Python) | a chat store (`OliviaDBChatStore`) and a memory block (`OliviaDBMemoryBlock`: flushed messages remembered, recalled for the latest one) | PyPI |
@@ -861,7 +947,9 @@ readable by principals of that tenant, each through its own agent policy. A poli
 a named attribute also masks JSON members with that exact name, including in nested objects
 and arrays. The personal-data class masks string and numeric values with the configured
 masker; without one those values are redacted. State has no entity linkage, so fact
-attribute grants, entity row predicates and subject erasure do not apply to it. Namespace
+attribute grants and entity row predicates do not apply to it; subject export and erasure
+reach the documents marked with a `subject` field and the Mem0-compatible memories of a
+`user_id` (see [what an erasure reaches](#what-an-erasure-reaches)). Namespace
 components, keys and JSON member names are identifiers, not masked values; keep sensitive
 data out of them. Versions, timestamps and expiry metadata stay visible for admitted items.
 
@@ -950,7 +1038,9 @@ image](docker.md)). Memory itself cannot be switched off; a server whose keys ha
 * Without the built-in models, search by meaning is word hashing: "Which city?" finds "Lyon"
   only through the entity and the fact, not by meaning. Switch the models on for that.
 * Entities are the ones the caller declares, unless the personal-data detector of the built-in
-  models is on: then people named in an episode are found too, and erased with it.
+  models is on (`"masker": true`): then people named in an episode are found too, exported and
+  erased with it. Without the detector, a person who is only named in the text of an episode is
+  not found: declare them in `entities`.
 * A fact's timeline is one per visibility scope, entity and attribute (see [Two agents write the
   same fact](#two-agents-write-the-same-fact)): a private value does not supersede a team or
   tenant value; a reader sees the most specific visible value, and `alternatives` shows the rest.

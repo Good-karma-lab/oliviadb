@@ -1,19 +1,19 @@
 [package]
 name = "oliviadb-sql"
-description = "OliviaDB: the SQL projection, read-only tables over the replica's hierarchical databases served over the PostgreSQL wire protocol"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB: the SQL projection, read-only tables over the replica's hierarchical databases served over the PostgreSQL wire protocol"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-oliviadb-dli-view = { path = "../oliviadb-dli-view" }
-oliviadb-core = { path = "../oliviadb-core" }
-oliviadb-dli = { path = "../oliviadb-dli" }
-oliviadb-dli-serve = { path = "../oliviadb-dli-serve" }
-oliviadb-memory = { path = "../oliviadb-memory" }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0", features = ["otlp"] }
+oliviadb-dli-view = { path = "../oliviadb-dli-view", version = "=0.5.0" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-dli = { path = "../oliviadb-dli", version = "=0.5.0" }
+oliviadb-dli-serve = { path = "../oliviadb-dli-serve", version = "=0.5.0" }
+oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.0" }
 serde_json = "1.0.128"
 sha2 = "0.11.1"
 hmac = "0.13.0"

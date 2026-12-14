@@ -143,6 +143,14 @@ start `oliviadb-lsp` for files ending in `.olv`, language id `olv`.
 | `definition` | aggregates, node types, fields, indexes and profiles, at their declaration |
 | `formatting` | the layout of `oliviadb schema fmt`; a text with `//` comments is refused (RequestFailed), since the formatter writes the schema, not its comments |
 
+A message the server cannot use does not end it (issue 136): a body that is not JSON (invalid
+UTF-8, malformed JSON, a lone surrogate in a text) is answered with -32700 and the server reads
+on; a request before `initialize` gets -32002; a request without `textDocument.uri` or a
+position gets -32602. A `Content-Length` above 64 MiB ends the server with a message on
+standard error and exit code 1, since the stream cannot be read on from it. `oliviadb-lsp
+--help` prints its usage. The top level offers the declaring keywords only (`aggregate`,
+`index`, `profile`), not the names of the schema.
+
 Positions are converted between the protocol's UTF-16 code units and the schema's
 characters with each line's text. Names stay known from the last text that parsed while a
 text is being edited.

@@ -1,0 +1,48 @@
+== base run 1 load 96.27 92.95 157.77
+
+running 1 test
+segments: 40000, NDJSON: 3.66 MB, HDBUNL01: 1.02 MB
+convert ndjson->ims-unload: 3.66 MB in 0.079 s = 46.1 MB/s (NDJSON), 12.8 MB/s (UNL)
+convert ims-unload->ndjson: 1.02 MB in 0.247 s = 4.1 MB/s (UNL), 14.8 MB/s (NDJSON)
+dli bulk load: 3.66 MB in 4.86 s = 0.8 MB/s (1326.9 s/GB)
+dli bulk export: 3.66 MB in 0.45 s = 8.2 MB/s (122.0 s/GB)
+test dli_bulk_throughput ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.86s
+
+== branch run 1 load 99.13 93.59 157.62
+
+running 1 test
+segments: 40000, NDJSON: 3.66 MB, HDBUNL01: 1.02 MB
+convert ndjson->ims-unload: 3.66 MB in 0.058 s = 63.2 MB/s (NDJSON), 17.6 MB/s (UNL)
+convert ims-unload->ndjson: 1.02 MB in 0.120 s = 8.5 MB/s (UNL), 30.4 MB/s (NDJSON)
+dli bulk load: 3.66 MB in 4.36 s = 0.8 MB/s (1192.0 s/GB)
+dli bulk export: 3.66 MB in 0.47 s = 7.7 MB/s (129.4 s/GB)
+test dli_bulk_throughput ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.22s
+
+== base run 2 load 100.16 93.90 157.35
+
+running 1 test
+segments: 40000, NDJSON: 3.66 MB, HDBUNL01: 1.02 MB
+convert ndjson->ims-unload: 3.66 MB in 0.053 s = 69.2 MB/s (NDJSON), 19.3 MB/s (UNL)
+convert ims-unload->ndjson: 1.02 MB in 0.184 s = 5.6 MB/s (UNL), 19.9 MB/s (NDJSON)
+dli bulk load: 3.66 MB in 6.19 s = 0.6 MB/s (1691.0 s/GB)
+dli bulk export: 3.66 MB in 0.40 s = 9.1 MB/s (109.8 s/GB)
+test dli_bulk_throughput ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 7.35s
+
+== branch run 2 load 103.15 94.74 156.91
+
+running 1 test
+segments: 40000, NDJSON: 3.66 MB, HDBUNL01: 1.02 MB
+convert ndjson->ims-unload: 3.66 MB in 0.054 s = 68.0 MB/s (NDJSON), 18.9 MB/s (UNL)
+convert ims-unload->ndjson: 1.02 MB in 0.066 s = 15.5 MB/s (UNL), 55.6 MB/s (NDJSON)
+dli bulk load: 3.66 MB in 4.53 s = 0.8 MB/s (1236.6 s/GB)
+dli bulk export: 3.66 MB in 0.43 s = 8.6 MB/s (116.3 s/GB)
+test dli_bulk_throughput ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.27s
+

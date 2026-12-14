@@ -238,6 +238,7 @@ impl LogSpace {
             recfm: None,
             msdb: None,
             psname: None,
+            groups: vec![],
             source_hash: ldbd.source_hash,
         };
         Ok(LogSpace { schema, vdbd: Arc::new(vdbd), segs, stores })

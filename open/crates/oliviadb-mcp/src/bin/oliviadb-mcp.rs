@@ -43,11 +43,15 @@ fn main() {
             "read" => Some(Profile::Read),
             "memory" => Some(Profile::Memory),
             "admin" => Some(Profile::Admin),
+            "memory_audit" => Some(Profile::MemoryAudit),
             _ => None,
         })
         .collect();
     let teams = get("--teams").map(|t| t.split(',').map(String::from).collect()).unwrap_or_default();
     let srv = Server::new(mem, &get("--tenant").expect("--tenant"), &get("--principal").expect("--principal"), teams, profiles);
+    let otlp = oliviadb_observe::otlp::Config::from_env()
+        .and_then(|cfg| oliviadb_observe::otlp::Otlp::start(&cfg, "oliviadb-mcp"))
+        .unwrap_or_else(|e| panic!("observability: {e}"));
     let stdin = std::io::stdin();
-    srv.serve(stdin.lock(), std::io::stdout().lock()).expect("stdio");
+    srv.serve_observed(stdin.lock(), std::io::stdout().lock(), &otlp.observe).expect("stdio");
 }

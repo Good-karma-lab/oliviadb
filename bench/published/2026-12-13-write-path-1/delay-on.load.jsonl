@@ -1,0 +1,5 @@
+{"group":"native","target":"olivia-native","workload":"write","host_load":"79.27 62.52 54.47","quiet":"other_cpu=1081 waited=31s NOT QUIET"}
+{"group":"native","target":"olivia-native","workload":"payment","host_load":"99.71 69.70 57.46","quiet":"other_cpu=1071 waited=30s NOT QUIET"}
+{"group":"mcp","target":"olivia-mcp","workload":"state-put","host_load":"73.38 66.97 57.04","quiet":"other_cpu=1232 waited=31s NOT QUIET"}
+{"group":"mcp","target":"olivia-mcp","workload":"counter","host_load":"57.96 63.97 56.41","quiet":"other_cpu=1236 waited=31s NOT QUIET"}
+{"group":"mcp","target":"olivia-mcp","workload":"remember","host_load":"50.10 61.46 55.89","quiet":"other_cpu=284 waited=30s NOT QUIET"}

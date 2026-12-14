@@ -42,12 +42,20 @@ pub struct Hint {
     /// A bound on the first key column that is not fixed (string and integer keys in
     /// ascending order only): the rows from the first key above (or at) the value.
     pub lower: Option<Lower>,
+    /// The same from above: `column < text`, `<=`, and the upper end of `BETWEEN`; the rows up
+    /// to the last key at (or below) the value.
+    pub upper: Option<Lower>,
     /// How many rows the statement wants at most (a batch size, not a limit: the statement
     /// takes more batches while its filters reject rows).
     pub want: Option<usize>,
+    /// The rows are wanted in descending key order (`ORDER BY` the key columns `DESC`): a
+    /// source that answers [`crate::data::Data::key_reverse`] for the table reads them
+    /// backwards, from the last key, so the first rows are the last keys.
+    pub reverse: bool,
 }
 
-/// `column > text` or `column >= text` on a key column.
+/// `column > text` or `column >= text` (a lower bound), `column < text` or `column <= text`
+/// (an upper bound) on a key column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lower {
     pub col: usize,
@@ -58,6 +66,8 @@ pub struct Lower {
 /// What a statement may still spend (shared by the levels of a join).
 pub struct Budget {
     pub deadline: Option<Instant>,
+    /// Which limit the deadline is: the session's `statement_timeout`, or the user's `timeout_ms`.
+    pub timeout_by: &'static str,
     /// Entries scans without a key may read in all (None: no limit).
     pub scan_limit: Option<u64>,
     pub scanned: Cell<u64>,
@@ -87,7 +97,7 @@ impl Budget {
             return Err("57014:canceling statement due to user request".into());
         }
         if self.deadline.is_some_and(|d| Instant::now() > d) {
-            return Err("57014:canceling statement due to statement timeout (the profile's time limit)".into());
+            return Err(format!("57014:canceling statement due to statement timeout ({})", self.timeout_by));
         }
         Ok(())
     }
@@ -149,6 +159,50 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Whether the store's keys run in the order of the segments' sequence fields: no randomizing
+/// module and no partition number in front of the root's key (`Store::bucket`).
+fn ordered_keys(st: &oliviadb_dli::store::Store) -> bool {
+    st.randomizer.is_none() && !st.part_prefixed
+}
+
+/// Encode a SQL `character(n)` comparison bound into a Format-1 raw-byte prefix bound
+/// (`spec/path-keys.md`, "# Hierarchical path keys, format 1", "## Components" and "## Order")
+/// for a store whose keys at `seg` are plain printable ASCII (`Store::plain_ascii_keys`).
+/// Trailing blanks are disregarded (PostgreSQL 16 documentation 8.3). Returns `None` when the
+/// bound contains a character outside Latin-1 (`> 0xFF`) or cannot form a prefix bound; the
+/// statement's own filter still evaluates every condition.
+fn char_bound(st: &oliviadb_dli::store::Store, start: &[u8], seg: usize, width: usize, text: &str, lower: bool, inclusive: bool) -> Option<Vec<u8>> {
+    let t = text.trim_end_matches(' ');
+    if t.chars().any(|c| (c as u32) > 0xFF) {
+        return None;
+    }
+    let tb: Vec<u8> = t.chars().map(|c| c as u8).collect();
+    // Every stored plain key has all bytes >= 0x20. If the trimmed bound contains a control
+    // byte < 0x20 at first index `i` (e.g. a tab in `'A\t'`), every plain key
+    // `<= tb[..i] || 0x20^(width - i)` compares strictly below the bound in SQL and every
+    // plain key above it compares strictly above.
+    if let Some(i) = tb.iter().position(|&b| b < 0x20) {
+        let mut kb = tb[..i.min(width)].to_vec();
+        kb.resize(width, b' ');
+        let kp = st.key_prefix(start, seg, &kb).ok()?;
+        return successor(&kp);
+    }
+    if tb.len() > width {
+        let kp = st.key_prefix(start, seg, &tb[..width]).ok()?;
+        return successor(&kp);
+    }
+    let mut kb = tb;
+    kb.resize(width, b' ');
+    let kp = st.key_prefix(start, seg, &kb).ok()?;
+    if lower {
+        if inclusive { Some(kp) } else { successor(&kp) }
+    } else if inclusive {
+        successor(&kp)
+    } else {
+        Some(kp)
+    }
+}
+
 /// The first key after every key that starts with `k`.
 fn successor(k: &[u8]) -> Option<Vec<u8>> {
     let mut s = k.to_vec();
@@ -177,6 +231,7 @@ pub fn scan(
     own: Option<&[Txn]>,
     fixed: &[Fixed],
     ancestors: bool,
+    hint: &Hint,
     budget: &Budget,
     f: &mut dyn FnMut(&[Node]) -> Result<bool, String>,
 ) -> Result<(), String> {
@@ -256,9 +311,37 @@ pub fn scan(
         }
     }
     let fixed_levels = lineage.len();
+    // The bounds of the hint on the first key column the fixed prefix leaves open: where the
+    // walk starts and where it ends within the prefix. Only for a store whose keys follow the
+    // sequence field ([`ordered_keys`]); the statement still applies every condition itself.
+    let mut end: Option<Vec<u8>> = None;
+    let mut resume_from: Option<Vec<u8>> = None;
+    if fixed_levels == fixed.len()
+        && fixed_levels < depth
+        && rt.charset == oliviadb_dli::ebcdic::Charset::Ascii
+        && ordered_keys(&st)
+        && let Some(kf) = src.key_field(&st.dbd, path[fixed_levels])
+        && matches!(kf.enc, oliviadb_dli_view::layout::Enc::Char)
+        && st.plain_ascii_keys(sys.db_at(st.db_ix), path[fixed_levels], own.and_then(|v| v.get(st.db_ix)))
+    {
+        let s = path[fixed_levels];
+        if let Some(lo) = &hint.lower {
+            resume_from = char_bound(&st, &start, s, kf.len, &lo.text, true, lo.inclusive);
+        }
+        if let Some(hi) = &hint.upper {
+            end = char_bound(&st, &start, s, kf.len, &hi.text, false, hi.inclusive);
+        }
+    }
+    // Entries read per hold of the lock: about what the statement wants.
+    let chunk = hint.want.map_or(CHUNK, |w| w.clamp(1, CHUNK));
     // Twin counters per level: (the component's bytes up to its key end, count).
     let mut counters: Vec<Option<(Vec<u8>, u32)>> = vec![None; depth];
     let mut resume = start.clone();
+    if let Some(from) = resume_from
+        && from > resume
+    {
+        resume = from;
+    }
     let mut comps: Vec<Comp> = vec![];
     loop {
         let mut next: Option<Vec<u8>> = None;
@@ -268,8 +351,8 @@ pub fn scan(
             let mut it = Cursor::open(db, at, own.and_then(|v| v.get(st.db_ix)));
             it.seek(&resume)?;
             let mut n = 0;
-            while it.valid() && it.key().starts_with(&start) {
-                if n == CHUNK {
+            while it.valid() && it.key().starts_with(&start) && end.as_deref().is_none_or(|e| it.key() < e) {
+                if n == chunk {
                     next = Some(it.key().to_vec());
                     break;
                 }
@@ -344,4 +427,27 @@ fn elem(src: &ReplicaSource, st: &oliviadb_dli::store::Store, key: &[u8], c: &Co
     let ty = st.dbd.segments[c.ty].name.clone();
     let k = src.key_field(&st.dbd, c.ty).map(|f| oliviadb_dli_view::layout::key_text(&f, &key[c.key_start..c.key_end], src.runtime()));
     PathElem { ty, key: k, nth }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A statement that ran past its deadline says which limit it was: the session's
+    /// `statement_timeout` (PostgreSQL 16 documentation, 20.11.1 "Statement Behavior"), or
+    /// the user's `timeout_ms` of the configuration (issue 146).
+    #[test]
+    fn a_timeout_names_its_setting() {
+        let b = |by| Budget {
+            deadline: Some(Instant::now() - std::time::Duration::from_secs(1)),
+            timeout_by: by,
+            scan_limit: None,
+            scanned: Cell::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+            read: Cell::new(0),
+        };
+        let e = b("the session's statement_timeout").check().unwrap_err();
+        assert!(e.starts_with("57014:") && e.contains("statement_timeout"), "{e}");
+        assert!(b("the user's timeout_ms limit").check().unwrap_err().contains("timeout_ms"));
+    }
 }

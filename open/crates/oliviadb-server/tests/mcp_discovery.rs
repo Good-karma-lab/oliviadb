@@ -76,6 +76,19 @@ fn hdr<'a>(m: &'a str, method: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![("authorization", "Token key-a"), ("mcp-protocol-version", V), ("mcp-method", method)]
 }
 
+/// JSON-RPC 2.0 §5.1 distinguishes invalid JSON from an invalid Request. The MCP
+/// Streamable HTTP revisions we serve take one message per POST, not an array.
+#[tokio::test]
+async fn issue_173_mcp_rejects_batches_as_invalid_requests_not_parse_errors() {
+    let (a, d) = start("batch", false).await;
+    for (body, code) in [("[", -32700), ("[]", -32600), (r#"[1, {"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#, -32600)] {
+        let (st, _, v) = raw(a, "POST", "/mcp", &hdr("", "tools/list"), body).await;
+        assert_eq!((st, v["error"]["code"].as_i64()), (400, Some(code)), "{body}: {v}");
+        assert_eq!(v.get("id"), Some(&Value::Null), "{v}");
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// Issue 57: `initialize` is "Method not found" with or without `_meta`, and the error names the
 /// versions served.
 #[tokio::test(flavor = "multi_thread")]
@@ -125,6 +138,9 @@ async fn oauth_metadata_is_discoverable_without_credentials() {
         assert_eq!(v["authorization_servers"], json!(["https://issuer.test"]));
         assert_eq!(v["resource"], json!("https://db.example/mcp"));
     }
+    // RFC 9728 section 3.3: the resource is the identifier the well-known URI was made from.
+    let (st, _, v) = raw(a, "GET", "/.well-known/oauth-protected-resource/other", &[], "").await;
+    assert_eq!((st, v["resource"].as_str()), (200, Some("https://db.example/other")), "{v}");
     let _ = std::fs::remove_dir_all(d);
 }
 

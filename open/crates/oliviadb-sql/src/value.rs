@@ -26,6 +26,8 @@ pub enum SqlType {
     Date,
     /// timestamp with time zone, shown in UTC (`TimeZone` is `UTC`)
     Timestamptz,
+    /// timestamp without time zone (a `::timestamp` cast or literal; no column has it)
+    Timestamp,
     /// double precision
     Float8,
 }
@@ -39,6 +41,7 @@ impl SqlType {
             SqlType::Float8 => 701,
             SqlType::Date => 1082,
             SqlType::Timestamptz => 1184,
+            SqlType::Timestamp => 1114,
             SqlType::Int8 => 20,
             SqlType::Int4 => 23,
             SqlType::Text => 25,
@@ -63,7 +66,7 @@ impl SqlType {
             SqlType::Bool => 1,
             SqlType::Int2 => 2,
             SqlType::Int4 | SqlType::Date => 4,
-            SqlType::Int8 | SqlType::Float8 | SqlType::Timestamptz => 8,
+            SqlType::Int8 | SqlType::Float8 | SqlType::Timestamptz | SqlType::Timestamp => 8,
             _ => -1,
         }
     }
@@ -75,6 +78,7 @@ impl SqlType {
             SqlType::Float8 => "float8",
             SqlType::Date => "date",
             SqlType::Timestamptz => "timestamptz",
+            SqlType::Timestamp => "timestamp",
             SqlType::Int4 => "int4",
             SqlType::Int8 => "int8",
             SqlType::Numeric(..) => "numeric",
@@ -94,6 +98,7 @@ impl SqlType {
             SqlType::Float8 => "double precision".into(),
             SqlType::Date => "date".into(),
             SqlType::Timestamptz => "timestamp with time zone".into(),
+            SqlType::Timestamp => "timestamp without time zone".into(),
             SqlType::Int4 => "integer".into(),
             SqlType::Int8 => "bigint".into(),
             SqlType::Numeric(p, s) if p > 0 => format!("numeric({p},{s})"),
@@ -114,6 +119,7 @@ impl SqlType {
             SqlType::Float8 => "double precision",
             SqlType::Date => "date",
             SqlType::Timestamptz => "timestamp with time zone",
+            SqlType::Timestamp => "timestamp without time zone",
             SqlType::Int4 => "integer",
             SqlType::Int8 => "bigint",
             SqlType::Numeric(..) => "numeric",
@@ -122,6 +128,11 @@ impl SqlType {
             SqlType::Text => "text",
             SqlType::Bytea => "bytea",
         }
+    }
+
+    /// A date or a timestamp (compared as one, whatever text it is written as).
+    pub fn is_temporal(self) -> bool {
+        matches!(self, SqlType::Date | SqlType::Timestamptz | SqlType::Timestamp)
     }
 
     pub fn is_numeric(self) -> bool {
@@ -366,6 +377,112 @@ impl Val {
         self.as_text().map(String::into_bytes)
     }
 
+    /// Append this value in PostgreSQL wire text format (4-byte length prefix + bytes, or -1
+    /// for NULL) directly into `buf` without intermediate allocations for common types.
+    pub fn write_wire_text(&self, buf: &mut Vec<u8>) {
+        match self {
+            Val::Null => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+            Val::Bool(b) => {
+                buf.extend_from_slice(&1i32.to_be_bytes());
+                buf.push(if *b { b't' } else { b'f' });
+            }
+            Val::Text(t) | Val::Char(t) => {
+                let b = t.as_bytes();
+                buf.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                buf.extend_from_slice(b);
+            }
+            Val::Int(i) => {
+                let mut tmp = [0u8; 24];
+                let s = fmt_i64(*i, &mut tmp);
+                buf.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                buf.extend_from_slice(s);
+            }
+            Val::Num(d) => {
+                if d.s <= 70 {
+                    let mut tmp = [0u8; 112];
+                    let s = fmt_dec(*d, &mut tmp);
+                    buf.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    buf.extend_from_slice(s);
+                } else {
+                    let s = d.text();
+                    buf.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                }
+            }
+            Val::Bytes(b) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let len = 2 + b.len() * 2;
+                buf.extend_from_slice(&(len as i32).to_be_bytes());
+                buf.extend_from_slice(b"\\x");
+                for &x in b {
+                    buf.push(HEX[(x >> 4) as usize]);
+                    buf.push(HEX[(x & 15) as usize]);
+                }
+            }
+            Val::Float(f) => {
+                let s = float_text(*f);
+                buf.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+
+    /// Append this value in PostgreSQL wire binary format (4-byte length prefix + bytes, or -1
+    /// for NULL) directly into `buf`.
+    pub fn write_wire_binary(&self, ty: SqlType, buf: &mut Vec<u8>) -> Result<(), String> {
+        if self.is_null() {
+            buf.extend_from_slice(&(-1i32).to_be_bytes());
+            return Ok(());
+        }
+        match (ty, self) {
+            (SqlType::Varchar(_) | SqlType::Text, Val::Text(t)) | (SqlType::Bpchar(_), Val::Char(t)) => {
+                let b = t.as_bytes();
+                buf.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                buf.extend_from_slice(b);
+                return Ok(());
+            }
+            (SqlType::Int4, Val::Int(i)) => {
+                buf.extend_from_slice(&4i32.to_be_bytes());
+                buf.extend_from_slice(&(*i as i32).to_be_bytes());
+                return Ok(());
+            }
+            (SqlType::Int8, Val::Int(i)) => {
+                buf.extend_from_slice(&8i32.to_be_bytes());
+                buf.extend_from_slice(&i.to_be_bytes());
+                return Ok(());
+            }
+            (SqlType::Int2, Val::Int(i)) => {
+                buf.extend_from_slice(&2i32.to_be_bytes());
+                buf.extend_from_slice(&(*i as i16).to_be_bytes());
+                return Ok(());
+            }
+            (SqlType::Bool, Val::Bool(b)) => {
+                buf.extend_from_slice(&1i32.to_be_bytes());
+                buf.push(*b as u8);
+                return Ok(());
+            }
+            (SqlType::Float8, Val::Float(f)) => {
+                buf.extend_from_slice(&8i32.to_be_bytes());
+                buf.extend_from_slice(&f.to_be_bytes());
+                return Ok(());
+            }
+            (SqlType::Bytea, Val::Bytes(b)) => {
+                buf.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                buf.extend_from_slice(b);
+                return Ok(());
+            }
+            _ => {}
+        }
+        match self.wire_binary(ty)? {
+            None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(x) => {
+                buf.extend_from_slice(&(x.len() as i32).to_be_bytes());
+                buf.extend_from_slice(&x);
+            }
+        }
+        Ok(())
+    }
+
     /// The binary format of the wire protocol for a column of type `ty`.
     pub fn wire_binary(&self, ty: SqlType) -> Result<Option<Vec<u8>>, String> {
         if self.is_null() {
@@ -379,7 +496,7 @@ impl Val {
             // Days since 2000-01-01 (PostgreSQL date_send).
             SqlType::Date => (date_days(&self.as_text().unwrap_or_default()).ok_or("not a date")? as i32).to_be_bytes().to_vec(),
             // Microseconds since 2000-01-01 00:00:00 UTC (PostgreSQL timestamptz_send).
-            SqlType::Timestamptz => timestamp_micros(&self.as_text().unwrap_or_default()).ok_or("not a timestamp")?.to_be_bytes().to_vec(),
+            SqlType::Timestamptz | SqlType::Timestamp => timestamp_micros(&self.as_text().unwrap_or_default()).ok_or("not a timestamp")?.to_be_bytes().to_vec(),
             SqlType::Int4 => (self.as_dec().and_then(Dec::to_i64).ok_or("not an integer")? as i32).to_be_bytes().to_vec(),
             SqlType::Int8 => self.as_dec().and_then(Dec::to_i64).ok_or("not an integer")?.to_be_bytes().to_vec(),
             SqlType::Numeric(..) => numeric_binary(self.as_dec().ok_or("not a number")?),
@@ -391,6 +508,48 @@ impl Val {
             SqlType::Bpchar(_) => self.wire_text().unwrap_or_default(),
         }))
     }
+}
+
+fn fmt_i64(i: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let neg = i < 0;
+    let mut n = i.unsigned_abs();
+    let mut p = buf.len();
+    loop {
+        p -= 1;
+        buf[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        p -= 1;
+        buf[p] = b'-';
+    }
+    &buf[p..]
+}
+
+fn fmt_dec(d: Dec, buf: &mut [u8; 112]) -> &[u8] {
+    let neg = d.m < 0;
+    let mut n = d.m.unsigned_abs();
+    let s = d.s as usize;
+    let mut p = buf.len();
+    let mut count = 0usize;
+    while n > 0 || count <= s {
+        if s > 0 && count == s {
+            p -= 1;
+            buf[p] = b'.';
+        }
+        p -= 1;
+        buf[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        count += 1;
+    }
+    if neg {
+        p -= 1;
+        buf[p] = b'-';
+    }
+    &buf[p..]
 }
 
 /// Days from 2000-01-01 (the epoch of PostgreSQL's binary date and timestamp forms) to a
@@ -455,6 +614,55 @@ fn numeric_binary(d: Dec) -> Vec<u8> {
     out
 }
 
+/// Days from 1970-01-01 to 2000-01-01.
+const DAYS_1970_TO_2000: i64 = 10957;
+
+/// `numeric` from its binary form (PostgreSQL `numeric_recv`): ndigits, weight, sign, dscale
+/// (int16 each), then ndigits base-10000 digits. NaN and infinities are refused.
+fn numeric_from_binary(b: &[u8]) -> Result<Dec, String> {
+    let i = |k: usize| i16::from_be_bytes([b[k], b[k + 1]]);
+    let (nd, weight, sign, dscale) = (i(0), i(2) as i64, u16::from_be_bytes([b[4], b[5]]), i(6));
+    if nd < 0 || b.len() != 8 + 2 * nd as usize || dscale < 0 {
+        return Err("invalid numeric parameter".into());
+    }
+    if sign != 0 && sign != 0x4000 {
+        return Err("numeric NaN and infinity parameters are not supported".into());
+    }
+    // value = sum(digit[k] * 10000^(weight - k))
+    let mut digits = String::new();
+    for k in 0..nd as usize {
+        let g = i(8 + 2 * k);
+        if !(0..10000).contains(&g) {
+            return Err("invalid numeric digit".into());
+        }
+        digits.push_str(&format!("{g:04}"));
+    }
+    // `digits` has 4 decimal digits per group; the point lies after group `weight`.
+    let int_groups = weight + 1;
+    let (int_part, frac_part) = if int_groups <= 0 {
+        ("0".to_string(), format!("{}{digits}", "0".repeat((-int_groups * 4) as usize)))
+    } else if (int_groups * 4) as usize >= digits.len() {
+        (format!("{digits}{}", "0".repeat((int_groups * 4) as usize - digits.len())), String::new())
+    } else {
+        let (a, f) = digits.split_at((int_groups * 4) as usize);
+        (a.to_string(), f.to_string())
+    };
+    let mut frac = frac_part;
+    frac.truncate(dscale as usize);
+    while frac.len() < dscale as usize {
+        frac.push('0');
+    }
+    let t = if frac.is_empty() { int_part } else { format!("{int_part}.{frac}") };
+    let d = Dec::parse(&t).ok_or("numeric parameter out of range")?;
+    Ok(if sign == 0x4000 && d.m != 0 {
+        d.negate()
+    } else if sign == 0x4000 {
+        Dec { m: 0, s: d.s }
+    } else {
+        d
+    })
+}
+
 /// A parameter of the extended protocol in binary format, by the type the client gave.
 pub fn param_binary(oid: u32, b: &[u8]) -> Result<Val, String> {
     Ok(match (oid, b.len()) {
@@ -462,7 +670,26 @@ pub fn param_binary(oid: u32, b: &[u8]) -> Result<Val, String> {
         (21, 2) => Val::Int(i16::from_be_bytes([b[0], b[1]]) as i64),
         (23, 4) => Val::Int(i32::from_be_bytes(b.try_into().unwrap()) as i64),
         (20, 8) => Val::Int(i64::from_be_bytes(b.try_into().unwrap())),
-        (701, 8) => Val::Num(Dec::parse(&format!("{}", f64::from_be_bytes(b.try_into().unwrap()))).ok_or("float parameter")?),
+        (701, 8) => Val::Float(f64::from_be_bytes(b.try_into().unwrap())),
+        (700, 4) => Val::Float(f32::from_be_bytes(b.try_into().unwrap()) as f64),
+        // PostgreSQL's binary forms (date_recv, timestamp_recv, timestamptz_recv: days or
+        // microseconds since 2000-01-01), shown as the text those types are compared in.
+        (1082, 4) => {
+            let days = i32::from_be_bytes(b.try_into().unwrap());
+            if days == i32::MAX || days == i32::MIN {
+                return Err("infinite dates are not supported".into());
+            }
+            Val::Text(crate::datetime::fmt_date(days as i64 + DAYS_1970_TO_2000))
+        }
+        (1114 | 1184, 8) => {
+            let us = i64::from_be_bytes(b.try_into().unwrap());
+            if us == i64::MAX || us == i64::MIN {
+                return Err("infinite timestamps are not supported".into());
+            }
+            let us = us.checked_add(DAYS_1970_TO_2000 * 86_400_000_000).ok_or("timestamp out of range")?;
+            Val::Text(if oid == 1114 { crate::datetime::fmt_timestamp(us) } else { crate::datetime::fmt_timestamptz(us) })
+        }
+        (1700, n) if n >= 8 => Val::Num(numeric_from_binary(b)?),
         (25 | 1043 | 1042 | 0, _) => Val::Text(String::from_utf8(b.to_vec()).map_err(|_| "parameter is not UTF-8")?),
         (17, _) => Val::Bytes(b.to_vec()),
         _ => return Err(format!("binary parameters of type {oid} are not supported")),
@@ -530,5 +757,96 @@ mod tests {
         assert_eq!(numeric_binary(Dec::parse("0").unwrap()), [0, 0, 0, 0, 0, 0, 0, 0]);
         // 12345678: groups 1234 5678, weight 1.
         assert_eq!(numeric_binary(Dec::parse("12345678").unwrap()), [0, 2, 0, 1, 0, 0, 0, 0, 0x04, 0xD2, 0x16, 0x2E]);
+    }
+
+    /// Binary parameters of numeric, date, timestamp and timestamptz (issue 142), in the forms
+    /// PostgreSQL's `numeric_recv`, `date_recv`, `timestamp_recv` and `timestamptz_recv` read
+    /// (the layout the existing `numeric_binary` test pins for sending: ndigits, weight, sign,
+    /// dscale, base-10000 digits; days and microseconds since 2000-01-01).
+    #[test]
+    fn binary_parameters_of_numeric_and_dates() {
+        let num = |t: &str| param_binary(1700, &numeric_binary(Dec::parse(t).unwrap())).unwrap();
+        for t in ["1250.00", "-0.05", "0", "12345678", "100000", "0.0001", "-99999999.99", "123456789.123456789"] {
+            assert_eq!(num(t).as_text().unwrap(), t, "{t}");
+        }
+        // 1250.00 as the driver sends it (ndigits 1, weight 0, positive, dscale 2, digit 1250).
+        assert_eq!(param_binary(1700, &[0, 1, 0, 0, 0, 0, 0, 2, 0x04, 0xE2]).unwrap().as_text().unwrap(), "1250.00");
+        assert_eq!(param_binary(1082, &0i32.to_be_bytes()).unwrap(), Val::Text("2000-01-01".into()));
+        assert_eq!(param_binary(1082, &(-1i32).to_be_bytes()).unwrap(), Val::Text("1999-12-31".into()));
+        assert_eq!(param_binary(1184, &1_000_000i64.to_be_bytes()).unwrap(), Val::Text("2000-01-01 00:00:01+00".into()));
+        assert_eq!(param_binary(1114, &250_000i64.to_be_bytes()).unwrap(), Val::Text("2000-01-01 00:00:00.25".into()));
+        assert_eq!(param_binary(701, &1.5f64.to_be_bytes()).unwrap(), Val::Float(1.5));
+        assert!(param_binary(1700, &[0, 0, 0, 0, 0xC0, 0, 0, 0]).unwrap_err().contains("NaN"));
+        assert!(param_binary(1082, &i32::MAX.to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn write_wire_matches_allocating_wire_byte_for_byte() {
+        let vals = [
+            Val::Null,
+            Val::Bool(true),
+            Val::Bool(false),
+            Val::Int(0),
+            Val::Int(42),
+            Val::Int(-1),
+            Val::Int(i64::MIN),
+            Val::Int(i64::MAX),
+            Val::Num(Dec::parse("0").unwrap()),
+            Val::Num(Dec::parse("0.00").unwrap()),
+            Val::Num(Dec::parse("-0.05").unwrap()),
+            Val::Num(Dec::parse("1250.00").unwrap()),
+            Val::Num(Dec::parse("-999999999999999999.123456").unwrap()),
+            Val::Text(String::new()),
+            Val::Text("hello é".into()),
+            Val::Char("ABC  ".into()),
+            Val::Bytes(vec![]),
+            Val::Bytes(vec![0x00, 0xAB, 0xFF]),
+            Val::Float(0.0),
+            Val::Float(-0.0),
+            Val::Float(1.5),
+            Val::Float(f64::NAN),
+            Val::Float(f64::INFINITY),
+        ];
+        for v in &vals {
+            let mut got = Vec::new();
+            v.write_wire_text(&mut got);
+            let mut want = Vec::new();
+            match v.wire_text() {
+                None => want.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    want.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    want.extend_from_slice(&b);
+                }
+            }
+            assert_eq!(got, want, "write_wire_text mismatch for {v:?}");
+        }
+        let pairs: &[(Val, SqlType)] = &[
+            (Val::Null, SqlType::Text),
+            (Val::Bool(true), SqlType::Bool),
+            (Val::Int(7), SqlType::Int2),
+            (Val::Int(-12345), SqlType::Int4),
+            (Val::Int(i64::MAX), SqlType::Int8),
+            (Val::Float(3.25), SqlType::Float8),
+            (Val::Text("hello".into()), SqlType::Text),
+            (Val::Text("hello".into()), SqlType::Varchar(20)),
+            (Val::Char("AB ".into()), SqlType::Bpchar(3)),
+            (Val::Bytes(vec![1, 2, 3]), SqlType::Bytea),
+            (Val::Num(Dec::parse("12.34").unwrap()), SqlType::Numeric(10, 2)),
+            (Val::Text("2026-01-02".into()), SqlType::Date),
+            (Val::Text("2026-01-02 03:04:05.25+00".into()), SqlType::Timestamptz),
+        ];
+        for (v, ty) in pairs {
+            let mut got = Vec::new();
+            v.write_wire_binary(*ty, &mut got).unwrap();
+            let mut want = Vec::new();
+            match v.wire_binary(*ty).unwrap() {
+                None => want.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    want.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    want.extend_from_slice(&b);
+                }
+            }
+            assert_eq!(got, want, "write_wire_binary mismatch for ({v:?}, {ty:?})");
+        }
     }
 }

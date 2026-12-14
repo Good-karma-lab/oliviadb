@@ -5,6 +5,7 @@ import com.oliviadb.client.NativeClient;
 import com.oliviadb.client.OliviaDbClient;
 import com.oliviadb.client.OliviaDbException;
 import com.oliviadb.client.dsl.Change;
+import com.oliviadb.client.dsl.Children;
 import com.oliviadb.gen.bank.kyc.Account;
 import com.oliviadb.gen.bank.kyc.AccountChange;
 import com.oliviadb.gen.bank.kyc.AccountStatus;
@@ -58,6 +59,13 @@ public class Kyc {
         eq(a1.status(), AccountStatus.CLOSED, "teller closed it");
         eq(a1.txns().stream().map(x -> x.amount().toPlainString() + " " + x.merchant().text()).toList(), List.of("-12.00 M2", "-4.50 M1", "-3.00 M1"), "txns");
         eq(c1.notes().stream().map(x -> x.text()).toList(), List.of("first", "called back"), "teller put the second note before the first");
+        // Continue a cut listing at the tree's snapshot, although there is no explicit list grant.
+        var owner = Customer.key("C1");
+        var firstNotes = Children.page(db.get(owner).tree().each(1).send().notes());
+        eq(firstNotes.nodes().get(0).text(), "first", "first note in the tree");
+        var laterNotes = db.list(owner.notes()).asOf(firstNotes.version()).afterNext(firstNotes.next()).send();
+        eq(laterNotes.nodes().stream().map(n -> n.text()).toList(), List.of("called back"), "typed continuation");
+        eq(laterNotes.version(), firstNotes.version(), "continuation uses the tree snapshot");
         // as_of allowed: the account before teller's update.
         Customer old = db.get(Customer.key("C1")).tree().asOf(Long.parseLong(System.getenv("OLIVIADB_BEFORE"))).send();
         eq(old.accounts().get(0).status(), AccountStatus.OPEN, "as of");

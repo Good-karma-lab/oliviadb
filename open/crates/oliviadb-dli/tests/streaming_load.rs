@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The streaming loader (`System::import_database_with`, `load_text_with`): memory holds one
+//! chunk whatever the size of the load, the sorted load into the tree and the ordinary
+//! commits give the same database, and a sorted load of input that is not in key order is
+//! refused and leaves the database as it was.
+
+use oliviadb_core::Options;
+use oliviadb_core::sim::SimVfs;
+use oliviadb_core::vfs::Vfs;
+use oliviadb_dli::System;
+use oliviadb_dli::pcb::Runtime;
+use oliviadb_dli::unload::{LoadOptions, MAGIC};
+use std::sync::Arc;
+
+const DBD: &str = "         DBD   NAME=BANKDB,ACCESS=(HIDAM,VSAM)
+         SEGM  NAME=CUST,PARENT=0,BYTES=16
+         FIELD NAME=(CNO,SEQ,U),BYTES=8,START=1,TYPE=C
+         SEGM  NAME=NOTE,PARENT=CUST,BYTES=12
+         FIELD NAME=NTEXT,BYTES=12,START=1,TYPE=C
+         SEGM  NAME=LINE,PARENT=NOTE,BYTES=6
+         FIELD NAME=LTEXT,BYTES=6,START=1,TYPE=C
+         DBDGEN
+         FINISH
+         END
+";
+
+fn open(tag: u64) -> System {
+    let v: Arc<dyn Vfs> = SimVfs::new(tag);
+    let mut sys = System::open(v, "sl", Options::tiny()).unwrap();
+    sys.define_dbd(DBD).unwrap();
+    sys
+}
+
+fn rec(out: &mut Vec<u8>, level: u8, name: &str, data: &[u8]) {
+    out.extend_from_slice(&[level, name.len() as u8]);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+/// `customers` roots with keys in the order of `key(i)`, each with 2 notes of 2 lines.
+fn unload(customers: u32, key: impl Fn(u32) -> u32) -> Vec<u8> {
+    let mut u = MAGIC.to_vec();
+    u.extend_from_slice(&6u16.to_be_bytes());
+    u.extend_from_slice(b"BANKDB");
+    for i in 0..customers {
+        rec(&mut u, 1, "CUST", format!("{:08}{:08}", key(i), i).as_bytes());
+        for n in 0..2 {
+            rec(&mut u, 2, "NOTE", format!("note {i:05} {n}").as_bytes()[..12].to_vec().as_slice());
+            for l in 0..2 {
+                rec(&mut u, 3, "LINE", format!("l{n}{l}{:03}", i % 1000).as_bytes());
+            }
+        }
+    }
+    u.push(0);
+    u
+}
+
+fn contents(sys: &mut System) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let st = sys.store("BANKDB").unwrap();
+    let pre = st.prefix().to_vec();
+    let mut it = sys.db_at(st.db_ix).iter(u64::MAX);
+    it.seek(&pre).unwrap();
+    let mut out = vec![];
+    while it.valid() && it.key().starts_with(&pre) {
+        out.push((it.key().to_vec(), it.value().to_vec()));
+        it.next().unwrap();
+    }
+    out
+}
+
+#[test]
+fn a_load_larger_than_its_memory_budget_streams() {
+    // 3,000 customers: 21,000 segments, loaded with a budget of 100 segments in memory.
+    let u = unload(3000, |i| i);
+    let opts = |sorted| LoadOptions { chunk: 100, sorted };
+    let mut sorted = open(1);
+    let (n, stats) = sorted.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &opts(Some(true))).unwrap();
+    assert_eq!(n, 21_000);
+    assert!(stats.peak_segments <= 100, "a chunk held {} segments", stats.peak_segments);
+    assert!((210..=211).contains(&stats.chunks), "{} chunks", stats.chunks);
+    // The sorted tables buffer one table, not the load (21,000 segments are far more).
+    assert!(stats.peak_bytes < 1 << 20, "{} table bytes buffered", stats.peak_bytes);
+    let mut plain = open(2);
+    let (n, stats) = plain.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &opts(Some(false))).unwrap();
+    assert_eq!(n, 21_000);
+    assert!(stats.peak_segments <= 100);
+    let mut whole = open(3);
+    let big = LoadOptions { chunk: 1_000_000, sorted: Some(false) };
+    whole.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &big).unwrap();
+    let want = contents(&mut whole);
+    assert_eq!(want.len(), 21_000);
+    assert_eq!(contents(&mut sorted), want);
+    assert_eq!(contents(&mut plain), want);
+    // Auto picks the sorted load for a database without indexes.
+    let mut auto = open(4);
+    auto.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &LoadOptions { chunk: 500, sorted: None }).unwrap();
+    assert_eq!(contents(&mut auto), want);
+    // A point read finds a key in a sorted-loaded tree.
+    let st = sorted.store("BANKDB").unwrap();
+    let k = want[4_321].0.clone();
+    assert!(sorted.db_at(st.db_ix).get(&k, u64::MAX).unwrap().is_some());
+}
+
+#[test]
+fn a_sorted_load_of_input_out_of_key_order_is_refused_and_leaves_the_database_empty() {
+    let u = unload(50, |i| 49 - i);
+    let mut sys = open(5);
+    let e = sys.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &LoadOptions { chunk: 10, sorted: Some(true) }).unwrap_err();
+    assert!(e.to_string().contains("not in key order"), "{e}");
+    assert!(contents(&mut sys).is_empty());
+    // The same input loads unsorted: each twin chain is in the order the input gives.
+    let (n, _) = sys.import_database_with("BANKDB", &mut u.as_slice(), Runtime::EBCDIC, &LoadOptions { chunk: 10, sorted: Some(false) }).unwrap();
+    assert_eq!(n, 350);
+    assert_eq!(contents(&mut sys).len(), 350);
+}

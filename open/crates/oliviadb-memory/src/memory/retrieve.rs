@@ -220,7 +220,7 @@ impl Memory {
         }
         let q = Self::viewer_recall(v, s.known_at, s.valid_at);
         let now = self.now();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let idx = self.reader();
         let restricted: HashSet<String> = idx.restricted.iter().filter(|((t, _), u)| t == &v.tenant && **u > now).map(|((_, e), _)| e.clone()).collect();
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |a| a.as_slice()), user);
@@ -399,7 +399,7 @@ impl Memory {
         }
         let q = Self::viewer_recall(v, w.known_at, None);
         let now = self.now();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let idx = self.reader();
         let restricted: HashSet<String> = idx.restricted.iter().filter(|((t, _), u)| t == &v.tenant && **u > now).map(|((_, e), _)| e.clone()).collect();
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |a| a.as_slice()), user);
@@ -562,7 +562,7 @@ impl Memory {
         self.check_policy(policy)?;
         let q = Self::viewer_recall(v, known_at, valid_at);
         let now = self.now();
-        let tr = Trees { d: Tree::Shared(&self.durable), s: Tree::Shared(&self.session), tenant: &v.tenant };
+        let tr = Trees { d: Tree::durable(&self.durable), s: Tree::session(&self.session), tenant: &v.tenant };
         let idx = self.reader();
         let restricted: HashSet<String> = idx.restricted.iter().filter(|((t, _), u)| t == &v.tenant && **u > now).map(|((_, e), _)| e.clone()).collect();
         let row_ok = |t: &str, e: &str| policy.admits(idx.entity_attrs.get(&(t.to_string(), e.to_string())).map_or(&[][..], |a| a.as_slice()), user);

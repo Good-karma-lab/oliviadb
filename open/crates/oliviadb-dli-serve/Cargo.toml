@@ -1,17 +1,17 @@
 [package]
 name = "oliviadb-dli-serve"
-description = "OliviaDB: the DL/I engine of a server: programs of many clients on one DL/I system, program isolation with waits, deadlocks and an optional lock wait limit, units of work and their outcomes"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB: the DL/I engine of a server: programs of many clients on one DL/I system, program isolation with waits, deadlocks and an optional lock wait limit, units of work and their outcomes"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
-oliviadb-dli = { path = "../oliviadb-dli" }
-oliviadb-schema = { path = "../oliviadb-schema" }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-dli = { path = "../oliviadb-dli", version = "=0.5.0" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
 
 # mmap/dlopen: Unix only (elsewhere the functions fail saying so).
 [target.'cfg(unix)'.dependencies]

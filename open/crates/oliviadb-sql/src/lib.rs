@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! The SQL projection: the replica's hierarchical databases as read-only SQL tables over
 //! the PostgreSQL wire protocol (`docs/sql.md`).
 //!
@@ -12,6 +14,7 @@
 //!   server's native aggregates), behind one engine.
 
 pub mod data;
+pub mod datetime;
 pub mod exec;
 pub mod memsql;
 pub mod model;

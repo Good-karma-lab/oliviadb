@@ -151,3 +151,86 @@ fn refs_and_text_in_variants() {
     let d: Vec<(String, String)> = cn.defaults_since(&co).into_iter().map(|(k, v)| (k, v.canonical())).collect();
     assert_eq!(d, [("d".to_string(), "\"0.00\"".to_string()), ("at".into(), "\"1970-01-01\"".into()), ("s".into(), "\"\"".into())]);
 }
+
+// ---- optional fields (spec/schema.md 3, 4.1) ----
+
+const OPT: &str = "schema o version 1\naggregate A {\n key id: string(2)\n 1 a: int8\n 2 nick: string(4) optional\n 3 note: text optional\n 4 n: int16 optional\n 5 t: text\n}";
+
+fn opt_codec() -> Codec {
+    Codec::of(&oliviadb_schema::load(OPT).unwrap().aggregate("A").unwrap().root).unwrap()
+}
+
+/// Bytes by hand from the rule of 4.1: fixed fields in number order (a: 1, nick: 4, n: 2),
+/// then one presence byte (bits by field number: nick 0, note 1, n 2; LSB first, set = has a
+/// value), then the tail (note, t). An absent field has the type's default bytes (spaces for a
+/// string, zeros) and an empty tail entry.
+#[test]
+fn presence_bytes_by_hand() {
+    let c = opt_codec();
+    let all = c.encode(&fields(r#"{"a":7,"nick":"ab","note":"hi","n":-1,"t":"x"}"#)).unwrap();
+    assert_eq!(all, [7, b'a', b'b', 0x20, 0x20, 0xFF, 0xFF, 0b111, 2, b'h', b'i', 1, b'x']);
+    let none = c.encode(&fields(r#"{"a":7,"nick":null,"n":null,"t":""}"#)).unwrap();
+    assert_eq!(none, [7, 0x20, 0x20, 0x20, 0x20, 0, 0, 0b000, 0, 0]);
+    let some = c.encode(&fields(r#"{"a":7,"n":0,"nick":"","t":""}"#)).unwrap();
+    // Present but empty is not absent: nick is "" (present), n is 0 (present).
+    assert_eq!(some, [7, 0x20, 0x20, 0x20, 0x20, 0, 0, 0b101, 0, 0]);
+    let get = |d: &[u8]| c.decode(d).unwrap().into_iter().map(|(k, v)| (k, v.canonical())).collect::<Vec<_>>();
+    assert_eq!(get(&none), [("a", "7"), ("nick", "null"), ("n", "null"), ("note", "null"), ("t", "\"\"")].map(|(k, v)| (k.to_string(), v.to_string())));
+    assert_eq!(get(&some)[1], ("nick".to_string(), "\"\"".to_string()));
+    assert_eq!(get(&some)[2], ("n".to_string(), "0".to_string()));
+    assert_eq!(get(&all)[3], ("note".to_string(), "\"hi\"".to_string()));
+}
+
+#[test]
+fn required_fields_refuse_null_and_the_layout_says_optional() {
+    let c = opt_codec();
+    let e = c.encode(&fields(r#"{"a":null,"t":""}"#)).unwrap_err();
+    assert!(e.contains("A.a") && e.contains("required"), "{e}");
+    let e = c.encode(&fields(r#"{"a":1,"t":null}"#)).unwrap_err();
+    assert!(e.contains("A.t") && e.contains("required"), "{e}");
+    let e = c.encode(&fields(r#"{"a":1}"#)).unwrap_err();
+    assert!(e.contains("field t missing"), "{e}");
+    let j = layout_json(&oliviadb_schema::load(OPT).unwrap().aggregate("A").unwrap().root).unwrap();
+    assert_eq!(j.get("presence").unwrap().canonical(), r#"{"length":1,"offset":7}"#);
+    assert_eq!(j.get("length").unwrap().canonical(), "8");
+    // A reader of the registered layout JSON decodes the same.
+    let back = Codec::new(&Layout::parse(&j.canonical()).unwrap().0).unwrap();
+    assert_eq!(back.id, c.id);
+    assert!(c.fields().iter().filter(|f| f.optional).map(|f| f.name.as_str()).eq(["nick", "n", "note"]));
+}
+
+/// A type without optional fields keeps its layout, byte for byte, so its id does not move
+/// (the older registry entries stay valid); one with them has another id.
+#[test]
+fn layouts_without_optional_fields_are_unchanged() {
+    let plain = "schema o version 1\naggregate A {\n key id: string(2)\n 1 a: int8\n 5 t: text\n}";
+    let j = layout_json(&oliviadb_schema::load(plain).unwrap().aggregate("A").unwrap().root).unwrap();
+    assert!(j.get("presence").is_none());
+    assert_eq!(
+        j.canonical(),
+        r#"{"fields":[{"encoding":"binary-be","length":1,"name":"a","number":1,"offset":0,"type":"int8"}],"length":1,"node_type":"A","tail":[{"encoding":"char(1208)","name":"t","number":5,"type":"text"}],"variants":[]}"#
+    );
+    let was_required = plain.replace("1 a: int8", "1 a: int8 optional");
+    let c2 = Codec::of(&oliviadb_schema::load(&was_required).unwrap().aggregate("A").unwrap().root).unwrap();
+    let c1 = Codec::of(&oliviadb_schema::load(plain).unwrap().aggregate("A").unwrap().root).unwrap();
+    assert_ne!(c1.id, c2.id);
+    // Data written under the older layout reads under the newer schema's current layout as
+    // before: no value of it is absent, and the field the newer layout adds is null.
+    let d = c1.encode(&fields(r#"{"a":3,"t":"z"}"#)).unwrap();
+    assert_eq!(d, [3, 1, b'z']);
+    assert!(c1.decode(&d).unwrap().iter().all(|(_, v)| !matches!(v, Json::Null)));
+    let more = plain.replace("5 t: text", "5 t: text\n 6 u: string(3) optional");
+    let cm = Codec::of(&oliviadb_schema::load(&more).unwrap().aggregate("A").unwrap().root).unwrap();
+    assert_eq!(cm.defaults_since(&c1), [("u".to_string(), Json::Null)]);
+}
+
+#[test]
+fn backfill_values_are_checked_against_the_type() {
+    use oliviadb_schema::ir::Type;
+    let int = oliviadb_schema::load("schema o version 1\naggregate A { key id: string(2)\n 1 x: int8 }").unwrap();
+    let ty = &int.aggregate("A").unwrap().root.fields[0].ty;
+    assert!(matches!(ty, Type::Int { .. }));
+    assert_eq!(oliviadb_schema::codec::backfill_value(ty, "5").unwrap().canonical(), "5");
+    assert!(oliviadb_schema::codec::backfill_value(ty, "300").is_err());
+    assert!(oliviadb_schema::codec::backfill_value(ty, "x").is_err());
+}

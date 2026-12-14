@@ -7,7 +7,8 @@
 #        smoke.sh [--local STAGE] --list-steps [STEP...]
 #   steps (default all, in this order; the native-protocol clients run first, then DL/I, then
 #   the 0.4.0 features, then SQL and HTTP, then the rest): release image clients dli features sql
-#   adapters getstarted spring layouts skills site. `call-layouts` is another name of `layouts`.
+#   adapters getstarted spring layouts bulk codefirst aggregates migrate springdata upgrade notarize
+#   skills site. `call-layouts` is another name of `layouts`.
 #   --local STAGE: every artifact from local builds (tools/release-smoke/local-stage.sh) instead of
 #   the public registries, before a release is tagged; README.md here says what each step then
 #   takes from where. The steps and their checks are the same.
@@ -22,7 +23,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-DEFAULT_STEPS="release image clients dli features sql adapters getstarted spring layouts skills site"
+DEFAULT_STEPS="release image clients dli features sql adapters getstarted spring layouts bulk codefirst aggregates migrate springdata upgrade notarize skills site"
 resolve_steps() { # STEP... (or none: all): one step name per line, aliases resolved
   local s
   for s in ${*:-$DEFAULT_STEPS}; do
@@ -60,6 +61,9 @@ if [ -n "$LOCAL" ]; then
   mkdir -p "$WORK/.cargo"
   printf '[patch.crates-io]\noliviadb = { path = "%s" }\noliviadb-dli = { path = "%s" }\n' \
     "$STAGE/crates/oliviadb-$VERSION" "$STAGE/crates/oliviadb-dli-$VERSION" > "$WORK/.cargo/config.toml"
+  # oliviadb-derive exists from 0.5.0 (oliviadb's default feature `derive` depends on it).
+  [ -d "$STAGE/crates/oliviadb-derive-$VERSION" ] &&
+    printf 'oliviadb-derive = { path = "%s" }\n' "$STAGE/crates/oliviadb-derive-$VERSION" >> "$WORK/.cargo/config.toml"
   # Maven: the staged repository, copied (steps write into theirs), then used as the registry's
   # artifacts are.
   rm -rf "$WORK/m2"
@@ -104,6 +108,20 @@ js_unpack() { # dir, package (without version): $VERSION of it, from the registr
   else f=$(cd "$1" && npm pack --silent "$2@$VERSION"); fi &&
     mkdir -p "$1/node_modules/$2" && tar -xzf "$1/$f" --strip-components=1 -C "$1/node_modules/$2" && rm "$1/$f"
 }
+free_port() {
+  python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+ensure_rel_bins() { # unpacks the host release archive into $REL when step_release has not run
+  [ -x "$REL/oliviadb" ] && [ -x "$REL/oliviadb-server" ] && return 0
+  local d=$WORK/release
+  mkdir -p "$d" || return 1
+  if [ -n "$LOCAL" ]; then
+    cp "$STAGE/release/oliviadb-v$VERSION-$TARGET.tar.gz" "$d/" || return 1
+  else
+    curl -fsSL -o "$d/oliviadb-v$VERSION-$TARGET.tar.gz" "$GH/oliviadb-v$VERSION-$TARGET.tar.gz" || return 1
+  fi
+  tar -xzf "$d/oliviadb-v$VERSION-$TARGET.tar.gz" -C "$d"
+}
 wait_healthy() { # container
   for _ in $(seq 120); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" = healthy ] && return 0
@@ -135,6 +153,8 @@ step_release() {
   run release-scram sh -c "echo smoke | '$REL/oliviadb-sql-server' --scram | grep -q '^SCRAM-SHA-256'"
   run release-schema-check "$REL/oliviadb" schema check "$HERE/bank.olv"
   run release-lsp python3 -I "$P/lsp_check.py" "$REL/oliviadb-lsp" "$HERE/bank.olv" "$VERSION"
+  # The stdio MCP server docs/mcp.md tells Claude Desktop and Cursor users to run.
+  run release-mcp python3 -I "$P/mcp_check.py" "$REL/oliviadb-mcp" "$WORK/mcp-memory"
   if [ "$(uname -s)" = Darwin ]; then
     run release-dylib-relocatable sh -c "otool -D '$REL/liboliviadb_dli.dylib' | tail -1 | grep -qx '@rpath/liboliviadb_dli.dylib'"
   fi
@@ -153,6 +173,15 @@ step_dli() {
   local U=$DOCS/dli-quickstart/
   python3 -I "$HERE/blocks.py" "$U" --has "DBD   NAME=PARTDB" > lib/PARTDB.dbd
   python3 -I "$HERE/blocks.py" "$U" --has "PSBGEN LANG=COBOL,PSBNAME=PARTPSB" > lib/PARTPSB.psb
+  # The same database through two database PCBs, for C ABI 19 (independent reads in one request).
+  cat > lib/PARTPSB2.psb <<'EOF2'
+         PCB   TYPE=DB,DBDNAME=PARTDB,PROCOPT=A,KEYLEN=10
+         SENSEG NAME=PART,PARENT=0
+         PCB   TYPE=DB,DBDNAME=PARTDB,PROCOPT=A,KEYLEN=10
+         SENSEG NAME=PART,PARENT=0
+         PSBGEN LANG=COBOL,PSBNAME=PARTPSB2,CMPAT=YES
+         END
+EOF2
   run dli-c-build cc -Wall -o dli_smoke "$P/c/dli_smoke.c" -I "$REL" -L "$REL" -loliviadb_dli -Wl,-rpath,"$REL"
   run dli-c-local ./dli_smoke store lib LP
   # A call site's layout (C ABI 16), when the release's header has it: registered in the
@@ -178,7 +207,7 @@ step_dli() {
 {"listen": "127.0.0.1:18443", "native_listen": "127.0.0.1:17655", "dir": "srv/data",
  "tls": {"cert": "server.pem", "key": "server.key"},
  "api_keys": [{"sha256": "$("$REL/oliviadb-server" --hash-key "$(cat api-key)")", "tenant": "acme", "principal": "batch", "profiles": ["read"]}],
- "dli": {"store": "srv/dli", "library": "lib", "runtime": "ascii-le", "programs": {"grants": {"batch": ["PARTPSB"]}}}}
+ "dli": {"store": "srv/dli", "library": "lib", "runtime": "ascii-le", "programs": {"grants": {"batch": ["PARTPSB", "PARTPSB2"]}}}}
 EOF
   "$REL/oliviadb-server" --config srv.json > srv.log 2>&1 &
   local pid=$!
@@ -187,6 +216,13 @@ EOF
   echo wrong > bad-key
   run dli-c-server-refuses-bad-key sh -c "! OLIVIADB_DLI_SERVER=localhost:17655 OLIVIADB_DLI_KEY_FILE='$d/bad-key' OLIVIADB_DLI_CA_FILE='$d/server.pem' ./dli_smoke unused lib XX"
   [ -n "$layouts" ] && run dli-c-layout-server env OLIVIADB_DLI_SERVER=localhost:17655 OLIVIADB_DLI_KEY_FILE="$d/api-key" OLIVIADB_DLI_CA_FILE="$d/server.pem" ./layout_smoke unused lib SL
+  # Group sync and independent reads (C ABI 18 and 19), when the release's header has them.
+  if grep -q oliviadb_call_reads "$REL/oliviadb_dli.h"; then
+    run dli-c-group-build cc -Wall -o group_smoke "$P/c/group_smoke.c" -I "$REL" -L "$REL" -loliviadb_dli -Wl,-rpath,"$REL"
+    run dli-c-group-server env OLIVIADB_DLI_SERVER=localhost:17655 OLIVIADB_DLI_KEY_FILE="$d/api-key" OLIVIADB_DLI_CA_FILE="$d/server.pem" ./group_smoke GR
+  else
+    echo "skip dli-c-group: oliviadb_dli.h of $VERSION has no oliviadb_call_reads (C ABI 18 and 19)"
+  fi
   kill $pid; wait $pid 2>/dev/null
   # The server registered the layout in its DL/I store's registry.
   [ -n "$layouts" ] && run dli-c-layout-server-registry layout_registered srv/dli
@@ -225,7 +261,7 @@ step_features() {
       "$("$REL/oliviadb-server" --hash-key "$(cat "keys/$1.key")")" "$2" "$3" "${4:+, \"teams\": $4}"
   }
   cat > config.json <<EOF
-{"listen": "127.0.0.1:28443", "native_listen": "127.0.0.1:27655", "dir": "data", "schema": "features.olv",
+{"listen": "127.0.0.1:28443", "native_listen": "127.0.0.1:27655", "dir": "store", "schema": "features.olv",
  "tls": {"cert": "server.pem", "key": "server.key"},
  "api_keys": [
   $(key planner planner '["read","memory"]' '["support"]'),
@@ -349,6 +385,15 @@ step_sql() {
   pw=$(docker exec oliviadb cat /data/sql-password)
   run sql-psql-select sh -c "docker run --rm --network container:oliviadb -e PGPASSWORD='$pw' postgres:17-alpine \
     psql 'host=localhost user=oliviadb dbname=oliviadb sslmode=require' -Atc 'SELECT count(*) FROM bankdb.cust' | grep -qx 200"
+  # The reverse cursor (0.5.0): ORDER BY key DESC LIMIT n is the last n keys, newest first, and the
+  # plan says it reads backwards (a scan of all 200 would not).
+  case "$VERSION" in 0.[0-4].*) echo "skip sql-psql-desc-limit: the reverse cursor is in 0.5.0, not in $VERSION" ;; *)
+    pq() { docker run --rm --network container:oliviadb -e PGPASSWORD="$pw" postgres:17-alpine \
+      psql 'host=localhost user=oliviadb dbname=oliviadb sslmode=require' -Atc "$1"; }
+    run sql-psql-desc-limit sh -c "$(declare -f pq); pw='$pw'; \
+      [ \"\$(pq 'SELECT id FROM bankdb.cust ORDER BY id DESC LIMIT 3')\" = \"\$(pq 'SELECT id FROM bankdb.cust ORDER BY id' | tail -3 | sed -n '1!G;h;\$p')\" ]"
+    run sql-psql-desc-limit-plan sh -c "$(declare -f pq); pw='$pw'; pq 'EXPLAIN SELECT id FROM bankdb.cust ORDER BY id DESC LIMIT 3' | grep -q 'Key order: backwards'" ;;
+  esac
   run sql-psql-read-only sh -c "docker run --rm --network container:oliviadb -e PGPASSWORD='$pw' postgres:17-alpine \
     psql 'host=localhost user=oliviadb dbname=oliviadb sslmode=require' -c 'DELETE FROM bankdb.cust' 2>&1 | grep -q 'read-only'"
   run sql-psql-bad-password sh -c "docker run --rm --network container:oliviadb -e PGPASSWORD=wrong postgres:17-alpine \
@@ -426,6 +471,299 @@ step_layouts() {
     run "layouts-$s" sh -c "env PATH='$REL:$PATH' sh -eu $s.sh | sed 's/ *\$//' | diff $s.out -"
   done
   [ -f oliviadb.pid ] && kill "$(cat oliviadb.pid)"
+}
+
+since() { # VERSION_FLOOR STEP: a step for what a release added is skipped (said) for an older one
+  if [ "$(printf '%s\n%s\n' "$1" "$VERSION" | sort -V | head -1)" != "$1" ]; then echo "skip $2: it checks what $1 added (this is $VERSION)"; return 1; fi
+}
+
+# --- bulk: the Operations page's bulk examples (0.5.0: oliviadb bulk, ims-unload), as printed ---
+step_bulk() {
+  since 0.5.0 bulk || return 0
+  cleanup_image
+  [ -x "$REL/oliviadb-server" ] || { fail "bulk: no release archive (run the release step)"; return; }
+  local d=$WORK/bulk U=$DOCS/operations/
+  rm -rf "$d" && mkdir -p "$d/lib" && cd "$d" || return
+  b() { python3 -I "$HERE/blocks.py" "$U" --has "$1" > "$2" || fail "bulk: no block with $1 on $U"; }
+  b "schema shelf version 1" shelf.olv
+  b "dli-bulk.sock" 02-bulk-ims.sh
+  b "bulk.sock" 01-bulk.sh
+  b "DBD   NAME=PARTDB" lib/PARTDB.dbd
+  b "PSBNAME=OPSVIEW" ops.psb
+  # The two scripts start a server each and write oliviadb.pid; the aggregate one first.
+  run bulk-aggregates env PATH="$REL:$PATH" sh -eu 01-bulk.sh
+  [ -f oliviadb.pid ] && { kill "$(cat oliviadb.pid)"; wait "$(cat oliviadb.pid)" 2>/dev/null; rm -f oliviadb.pid; }
+  # The DL/I one: ims-unload export, convert, a load of the unload refused (the segments exist).
+  run bulk-dli-ims-unload env PATH="$REL:$PATH" sh -eu 02-bulk-ims.sh
+  [ -f oliviadb.pid ] && kill "$(cat oliviadb.pid)"
+}
+
+# --- codefirst: the model of programs/codefirst in every language emits the same .olv ------------
+# docs/code-first.md: "the four languages emit the same text for the same model". Each client's
+# own emitter, from its registry package (Python `python -m oliviadb.schema`, TypeScript
+# `oliviadb-schema`, Rust `oliviadb::schema::cli`, Java the goal oliviadb:schema of
+# oliviadb-maven-plugin), against model.olv, which the release's `oliviadb schema check` accepts;
+# then the Liquibase extension and the Maven plugin are resolved from Maven Central.
+step_codefirst() {
+  since 0.5.0 codefirst || return 0
+  [ -x "$REL/oliviadb" ] || { fail "codefirst: no release archive (run the release step)"; return; }
+  local d=$WORK/codefirst C=$P/codefirst
+  rm -rf "$d" && mkdir -p "$d" && cd "$d" || return
+  run codefirst-model-check "$REL/oliviadb" schema check "$C/model.olv"
+  # Python
+  python3 -m venv py && py/bin/pip -q --no-cache-dir install "oliviadb==$VERSION" > py.log 2>&1
+  mkdir pyapp && cp "$C/model.py" pyapp/
+  run codefirst-python sh -c "cd pyapp && ../py/bin/python -m oliviadb.schema model:SCHEMA --out ../python.olv && diff '$C/model.olv' ../python.olv"
+  # TypeScript
+  mkdir js && (js_toolchain js && js_unpack js @olivia-db/client && cp "$C/model.ts" js/) > js.log 2>&1
+  run codefirst-typescript sh -c "cd js && node node_modules/@olivia-db/client/dist/schema-cli.js model.ts --out ../ts.olv && diff '$C/model.olv' ../ts.olv"
+  # Rust
+  mkdir rs && cp -R "$C/rust/." rs/ && sed -i.bak "s/=VERSION/=$VERSION/" rs/Cargo.toml
+  run codefirst-rust sh -c "cd rs && cargo run -q -- emit --out ../rust.olv && diff '$C/model.olv' ../rust.olv"
+  # Java: the plugin and the client from Maven Central, the goal on the model's classes
+  mkdir jv && cp -R "$C/java/." jv/ && sed "s#<smoke.version>.*</smoke.version>#<smoke.version>$VERSION</smoke.version>#" "$C/java/pom.xml" > jv/pom.xml
+  run codefirst-java sh -c "cd jv && mvn -B -q -Dmaven.repo.local='$WORK/m2' compile com.olivia-db:oliviadb-maven-plugin:$VERSION:schema && diff '$C/model.olv' target/codefirst.olv"
+  # A change the plan refuses, by the plugin: the deployed schema has a longer key.
+  sed 's/key id: string(12)/key id: string(20)/' "$C/model.olv" > deployed.olv
+  run codefirst-java-plan-refused sh -c "cd jv && ! OLIVIADB_CLI='$REL/oliviadb' mvn -B -q -Dmaven.repo.local='$WORK/m2' com.olivia-db:oliviadb-maven-plugin:$VERSION:schema -Doliviadb.schemaName=codefirst -Doliviadb.deployed='$d/deployed.olv'"
+  # The Liquibase extension is on Central with its sources and javadoc.
+  mkdir lq && sed "s#<smoke.version>.*</smoke.version>#<smoke.version>$VERSION</smoke.version>#" "$P/java/pom.xml" > lq/pom.xml
+  run codefirst-liquibase-artifact sh -c "cd lq && mvn -B -q -Dmaven.repo.local='$WORK/m2' dependency:get -Dartifact=com.olivia-db:oliviadb-liquibase:$VERSION && mvn -B -q -Dmaven.repo.local='$WORK/m2' dependency:get -Dartifact=com.olivia-db:oliviadb-liquibase:$VERSION:jar:sources && mvn -B -q -Dmaven.repo.local='$WORK/m2' dependency:get -Dartifact=com.olivia-db:oliviadb-testcontainers:$VERSION"
+}
+
+# --- aggregates: typed sum/min/max in every client against the release image (0.5.0, #114) --
+# Self-contained: starts a container of the release image with ledger.olv (which grants as_of
+# and masks Ledger/Item.secret), generates typed code for all four clients, and verifies exact
+# wide integer and decimal sums (including multi-page limit=1), min/max, empty listings (none,
+# not zero), and that a hand-built handle for the masked field returns 403.
+step_aggregates() {
+  since 0.5.0 aggregates || return 0
+  ensure_rel_bins || { fail "aggregates: could not obtain release binaries"; return; }
+  local d=$WORK/aggregates A=$P/aggregates img cid hport nport id
+  img=$(image_ref ghcr.io/oliviadb/oliviadb)
+  if [ -n "$LOCAL" ]; then
+    docker image inspect "$img" >/dev/null 2>&1 || { fail "aggregates: no local image $img (build with local-stage.sh)"; return; }
+  fi
+  rm -rf "$d" && mkdir -p "$d/py" "$d/js" "$d/rs" "$d/jv/src/main/java" && cd "$d" || return
+  cid=oliviadb-smoke-aggr-$$
+  trap "docker rm -f '$cid' >/dev/null 2>&1" EXIT
+  docker run -d --name "$cid" -p 127.0.0.1:0:8443 -p 127.0.0.1:0:7655 \
+    -e OLIVIADB_DEMO=0 -e OLIVIADB_SQL=0 -e OLIVIADB_NATIVE=1 \
+    -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
+    -e OLIVIADB_SCHEMA=/etc/oliviadb/ledger.olv \
+    -v "$A/ledger.olv:/etc/oliviadb/ledger.olv:ro" "$img" >/dev/null
+  if wait_healthy "$cid"; then ok "aggregates-server $img"; else docker logs "$cid" | tail; fail "aggregates-server $img"; return; fi
+  hport=$(docker port "$cid" 8443/tcp | head -1 | sed 's/.*://')
+  nport=$(docker port "$cid" 7655/tcp | head -1 | sed 's/.*://')
+  (umask 077; docker exec "$cid" cat /data/api-key > api-key)
+  docker cp "$cid":/data/tls/server.pem server.pem
+  run aggregates-codegen-py "$REL/oliviadb" codegen "$A/ledger.olv" --lang python --profile app --out py
+  run aggregates-codegen-ts "$REL/oliviadb" codegen "$A/ledger.olv" --lang ts --profile app --out js
+  run aggregates-codegen-rs "$REL/oliviadb" codegen "$A/ledger.olv" --lang rust --profile app --sdk "version:=$VERSION" --out rs/ledger-app
+  run aggregates-codegen-java "$REL/oliviadb" codegen "$A/ledger.olv" --lang java --profile app --out jv/src/main/java
+  # Installs and builds first; each is a check, so a missing tool or package fails here by name.
+  run aggregates-py-install sh -c "python3 -m venv pyvenv && pyvenv/bin/pip -q --no-cache-dir install 'oliviadb==$VERSION'"
+  if (js_toolchain js && js_unpack js @olivia-db/client && cp "$A/main.ts" "$P/js/tsconfig.json" js/) > js.log 2>&1; then ok aggregates-js-install; else tail -12 js.log; fail "aggregates-js-install ($d/js.log)"; fi
+  cp -R "$A/rust/." rs/ && sed -i.bak "s/=VERSION/=$VERSION/" rs/Cargo.toml && rm -f rs/Cargo.toml.bak
+  run aggregates-rust-build sh -c "cd rs && cargo build -q"
+  cp -R "$A/java/." jv/ && sed -i.bak "s#<smoke.version>.*</smoke.version>#<smoke.version>$VERSION</smoke.version>#" jv/pom.xml && rm -f jv/pom.xml.bak
+  run aggregates-java-build sh -c "cd jv && mvn -B -q -Dmaven.repo.local='$WORK/m2' compile dependency:build-classpath -Dmdep.outputFile=cp.txt"
+  id=A$(date +%s)
+  export OLIVIADB_URL="https://localhost:$hport" OLIVIADB_KEY="$(cat api-key)"
+  export OLIVIADB_NATIVE_HOST=localhost OLIVIADB_NATIVE_PORT="$nport" OLIVIADB_CA_FILE="$d/server.pem"
+  export SMOKE_ID="$id"
+  run aggregates-python env PYTHONPATH="$d/py" pyvenv/bin/python "$A/main.py"
+  run aggregates-js-tsc-strict sh -c "cd js && npx tsc -p ."
+  run aggregates-js node js/out/main.js
+  run aggregates-rust rs/target/debug/aggregates-smoke
+  run aggregates-java sh -c "cd jv && java -cp target/classes:\$(cat cp.txt) AggregatesSmoke"
+  docker rm -f "$cid" >/dev/null 2>&1
+}
+
+# --- migrate: oliviadb migrate with .olv schema steps and a resumable .step data step (0.5.0, #118) ---
+step_migrate() {
+  since 0.5.0 migrate || return 0
+  ensure_rel_bins || { fail "migrate: could not obtain release binaries"; return; }
+  local d=$WORK/migrate M=$P/migrate port pid=""
+  rm -rf "$d" && mkdir -p "$d/migrations" && cd "$d" || return
+  trap '[ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }' EXIT
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
+    -addext extendedKeyUsage=serverAuth -keyout server.key -out server.pem 2>/dev/null
+  (umask 077; openssl rand -hex 24 > api-key)
+  export OLIVIADB_KEY="$(cat api-key)"
+  port=$(free_port)
+  start_srv() { # schema file
+    cat > config.json <<EOF
+{"listen": "127.0.0.1:$port", "dir": "store", "schema": "$1",
+ "tls": {"cert": "server.pem", "key": "server.key"},
+ "api_keys": [{"sha256": "$("$REL/oliviadb-server" --hash-key "$(cat api-key)")", "tenant": "shop", "principal": "svc", "profiles": ["read", "memory"]}]}
+EOF
+    "$REL/oliviadb-server" --config config.json >> server.log 2>&1 &
+    pid=$!
+    for _ in $(seq 150); do curl -fsS --cacert server.pem "https://localhost:$port/readyz" >/dev/null 2>&1 && return 0; kill -0 "$pid" 2>/dev/null || return 1; sleep 0.2; done
+    return 1
+  }
+  stop_srv() {
+    [ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
+    pid=""
+  }
+  # 1. Deploy v1 offline, start server, seed four accounts, stop server.
+  cp "$M/V001_init.olv" migrations/
+  run migrate-v1-offline sh -c "'$REL/oliviadb' migrate --dir migrations --store store | grep -qx 'V001_init: applied (schema)'"
+  start_srv migrations/V001_init.olv || { tail -12 server.log; fail "migrate-start-v1"; return; }
+  run migrate-seed sh -c 'for i in 1 2 3 4; do
+    curl -fsS --cacert server.pem -X POST "https://localhost:'"$port"'/v1/aggregates/Account/A00$i" \
+      -H "Authorization: Token $OLIVIADB_KEY" -H "content-type: application/json" \
+      -d "{\"fields\": {\"balance\": \"$i.50\"}}" > /dev/null || exit 1
+  done'
+  stop_srv
+  # 2. Add v2 schema step, data backfill step, and v3 schema step; apply v2 offline (exits 4 at data step).
+  cp "$M/V002_balance_v2.olv" "$M/V003_copy_balance.step" "$M/V004_note.olv" migrations/
+  run migrate-v2-dry-run sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store --dry-run); rc=\$?; [ \$rc = 4 ] && printf '%s\n' \"\$out\" | grep -q 'V002_balance_v2: dry run:'"
+  run migrate-v2-offline sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store); rc=\$?; [ \$rc = 4 ] && printf '%s\n' \"\$out\" | grep -qx 'V001_init: already applied (schema)' && printf '%s\n' \"\$out\" | grep -qx 'V002_balance_v2: applied (schema)'"
+  # Crash/mirror recovery: removing migrations.json still resumes from the store's layout registry.
+  rm -f store/migrations.json
+  run migrate-schema-resume sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store); rc=\$?; [ \$rc = 4 ] && [ -f store/migrations.json ] && printf '%s\n' \"\$out\" | grep -qx 'V002_balance_v2: already applied (schema)'"
+  # 3. Start v2 server; dry run writes nothing; resume data step from a running checkpoint at A002.
+  start_srv migrations/V002_balance_v2.olv || { tail -12 server.log; fail "migrate-start-v2"; return; }
+  run migrate-data-dry-run sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store --server 'https://localhost:$port' --ca server.pem --dry-run); rc=\$?; [ \$rc = 4 ] && printf '%s\n' \"\$out\" | grep -q 'V003_copy_balance: dry run' && curl -fsS --cacert server.pem 'https://localhost:$port/v1/aggregates/Account/A001' -H \"Authorization: Token \$OLIVIADB_KEY\" | grep -q '\"balance_v2\":\"0.0000\"'"
+  # Simulate an interrupted run after page 1 (A001, A002 copied; checkpoint recorded as running at Account/A002).
+  local step_hash
+  step_hash=$(python3 -I -c 'import hashlib, pathlib; line = pathlib.Path("migrations/V003_copy_balance.step").read_text().strip(); print(hashlib.sha256(line.encode()).hexdigest())')
+  for i in 1 2; do
+    curl -fsS --cacert server.pem -X PATCH "https://localhost:$port/v1/aggregates/Account/A00$i" \
+      -H "Authorization: Token $OLIVIADB_KEY" -H 'content-type: application/json' \
+      -d "{\"fields\": {\"balance_v2\": \"$i.5000\"}}" > /dev/null
+  done
+  curl -fsS --cacert server.pem -X POST "https://localhost:$port/v1/state/put" \
+    -H "Authorization: Token $OLIVIADB_KEY" -H 'content-type: application/json' \
+    -d "{\"namespace\": [\"migrations\"], \"key\": \"V003_copy_balance\", \"value\": {\"status\": \"running\", \"hash\": \"$step_hash\", \"cursor\": \"Account/A002\", \"examined\": 2, \"copied\": 2, \"skipped\": 0}}" > /dev/null
+  run migrate-data-resume sh -c "
+    '$REL/oliviadb' migrate --dir migrations --store store --server 'https://localhost:$port' --ca server.pem --page 1 --json > res.json 2> res.err
+    rc=\$?
+    [ \$rc = 4 ] || { cat res.err; exit 1; }
+    grep -q 'resuming after Account/A002' res.err || { cat res.err; exit 1; }
+    python3 -I -c '
+import json, sys
+rows = {r[\"step\"]: r for r in json.load(open(\"res.json\"))}
+r = rows.get(\"V003_copy_balance\", {})
+sys.exit(0 if r.get(\"status\") == \"applied\" and r.get(\"examined\") == 2 and r.get(\"copied\") == 2 else 1)
+'"
+  run migrate-data-values sh -c 'for i in 1 2 3 4; do
+    body=$(curl -fsS --cacert server.pem "https://localhost:'"$port"'/v1/aggregates/Account/A00$i" -H "Authorization: Token $OLIVIADB_KEY")
+    printf "%s" "$body" | grep -q "\"balance_v2\":\"$i.5000\"" || { echo "A00$i: $body"; exit 1; }
+  done'
+  run migrate-data-idempotent sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store --server 'https://localhost:$port' --ca server.pem); rc=\$?; [ \$rc = 4 ] && printf '%s\n' \"\$out\" | grep -q 'V003_copy_balance: already applied'"
+  stop_srv
+  # 4. Apply trailing v3 schema step offline (exits 0) and confirm idempotent re-run.
+  run migrate-v3-offline sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store); rc=\$?; [ \$rc = 0 ] && printf '%s\n' \"\$out\" | grep -qx 'V004_note: applied (schema)'"
+  run migrate-all-done sh -c "out=\$('$REL/oliviadb' migrate --dir migrations --store store); rc=\$?; [ \$rc = 0 ] && printf '%s\n' \"\$out\" | grep -qx 'V004_note: already applied (schema)'"
+}
+
+# --- springdata: @Version conflict, save-insert DuplicateKey and @ServiceConnection (0.5.0, #113, #119) ---
+step_springdata() {
+  since 0.5.0 springdata || return 0
+  ensure_rel_bins || { fail "springdata: could not obtain release binaries"; return; }
+  local jh d=$WORK/springdata img
+  jh=$(jdk_home 21) || { fail "springdata: needs a JDK 21 and none was found (set JAVA_HOME)"; return; }
+  export JAVA_HOME=$jh PATH="$jh/bin:$PATH"
+  img=$(image_ref ghcr.io/oliviadb/oliviadb)
+  if [ -n "$LOCAL" ]; then
+    docker image inspect "$img" >/dev/null 2>&1 || { fail "springdata: no local image $img (build with local-stage.sh)"; return; }
+  fi
+  rm -rf "$d" && mkdir -p "$d" && cp -R "$P/springdata/." "$d/" && cd "$d" || return
+  run springdata-codegen "$REL/oliviadb" codegen src/test/resources/inventory.olv --lang java --profile app --out src/main/java
+  run springdata-test mvn -B -q -Dmaven.repo.local="$WORK/m2" test -Doliviadb.version="$VERSION" -Doliviadb.image="$img"
+}
+
+# --- upgrade: 0.4.0 image -> new image on one data directory (0.5.0, #154) ------------------
+step_upgrade() {
+  since 0.5.0 upgrade || return 0
+  local d=$WORK/upgrade old_img new_img vol cid port key
+  old_img=${OLIVIADB_UPGRADE_FROM:-ghcr.io/oliviadb/oliviadb:0.4.0}
+  new_img=$(image_ref ghcr.io/oliviadb/oliviadb)
+  if [ -n "$LOCAL" ]; then
+    docker image inspect "$new_img" >/dev/null 2>&1 || { fail "upgrade: no local image $new_img (build with local-stage.sh)"; return; }
+  fi
+  rm -rf "$d" && mkdir -p "$d" && cd "$d" || return
+  vol=oliviadb-smoke-upgrade-$$
+  cid=oliviadb-smoke-upgrade-$$
+  trap "docker rm -f '$cid' >/dev/null 2>&1; docker volume rm '$vol' >/dev/null 2>&1" EXIT
+  docker volume create "$vol" >/dev/null
+  # 1. Start the 0.4.0 image on the volume, write aggregate + agent memory, verify no FORMAT mark.
+  docker run -d --name "$cid" -p 127.0.0.1:0:8443 \
+    -e OLIVIADB_DEMO=0 -e OLIVIADB_SQL=0 -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
+    -e OLIVIADB_SCHEMA=/etc/oliviadb/bank.olv -v "$HERE/bank.olv:/etc/oliviadb/bank.olv:ro" \
+    -v "$vol:/data" "$old_img" >/dev/null
+  if wait_healthy "$cid"; then ok "upgrade-start-old $old_img"; else docker logs "$cid" | tail; fail "upgrade-start-old $old_img"; return; fi
+  port=$(docker port "$cid" 8443/tcp | head -1 | sed 's/.*://')
+  (umask 077; docker exec "$cid" cat /data/api-key > api-key)
+  docker cp "$cid":/data/tls/server.pem server.pem
+  key=$(cat api-key)
+  run upgrade-old-write sh -c "
+    curl -fsS --cacert server.pem -X POST 'https://localhost:$port/v1/aggregates/Customer/UPG1' \
+      -H 'Authorization: Token $key' -H 'content-type: application/json' \
+      -d '{\"fields\": {\"name\": \"Grace Hopper\", \"branch\": \"B1\"}}' > /dev/null &&
+    curl -fsS --cacert server.pem -X POST 'https://localhost:$port/v1/aggregates/Customer/UPG1/Account/UPG-A' \
+      -H 'Authorization: Token $key' -H 'content-type: application/json' \
+      -d '{\"fields\": {\"currency\": \"EUR\", \"balance\": \"123.45\", \"status\": \"open\"}}' > /dev/null &&
+    curl -fsS --cacert server.pem -X POST 'https://localhost:$port/v1/memory/remember' \
+      -H 'Authorization: Token $key' -H 'content-type: application/json' \
+      -d '{\"thread\": \"upg-t\", \"step_id\": \"upg-1\", \"text\": \"Upgrade canary from 0.4.0.\", \"facts\": [{\"entity\": \"Canary\", \"attr\": \"origin\", \"value\": \"v040\"}]}' > /dev/null"
+  run upgrade-old-no-format docker exec "$cid" test ! -e /data/state/memory/FORMAT
+  docker stop -t 15 "$cid" >/dev/null && docker rm "$cid" >/dev/null
+  # 2. Start the new image on the exact same volume: automatic backup, format level 2, data readable.
+  docker run -d --name "$cid" -p 127.0.0.1:0:8443 \
+    -e OLIVIADB_DEMO=0 -e OLIVIADB_SQL=0 -e OLIVIADB_PRINCIPAL=app -e OLIVIADB_TENANT=acme \
+    -e OLIVIADB_SCHEMA=/etc/oliviadb/bank.olv -v "$HERE/bank.olv:/etc/oliviadb/bank.olv:ro" \
+    -v "$vol:/data" "$new_img" >/dev/null
+  if wait_healthy "$cid"; then ok "upgrade-start-new $new_img"; else docker logs "$cid" | tail; fail "upgrade-start-new $new_img"; return; fi
+  port=$(docker port "$cid" 8443/tcp | head -1 | sed 's/.*://')
+  if [ -n "$LOCAL" ]; then
+    run upgrade-auto-backup sh -c "docker exec '$cid' sh -c 'ls /data/state.pre-*-backup/BACKUP.json && ! test -e /data/state.pre-*-backup/FORMAT' && docker logs '$cid' 2>&1 | grep -q 'pre-.*-backup'"
+  else
+    run upgrade-auto-backup sh -c "docker exec '$cid' sh -c 'test -f /data/state.pre-$VERSION-backup/BACKUP.json && ! test -e /data/state.pre-$VERSION-backup/FORMAT' && docker logs '$cid' 2>&1 | grep -q 'pre-$VERSION-backup'"
+  fi
+  run upgrade-format-level-2 sh -c "docker exec '$cid' cat /data/state/memory/FORMAT | python3 -I -c 'import json, sys; m = json.load(sys.stdin); print(m); sys.exit(0 if m.get(\"oliviadb_format\") == 2 else 1)'"
+  run upgrade-data-readable sh -c "
+    tree=\$(curl -fsS --cacert server.pem 'https://localhost:$port/v1/aggregates/Customer/UPG1?tree=true' -H 'Authorization: Token $key') &&
+    echo \"\$tree\" &&
+    printf '%s' \"\$tree\" | grep -q 'Grace Hopper' &&
+    printf '%s' \"\$tree\" | grep -q '123.45' &&
+    rec=\$(curl -fsS --cacert server.pem -X POST 'https://localhost:$port/v1/memory/recall' -H 'Authorization: Token $key' -H 'content-type: application/json' -d '{\"query\": \"Where is Canary from?\", \"budget\": 300}') &&
+    echo \"\$rec\" &&
+    printf '%s' \"\$rec\" | grep -q 'Upgrade canary from 0.4.0'"
+  run upgrade-check-online docker exec "$cid" oliviadb check --server-dir /data/state --online
+  docker rm -f "$cid" >/dev/null 2>&1
+  docker volume rm "$vol" >/dev/null 2>&1
+}
+
+# --- notarize: macOS signing and Apple notarization check (0.5.0, #139) ---------------------
+step_notarize() {
+  since 0.5.0 notarize || return 0
+  if [ "$(uname -s)" != Darwin ]; then
+    echo "skip notarize: macOS only (this host is $(uname -s))"
+    return 0
+  fi
+  ensure_rel_bins || { fail "notarize: could not obtain release binaries"; return; }
+  local f n
+  # Every Mach-O of the archive, as tools/macos/sign-notarize.sh signs them: a valid strict
+  # signature, a Developer ID Application authority with the hardened runtime, and (published
+  # archive only) Apple's notarization: the code requirement `notarized` (codesign; the check is
+  # made with the notary service's ticket, which a bare Mach-O cannot carry stapled). `spctl`
+  # is not the gate: for a command-line tool its verdict is informational (sign-notarize.sh).
+  n=0
+  for f in "$REL"/*; do
+    case "$(file -b "$f")" in *Mach-O*) ;; *) continue ;; esac
+    n=$((n + 1))
+    run "notarize-codesign-$(basename "$f")" codesign --verify --strict --verbose=2 "$f"
+    if [ -n "$LOCAL" ]; then continue; fi
+    run "notarize-authority-$(basename "$f")" sh -c "codesign -dvv '$f' 2>&1 | grep -q '^Authority=Developer ID Application' && codesign -dvv '$f' 2>&1 | grep -q 'flags=.*runtime'"
+    run "notarize-notarized-$(basename "$f")" codesign --verify -R='notarized' "$f"
+  done
+  [ "$n" -gt 0 ] || fail "notarize: no Mach-O file in $REL"
+  [ -z "$LOCAL" ] || echo "skip notarize authority and notarization (local): the release job signs and notarizes the macOS binaries"
 }
 
 # --- skills: the README's install command, into a scratch HOME -----------------------------

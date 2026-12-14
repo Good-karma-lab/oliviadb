@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Streaming interchange for schema-mapped records, independent of the database transport.
+
+use oliviadb_dli::Runtime;
+use oliviadb_dli::dbd::Dbd;
+use oliviadb_dli_view::unload::{TwinState, UnloadReader, UnloadWriter};
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::data_type::{ByteArray, ByteArrayType};
+use parquet::file::{properties::WriterProperties, reader::FileReader, serialized_reader::SerializedFileReader, writer::SerializedFileWriter};
+use parquet::record::{Field, reader::RowIter};
+use parquet::schema::parser::parse_message_type;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+const HEADER: [&str; 2] = ["path", "fields"];
+const PARQUET_SCHEMA: &str = "message oliviadb_bulk { REQUIRED BINARY path (UTF8); REQUIRED BINARY fields (UTF8); }";
+const MAX_LINE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Format {
+    Ndjson,
+    Csv,
+    Parquet,
+    ImsUnload,
+}
+
+impl Format {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "ndjson" => Ok(Self::Ndjson),
+            "csv" => Ok(Self::Csv),
+            "parquet" => Ok(Self::Parquet),
+            "ims-unload" => Ok(Self::ImsUnload),
+            _ => Err("format must be ndjson, csv, parquet or ims-unload".into()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ndjson => "ndjson",
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+            Self::ImsUnload => "ims-unload",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Ndjson => "ndjson",
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+            Self::ImsUnload => "unl",
+        }
+    }
+}
+
+/// `path` is an externally visible schema path, not a physical store key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub path: String,
+    pub fields: Map<String, Value>,
+}
+
+impl Record {
+    fn from_columns(path: &str, fields: &str) -> Result<Self, String> {
+        Ok(Self { path: path.into(), fields: serde_json::from_str(fields).map_err(err)? })
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Stream from one file. Parquet columns must be the two named UTF-8 envelope columns.
+pub fn read(format: Format, file: File) -> Result<Box<dyn Iterator<Item = Result<Record, String>>>, String> {
+    match format {
+        Format::Ndjson => {
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            let mut failed = false;
+            Ok(Box::new(std::iter::from_fn(move || {
+                if failed {
+                    return None;
+                }
+                line.clear();
+                let result = match (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line) {
+                    Ok(0) => return None,
+                    Ok(n) if n as u64 > MAX_LINE => Err("NDJSON row exceeds 1 MiB".into()),
+                    Ok(_) => serde_json::from_slice(&line).map_err(err),
+                    Err(e) => Err(err(e)),
+                };
+                failed = result.is_err();
+                Some(result)
+            })))
+        }
+        Format::Csv => {
+            let mut reader = csv::Reader::from_reader(file);
+            if reader.headers().map_err(err)?.iter().ne(HEADER) {
+                return Err("CSV header must be path,fields".into());
+            }
+            Ok(Box::new(reader.into_records().map(|row| {
+                let row = row.map_err(err)?;
+                let path = row.get(0).ok_or("CSV row needs path and fields")?;
+                Record::from_columns(path, row.get(1).ok_or("CSV row needs path and fields")?)
+            })))
+        }
+        Format::Parquet => {
+            let reader = SerializedFileReader::new(file).map_err(err)?;
+            let expected = parse_message_type(PARQUET_SCHEMA).map_err(err)?;
+            if reader.metadata().file_metadata().schema().get_fields() != expected.get_fields() {
+                return Err("Parquet must have required UTF-8 columns path and fields, in that order".into());
+            }
+            let rows = RowIter::from_file_into(Box::new(reader));
+            Ok(Box::new(rows.map(|row| {
+                let row = row.map_err(err)?;
+                let cols = row.into_columns();
+                match cols.as_slice() {
+                    [(_, Field::Str(path)), (_, Field::Str(fields))] => Record::from_columns(path, fields),
+                    _ => Err("invalid Parquet bulk row".into()),
+                }
+            })))
+        }
+        Format::ImsUnload => Err("ims-unload format requires a DBD (use read_ims_file)".into()),
+    }
+}
+
+/// Encode one independently readable part, including a header/footer when required.
+pub fn write(format: Format, file: &mut File, records: &[Record]) -> Result<(), String> {
+    write_with(format, file, records, None)
+}
+
+/// Encode one independently readable part; `ims` is required when `format == Format::ImsUnload`.
+pub fn write_with(format: Format, file: &mut File, records: &[Record], ims: Option<(&Dbd, Runtime)>) -> Result<(), String> {
+    match format {
+        Format::Ndjson => {
+            let mut writer = std::io::BufWriter::new(file);
+            for record in records {
+                serde_json::to_writer(&mut writer, record).map_err(err)?;
+                writer.write_all(b"\n").map_err(err)?;
+            }
+            writer.flush().map_err(err)?;
+        }
+        Format::Csv => {
+            let mut writer = csv::Writer::from_writer(file);
+            writer.write_record(HEADER).map_err(err)?;
+            for record in records {
+                let fields = serde_json::to_string(&record.fields).map_err(err)?;
+                writer.write_record([&record.path, &fields]).map_err(err)?;
+            }
+            writer.flush().map_err(err)?;
+        }
+        Format::Parquet => {
+            let schema = Arc::new(parse_message_type(PARQUET_SCHEMA).map_err(err)?);
+            let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default())).build();
+            let mut writer = SerializedFileWriter::new(file, schema, Arc::new(props)).map_err(err)?;
+            if !records.is_empty() {
+                let mut group = writer.next_row_group().map_err(err)?;
+                let paths: Vec<_> = records.iter().map(|r| ByteArray::from(r.path.as_bytes())).collect();
+                let fields = records.iter().map(|r| serde_json::to_vec(&r.fields).map(ByteArray::from)).collect::<Result<Vec<_>, _>>().map_err(err)?;
+                for values in [&paths, &fields] {
+                    let mut column = group.next_column().map_err(err)?.ok_or("missing Parquet column")?;
+                    column.typed::<ByteArrayType>().write_batch(values, None, None).map_err(err)?;
+                    column.close().map_err(err)?;
+                }
+                group.close().map_err(err)?;
+            }
+            writer.close().map_err(err)?;
+        }
+        Format::ImsUnload => {
+            let (dbd, rt) = ims.ok_or("ims-unload format requires a DBD")?;
+            let mut writer = UnloadWriter::new(dbd, rt, file)?;
+            for record in records {
+                writer.write_record(&record.path, &record.fields, false)?;
+            }
+            writer.finish()?;
+        }
+    }
+    Ok(())
+}
+
+/// Stream records from one `ims-unload` (`HDBUNL01`/`HDBUNL02`) file, threading twin
+/// counters across multi-part files.
+pub fn read_ims_file(
+    dbd: &Dbd,
+    rt: Runtime,
+    path: &Path,
+    twins: TwinState,
+    mut on_record: impl FnMut(Record) -> Result<(), String>,
+) -> Result<TwinState, String> {
+    let file = BufReader::new(File::open(path).map_err(err)?);
+    let mut reader = UnloadReader::with_twin_state(dbd, rt, file, twins)?;
+    while let Some((rec_path, fields)) = reader.next_record()? {
+        on_record(Record { path: rec_path, fields })?;
+    }
+    Ok(reader.into_twin_state())
+}
+
+pub fn read_path(format: Format, path: &Path) -> Result<Box<dyn Iterator<Item = Result<Record, String>>>, String> {
+    read(format, File::open(path).map_err(err)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round_trip_typed_fields_in_each_format() {
+        let rows: Vec<Record> = serde_json::from_value(json!([
+            {"path":"Account/a%2Fb", "fields":{"text":"comma, newline\n and \"quotes\"", "bool":true, "int":-7, "big":"9007199254740993", "decimal":"1.23", "missing":null}},
+            {"path":"Account/second/Child/1", "fields":{}},
+            {"path":"Database/Root/key", "fields":{"unicode":"𐐷", "array":[1,2], "mask":"***"}}
+        ])).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        for format in [Format::Ndjson, Format::Csv, Format::Parquet] {
+            let path = temp.path().join(format.extension());
+            for records in [rows.as_slice(), &[]] {
+                write(format, &mut File::create(&path).unwrap(), records).unwrap();
+                if format == Format::Parquet {
+                    let bytes = std::fs::read(&path).unwrap();
+                    assert_eq!(&bytes[..4], b"PAR1");
+                    assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+                }
+                assert_eq!(read_path(format, &path).unwrap().collect::<Result<Vec<_>, _>>().unwrap(), records);
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_ims_unload_hierarchy_with_twins() {
+        let dbd = Dbd::parse(
+            "         DBD   NAME=PARTDB,ACCESS=(HIDAM,VSAM)
+         SEGM  NAME=PART,PARENT=0,BYTES=24
+         FIELD NAME=(PARTNO,SEQ,U),BYTES=8,START=1,TYPE=C
+         FIELD NAME=DESC,BYTES=12,START=9,TYPE=C
+         FIELD NAME=PRICE,BYTES=4,START=21,TYPE=P
+         SEGM  NAME=NOTE,PARENT=PART,BYTES=10
+         FIELD NAME=TEXT,BYTES=10,START=1,TYPE=C
+         DBDGEN
+         FINISH
+         END
+",
+        )
+        .unwrap();
+        let rows: Vec<Record> = serde_json::from_value(json!([
+            {"path":"PARTDB/PART/P001", "fields":{"PARTNO":"P001","DESC":"WIDGET","PRICE":"1250"}},
+            {"path":"PARTDB/PART/P001/NOTE/~01", "fields":{"TEXT":"FIRST"}},
+            {"path":"PARTDB/PART/P001/NOTE/~02", "fields":{"TEXT":"SECOND"}}
+        ]))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("part-000000.unl");
+        write_with(Format::ImsUnload, &mut File::create(&path).unwrap(), &rows, Some((&dbd, Runtime::EBCDIC))).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"HDBUNL01");
+        let mut got = vec![];
+        read_ims_file(&dbd, Runtime::EBCDIC, &path, TwinState::new(), |r| {
+            got.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, rows);
+    }
+
+    #[test]
+    fn malformed_records_are_errors_not_empty_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("input");
+        for (format, bytes) in
+            [(Format::Ndjson, &b"{\"path\":\"A/1\",\"fields\":42}\n"[..]), (Format::Csv, &b"path,fields\nA/1,42\n"[..]), (Format::Parquet, &b"PAR1"[..])]
+        {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_path(format, &path).and_then(|it| it.collect::<Result<Vec<_>, _>>()).is_err());
+        }
+    }
+}

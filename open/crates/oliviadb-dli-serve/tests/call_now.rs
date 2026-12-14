@@ -162,21 +162,45 @@ fn calls_that_may_block_are_never_run_inline() {
     let e = engine();
     let mut a = sched(&e, Batch::default());
     let before = snapshot(&e);
-    // Writes, and every call of the I/O PCB (sync points, CHKP, INIT ...).
-    for f in [&b"ISRT"[..], b"REPL", b"DLET"] {
-        let mut x = vec![b"K00900000000".to_vec(), b"CTR      ".to_vec()];
-        assert!(e.call_now(&mut a, f, 1, None, &mut x).unwrap().is_none(), "{}", String::from_utf8_lossy(f));
-        assert!(!e.may_try(&a, f, 1));
-    }
+    // Every call of the I/O PCB (sync points, CHKP, INIT ...).
     for f in [&b"CHKP"[..], b"SYNC", b"GU  "] {
         let mut x = vec![vec![0u8; 16]];
         assert!(e.call_now(&mut a, f, 0, None, &mut x).unwrap().is_none());
     }
     assert_eq!(snapshot(&e), before);
-    // Nothing was inserted.
-    let mut x = vec![vec![0u8; 12], q(9)];
-    assert_eq!(call(&e, &mut a, b"GU  ", &mut x).status, Status::GE);
     e.commit(&mut a, true, None).unwrap();
+}
+
+/// ISRT, REPL and DLET change the program's unit of work in memory only (the log is written
+/// at its sync point): tried without waiting they give the answer `call` gives, and a
+/// sync point is never run so.
+#[test]
+fn a_write_tried_without_waiting_gets_the_answer_call_gives() {
+    let run = |inline: bool| {
+        let e = engine();
+        let mut a = sched(&e, Batch::default());
+        let mut out = vec![];
+        let steps: [(&[u8], Vec<Vec<u8>>); 3] =
+            [(b"ISRT", vec![b"K00900000000".to_vec(), b"CTR      ".to_vec()]), (b"GHU ", vec![vec![0u8; 12], q(9)]), (b"DLET", vec![b"K00900000000".to_vec()])];
+        for (f, mut x) in steps {
+            let c = if inline {
+                assert!(e.may_try(&a, f, 1));
+                e.call_now(&mut a, f, 1, None, &mut x).unwrap().expect("no wait")
+            } else {
+                e.call(&mut a, f, 1, None, &mut x, None).unwrap()
+            };
+            out.push((c.status, x[0].clone()));
+        }
+        let mut x = vec![vec![0u8; 12], q(9)];
+        out.push((call(&e, &mut a, b"GU  ", &mut x).status, vec![]));
+        e.commit(&mut a, true, None).unwrap();
+        out
+    };
+    let (alone, tried) = (run(false), run(true));
+    assert_eq!(tried, alone);
+    assert_eq!(alone[0].0, Status::OK);
+    assert_eq!(alone[2].0, Status::OK);
+    assert_eq!(alone[3].0, Status::GE, "the delete took the segment out again");
 }
 
 /// B holds a positional lock on K002 (GU), then asks for K001, which A updated: B waits

@@ -25,6 +25,9 @@ pub type Kvs = Vec<Kv>;
 /// (spec/path-keys.md, format 2, "Decisions", "Length").
 pub(crate) const MAX_KEY_PARTS: usize = 4096;
 pub(crate) const MAX_PATH_KEY: usize = 8192;
+/// The most bytes of a twin ordinal a new twin may get (an eighth of the path key bound, so the
+/// keys below the twin keep room; issue 126).
+pub(crate) const MAX_ORDINAL: usize = 1024;
 
 /// One resolved level of a node's path.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +131,21 @@ impl Src for Snap<'_> {
         it.seek(start).map_err(internal)?;
         let mut out = vec![];
         while it.valid() && end.is_none_or(|e| it.key() < e) {
+            out.push((it.key().to_vec(), it.value().to_vec()));
+            it.next().map_err(internal)?;
+        }
+        Ok(out)
+    }
+}
+
+impl Snap<'_> {
+    /// At most `n` entries of `[start, end)`.
+    pub(crate) fn scan_n(&mut self, start: &[u8], end: Option<&[u8]>, n: usize) -> Result<Kvs, Problem> {
+        let mut it = self.txn.iter(self.db);
+        it.set_upper_bound(end.map(<[u8]>::to_vec));
+        it.seek(start).map_err(internal)?;
+        let mut out = vec![];
+        while out.len() < n && it.valid() && end.is_none_or(|e| it.key() < e) {
             out.push((it.key().to_vec(), it.value().to_vec()));
             it.next().map_err(internal)?;
         }
@@ -386,18 +404,30 @@ impl Agg {
     }
 
     /// The path as access profiles check it: `Agg/Root=<key>/Type=<key>[/Type]`.
+    /// A key is written as `seg_text` writes it, already percent-encoded: encoding it again
+    /// would print `**` as `%252A%252A` in a refusal (issue 130).
     pub(crate) fn guard_path(&self, steps: &[PStep], list: Option<usize>) -> String {
         let mut s = self.name.clone();
         for st in steps {
             let ty = &self.types[st.ty];
             let k = match &st.key {
                 None => "*".to_string(),
-                Some(k) => pct_encode(&self.seg_text(&Step { ty: st.ty, key: k.clone(), ord: None })),
+                Some(k) => self.seg_text(&Step { ty: st.ty, key: k.clone(), ord: None }),
             };
             s.push_str(&format!("/{}={}", pct_encode(&ty.name), if k.is_empty() { "_".into() } else { k }));
         }
         if let Some(t) = list {
             s.push_str(&format!("/{}", pct_encode(&self.types[t].name)));
+        }
+        s
+    }
+
+    /// The path a profile's grants are checked against, of a stored node (its steps).
+    pub(crate) fn guard_path_of(&self, steps: &[Step]) -> String {
+        let mut s = self.name.clone();
+        for st in steps {
+            let k = self.seg_text(&Step { ty: st.ty, key: st.key.clone(), ord: None });
+            s.push_str(&format!("/{}={}", pct_encode(&self.types[st.ty].name), if k.is_empty() { "_".into() } else { k }));
         }
         s
     }

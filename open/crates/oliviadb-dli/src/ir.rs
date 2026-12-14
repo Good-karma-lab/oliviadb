@@ -134,6 +134,8 @@ fn node(d: &Dbd, si: usize, other: SegPath) -> NodeType {
             number: i as u32 + 1,
             name: f.name.clone(),
             ty: field_type(f.ftype, f.len),
+            optional: false,
+            backfill: None,
             pii: None,
             label: None,
             description: None,
@@ -333,12 +335,32 @@ pub fn to_dbd(a: &Aggregate, indexes: &[Index]) -> Result<Dbd, String> {
         recfm: gs(aim, "recfm"),
         msdb,
         psname: gs(aim, "psname"),
+        groups: vec![],
         source_hash: 0,
     };
     if a.root.ims.as_ref().is_some_and(|j| gb(j, "records")) {
         return Ok(d);
     }
-    fn walk(d: &mut Dbd, n: &NodeType, parent: Option<usize>) -> Result<(), String> {
+    fn walk(d: &mut Dbd, n: &NodeType, parent: Option<usize>, inherited: &str, names: &mut Vec<String>) -> Result<(), String> {
+        let gname = n.group.clone().unwrap_or_else(|| inherited.to_string());
+        let group = if gname.eq_ignore_ascii_case("primary") {
+            0
+        } else {
+            let key = gname.to_ascii_uppercase();
+            1 + match names.iter().position(|x| *x == key) {
+                Some(p) => p,
+                None => {
+                    if names.len() >= 9 {
+                        return Err(format!("{}: more than 9 secondary storage groups (an HDAM or HIDAM database has at most 10 data set groups)", n.name));
+                    }
+                    names.push(key);
+                    names.len() - 1
+                }
+            }
+        };
+        if parent.is_none() && group != 0 {
+            return Err(format!("{}: the root type is stored in the primary group", n.name));
+        }
         let im = need(n.ims.as_ref(), &n.name)?;
         let mut fields = vec![];
         let mut seq = None;
@@ -400,14 +422,19 @@ pub fn to_dbd(a: &Aggregate, indexes: &[Index]) -> Result<Dbd, String> {
             sequential: gb(im, "sequential"),
             ssptr: gi(im, "ssptr").unwrap_or(0) as u8,
             comprtn: gs(im, "comprtn"),
+            group,
             exits: get(im, "exits").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         });
         for c in &n.children {
-            walk(d, c, Some(me))?;
+            walk(d, c, Some(me), &gname, names)?;
         }
         Ok(())
     }
-    walk(&mut d, &a.root, None)?;
+    let mut names = vec![];
+    walk(&mut d, &a.root, None, "primary", &mut names)?;
+    if !names.is_empty() {
+        d.groups = std::iter::once("PRIMARY".to_string()).chain(names).collect();
+    }
     for ix in indexes {
         let Some(im) = ix.ims.as_ref() else { continue };
         if gs(im, "dbd").as_deref() != Some(&a.name) {

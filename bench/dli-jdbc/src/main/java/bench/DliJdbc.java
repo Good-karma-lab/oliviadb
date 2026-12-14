@@ -36,6 +36,8 @@ import java.util.zip.CRC32;
 
 public final class DliJdbc {
     static final int ACCTS = 2, TXNS = 10;
+    static final boolean GROUPS = "1".equals(System.getenv("BENCH_CALL_GROUPS"));
+    static final int LOAD_GROUP = 2048;
     static final int[] LEN = {0, 200, 120, 80};
     static final String[] SEG = {"", "CUSTOMER", "ACCOUNT", "TXN"};
 
@@ -94,6 +96,63 @@ public final class DliJdbc {
         }
         public void sync() { prog.sync(); }
         public void close() { prog.close(); if (own != null) own.close(); }
+
+        /** REPL and the sync point in one request (C ABI 18): the status of the REPL. */
+        String replaceSync(byte[] io, Ctx c) {
+            String[] status = Groups.callSync(pcb, new String[]{"REPL"}, new byte[][][]{{io}});
+            c.groups++;
+            return status[0];
+        }
+
+        String replaceThenHold(byte[] io, byte[] nextIo, Ctx c) {
+            String[] status = Groups.call(pcb, new String[]{"REPL", "GHN"}, new byte[][][]{{io}, {nextIo, Groups.ACCOUNT}});
+            c.groups++;
+            check(c.rec(status[0], io));
+            return status[1];
+        }
+    }
+
+    /** Optional ABI 17 Java binding; the ordinary comparison still builds with the released jar. */
+    static final class Groups {
+        static final byte[] ACCOUNT = "ACCOUNT  ".getBytes(StandardCharsets.US_ASCII);
+        static final java.lang.reflect.Method METHOD = method();
+        static java.lang.reflect.Method method() {
+            try {
+                return Pcb.class.getMethod("callGroup", String[].class, byte[][][].class, int[].class, byte[][].class);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("BENCH_CALL_GROUPS needs the ABI 17 Java binding on BENCH_DLI_CLASSPATH", e);
+            }
+        }
+        static final java.lang.reflect.Method SYNC = syncMethod();
+        static java.lang.reflect.Method syncMethod() {
+            try {
+                return Pcb.class.getMethod("callGroupSync", String[].class, byte[][][].class, int[].class, byte[][].class, int[].class);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("BENCH_CALL_GROUPS needs the ABI 18 Java binding (callGroupSync) on BENCH_DLI_CLASSPATH", e);
+            }
+        }
+        static String[] call(Pcb pcb, String[] funcs, byte[][][] args) { return run(pcb, funcs, args, false); }
+        /** The group closed by a commit point; every member must have returned blank and the commit point been made. */
+        static String[] callSync(Pcb pcb, String[] funcs, byte[][][] args) { return run(pcb, funcs, args, true); }
+        static String[] run(Pcb pcb, String[] funcs, byte[][][] args, boolean sync) {
+            var rc = new int[funcs.length];
+            var masks = new byte[funcs.length][pcb.mask().length];
+            var done = new int[1];
+            final int n;
+            try {
+                n = sync ? (int) SYNC.invoke(pcb, funcs, args, rc, masks, done) : (int) METHOD.invoke(pcb, funcs, args, rc, masks);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("call group", e);
+            }
+            if (sync && rc[n - 1] == 0 && done[0] != 1) throw new IllegalStateException("call group: blank but not committed");
+            var result = new String[n];
+            for (int i = 0; i < n; i++) {
+                if (rc[i] < 0) throw new IllegalStateException("group member " + i + ": return code " + rc[i]);
+                String st = rc[i] == 0 ? "  " : "" + (char) (rc[i] >> 8) + (char) (rc[i] & 255);
+                result[i] = st + new String(masks[i], 20, 8, StandardCharsets.US_ASCII).trim();
+            }
+            return result;
+        }
     }
 
     /**
@@ -265,7 +324,7 @@ public final class DliJdbc {
 
     static final class Ctx {
         final long customers; final int prog, progs; final SplittableRandom rng; final CRC32 crc = new CRC32();
-        long calls;
+        long calls, groups;
         Ctx(long customers, int prog, int progs, long seed) { this.customers = customers; this.prog = prog; this.progs = progs; rng = new SplittableRandom(seed); }
         long customer() { return prog + (long) progs * rng.nextLong(customers / progs); }
         static final boolean TRACE = System.getenv("BENCH_TRACE") != null;
@@ -305,11 +364,21 @@ public final class DliJdbc {
         c.rec(d.call("REPL", io), io);
     }
 
+    /** GHU, then REPL and the sync point in one request (ABI 18): two round trips, not three. */
+    static void updateSync(Olivia d, Ctx c, long i, int j) {
+        byte[] io = new byte[200];
+        c.rec(d.call("GHU", io, ssa("CUSTOMER", "CUSTNO", cust(i)), ssa("ACCOUNT", "ACCTNO", acct(i, j))), io);
+        long bal = Long.parseLong(new String(io, 12, 15, StandardCharsets.US_ASCII)) + 1;
+        System.arraycopy(String.format("%015d", bal).getBytes(StandardCharsets.US_ASCII), 0, io, 12, 15);
+        check(c.rec(d.replaceSync(io, c), io));
+    }
+
     /** The online mix: 60 % GU of a customer, 20 % the customer's dossier, 20 % an account update with its sync point. */
     static void mix(Dli d, Ctx c, long n) {
         int r = c.rng.nextInt(100);
         if (r < 60) gu(d, c, n);
         else if (r < 80) dossier(d, c, n);
+        else if (GROUPS && d instanceof Olivia o) updateSync(o, c, c.customer(), c.rng.nextInt(ACCTS));
         else { update(d, c, c.customer(), c.rng.nextInt(ACCTS)); d.sync(); }
     }
 
@@ -380,18 +449,30 @@ public final class DliJdbc {
                         }
                     } else if (w.name.equals("batch-update")) {
                         // One program: GHN through every account, REPL each, a sync point every 1 000.
-                        byte[] io = new byte[200];
+                        boolean group = GROUPS && target.equals("olivia-server");
+                        byte[] io = new byte[200], nextIo = new byte[200];
+                        String next = null;
                         long n = 0;
                         while (true) {
                             long t0 = System.nanoTime();
-                            String st = c.rec(d.call("GHN", io, "ACCOUNT  "), io);
+                            String st = c.rec(next == null ? d.call("GHN", io, "ACCOUNT  ") : next, io);
+                            next = null;
                             if (st.equals("GB")) break;
+                            check(st);
                             long bal = Long.parseLong(new String(io, 12, 15, StandardCharsets.US_ASCII)) + 1;
                             System.arraycopy(String.format("%015d", bal).getBytes(StandardCharsets.US_ASCII), 0, io, 12, 15);
-                            c.rec(d.call("REPL", io), io);
+                            if (group && (n + 1) % 1000 != 0) {
+                                next = ((Olivia) d).replaceThenHold(io, nextIo, c);
+                                byte[] old = io; io = nextIo; nextIo = old;
+                            } else if (group) {
+                                // The REPL before a sync point and the sync point, one request (ABI 18).
+                                check(c.rec(((Olivia) d).replaceSync(io, c), io));
+                            } else {
+                                check(c.rec(d.call("REPL", io), io));
+                            }
                             if (++n % 1000 == 0) {
                                 // A sync point resets the position: GU back to this account, then on.
-                                d.sync();
+                                if (!group) d.sync();
                                 String ak = new String(io, 0, 12, StandardCharsets.US_ASCII);
                                 long an = Long.parseLong(ak.substring(1));
                                 c.rec(d.call("GU", io, ssa("CUSTOMER", "CUSTNO", cust(an / ACCTS)), ssa("ACCOUNT", "ACCTNO", ak)), io);
@@ -425,11 +506,11 @@ public final class DliJdbc {
         if (cpu != null) { cpu.stop = true; cpu.join(); }
         for (Thread t : th) t.join();
         if (err[0] != null) throw new RuntimeException(target + " " + w.name, err[0]);
-        long ops = 0, calls = 0;
+        long ops = 0, calls = 0, groups = 0;
         List<Long> all = new ArrayList<>();
         StringBuilder crc = new StringBuilder();
         for (int p = 0; p < progs; p++) {
-            ops += lat[p].length; calls += ctx[p].calls;
+            ops += lat[p].length; calls += ctx[p].calls; groups += ctx[p].groups;
             for (long x : lat[p]) all.add(x);
             crc.append(p == 0 ? "" : ",").append(Long.toHexString(ctx[p].crc.getValue()));
         }
@@ -438,25 +519,53 @@ public final class DliJdbc {
         double serverCpuUs = cpu == null ? Double.NaN : cpu.avg() / 100.0 * secs * 1e6 / ops;
         double clientCpuUs = (cpu1 - cpu0) / 1e3 / ops;
         System.out.printf(Locale.ROOT,
-            "{\"round\":\"%s\",\"target\":\"%s\",\"workload\":\"%s\",\"programs\":%d,\"ops\":%d,\"calls\":%d,\"secs\":%.3f,\"ops_per_s\":%.1f,"
+            "{\"round\":\"%s\",\"target\":\"%s\",\"workload\":\"%s\",\"programs\":%d,\"ops\":%d,\"calls\":%d,\"call_groups\":%d,\"secs\":%.3f,\"ops_per_s\":%.1f,"
             + "\"p50_us\":%.1f,\"p99_us\":%.1f,\"p999_us\":%.1f,\"server_cpu_us_per_op\":%s,\"process_cpu_us_per_op\":%.1f,\"crc\":\"%s\"}%n",
-            round, target, w.name, progs, ops, calls, secs, ops / secs, q[0], q[1], q[2],
+            round, target, w.name, progs, ops, calls, groups, secs, ops / secs, q[0], q[1], q[2],
             Double.isNaN(serverCpuUs) ? "null" : String.format(Locale.ROOT, "%.1f", serverCpuUs), clientCpuUs, crc);
     }
 
-    static void loadOlivia(OliviaDbSystem sys, long customers) {
+    static final class Loader {
+        final Pcb pcb;
+        final boolean grouped;
+        final List<byte[][]> pending = new ArrayList<>();
+        long requests;
+        Loader(Pcb pcb, boolean grouped) { this.pcb = pcb; this.grouped = grouped; }
+        void insert(byte[] io, String... ssas) {
+            if (!grouped) { check(pcb.call("ISRT", io, ssas).code()); requests++; return; }
+            var args = new byte[ssas.length + 1][];
+            args[0] = io;
+            for (int j = 0; j < ssas.length; j++) args[j + 1] = ssas[j].getBytes(StandardCharsets.US_ASCII);
+            pending.add(args);
+            if (pending.size() == LOAD_GROUP) flush();
+        }
+        void flush() {
+            if (pending.isEmpty()) return;
+            String[] funcs = new String[pending.size()];
+            Arrays.fill(funcs, "ISRT");
+            String[] status = Groups.call(pcb, funcs, pending.toArray(byte[][][]::new));
+            for (String st : status) check(st.substring(0, 2));
+            if (status.length != funcs.length) throw new IllegalStateException("incomplete load group");
+            requests++;
+            pending.clear();
+        }
+    }
+
+    static long loadOlivia(OliviaDbSystem sys, long customers, boolean grouped) {
         try (DliProgram prog = sys.schedule("BANKPSB", Runtime.ASCII_LE)) {
-            Pcb pcb = prog.pcb(1);
+            var loader = new Loader(prog.pcb(1), grouped);
             for (long i = 0; i < customers; i++) {
                 String cs = ssa("CUSTOMER", "CUSTNO", cust(i));
-                check(pcb.call("ISRT", custData(i), "CUSTOMER ").code());
+                loader.insert(custData(i), "CUSTOMER ");
                 for (int j = 0; j < ACCTS; j++) {
-                    check(pcb.call("ISRT", acctData(i, j), cs, "ACCOUNT  ").code());
+                    loader.insert(acctData(i, j), cs, "ACCOUNT  ");
                     String as = ssa("ACCOUNT", "ACCTNO", acct(i, j));
-                    for (int k = 0; k < TXNS; k++) check(pcb.call("ISRT", txnData(i, j, k), cs, as, "TXN      ").code());
+                    for (int k = 0; k < TXNS; k++) loader.insert(txnData(i, j, k), cs, as, "TXN      ");
                 }
-                if (i % 500 == 499) prog.sync();
+                if (i % 500 == 499) { loader.flush(); prog.sync(); }
             }
+            loader.flush();
+            return loader.requests;
         }
     }
 
@@ -498,7 +607,7 @@ public final class DliJdbc {
         d.sync();
     }
 
-    // usage: DliJdbc TARGET ROUND [--load] (env: BENCH_CUSTOMERS, BENCH_PROGRAMS, BENCH_PG_URL, BENCH_STORE, BENCH_LIB)
+    // usage: DliJdbc TARGET ROUND [--load] (env: BENCH_CUSTOMERS, BENCH_PROGRAMS, BENCH_WORKLOADS, BENCH_PG_URL, BENCH_STORE, BENCH_LIB)
     public static void main(String[] a) throws Exception {
         String target = a[0], round = a[1];
         boolean load = a.length > 2 && a[2].equals("--load");
@@ -524,8 +633,11 @@ public final class DliJdbc {
             // olivia-server: the binding's client mode (OLIVIADB_DLI_SERVER and its key and CA in the environment).
             OliviaDbSystem sys = OliviaDbSystem.open(Path.of(System.getenv().getOrDefault("BENCH_STORE", "store")));
             sys.loadLibrary(Path.of(System.getenv().getOrDefault("BENCH_LIB", "lib")));
-            if (load) { long t = System.nanoTime(); loadOlivia(sys, customers); System.err.printf("%s load %.1f s%n", target, (System.nanoTime() - t) / 1e9); }
             boolean server = target.equals("olivia-server");
+            if (load) {
+                long t = System.nanoTime(), requests = loadOlivia(sys, customers, server && GROUPS);
+                System.err.printf(Locale.ROOT, "%s load %.3f s; %,d insert requests%n", target, (System.nanoTime() - t) / 1e9, requests);
+            }
             Path lib = Path.of(System.getenv().getOrDefault("BENCH_LIB", "lib"));
             // In process the programs share the one system that holds the store; through the
             // server each program connects on its own, as separate batch jobs or regions do.
@@ -534,12 +646,15 @@ public final class DliJdbc {
                 s.loadLibrary(lib);
                 return new Olivia(s, true);
             } : () -> new Olivia(sys);
-            container = target.equals("olivia-server") ? "oliviadb-dlijdbc-db" : null; owner = sys;
+            // BENCH_NO_DOCKER: the server runs on the host (no container to sample)
+            container = target.equals("olivia-server") && System.getenv("BENCH_NO_DOCKER") == null ? "oliviadb-dlijdbc-db" : null; owner = sys;
         }
         try (Dli d = f.open()) { warm(d); }
         for (int n : progs) {
             for (Workload w : ws) {
                 if (w.name.equals("batch-update") && n != 1) continue;
+                String only = System.getenv("BENCH_WORKLOADS");   // a subset, for profiling: "gu batch-update"
+                if (only != null && !Arrays.asList(only.split(" ")).contains(w.name)) continue;
                 run(target, container, f, customers, n, w, round);
             }
         }

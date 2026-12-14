@@ -76,6 +76,9 @@ async fn a_rotation_with_an_overlap_and_the_audit_log_naming_the_key() {
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(lines.iter().any(|l| l["key"] == json!("2026-q4") && l["status"] == json!(200)), "{text}");
+    // A refused request names the expired key by its id (who still uses the old key), and
+    // every line says its protocol.
+    assert!(lines.iter().any(|l| l["key"] == json!("2026-q3") && l["status"] == json!(401) && l["protocol"] == json!("http")), "{text}");
     assert!(!text.contains("new-key") && !text.contains("old-key"), "keys never reach the log: {text}");
     // One id, two keys; an expiry that is not a timestamp.
     let e = config(&d, json!([who("k", "a", None), who("k", "b", None)])).err().unwrap();

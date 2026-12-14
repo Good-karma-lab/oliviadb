@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# A dry run of the release's macOS signing and notarisation (OliviaDB/oliviadb#139), started by
+# hand: builds the x86_64 binaries, signs and notarises them with tools/macos/sign-notarize.sh,
+# and uploads nothing anywhere (no release, no tag).
+name: macos-sign
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-dli-lib
+      - name: Sign and notarise
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          test -n "$MACOS_CERT_P12" || { echo "secrets missing"; exit 1; }
+          mkdir -p dist/t && cp target/release/oliviadb target/release/oliviadb-server target/release/liboliviadb_dli.dylib dist/t/
+          sh tools/macos/sign-notarize.sh dist/t

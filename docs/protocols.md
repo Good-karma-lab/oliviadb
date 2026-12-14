@@ -80,7 +80,7 @@ Mem0 platform API, for agent frameworks already written against it; new agents u
 | Transactions | as `POST /v1/txn`: the records the profile's `txn scope` admits | `aggregate_txn` within the profile's `txn scope`; one transaction per call | sync points (CHKP, end of program) | sync points, program isolation | read only; with writes on, a statement or `BEGIN` ... `COMMIT` as one unit of work | `POST /v1/txn`, the records the profile's `txn scope` admits | `MULTI`/`EXEC`, `WATCH` |
 | Streaming | change stream (binary), row results over several frames | watch resources and stdio subscriptions; HTTP watch events via SSE, no MCP change stream | – | – | – | change stream (batches, SSE) | – |
 | Typing | the schema's types in descriptors | JSON | the segment layouts | the segment layouts | SQL column types | JSON per the schema; typed clients generated | strings |
-| Latency | lowest over the network: no per-request connection, no JSON on reads ([against PostgreSQL](performance.md)) | one HTTP exchange | a function call | one round trip per call | as PostgreSQL clients | one HTTP exchange per call; JSON encoding on both sides | one round trip |
+| Latency | no per-request connection, no JSON on reads; the highest throughput of the network protocols on a get and a page ([evidence](performance.md#every-protocol-of-one-server)) | one HTTP exchange | a function call | one round trip per call | as PostgreSQL clients | one HTTP exchange per call; JSON encoding on both sides | one round trip |
 | Port (default) | 7655 | 8443 (`/mcp`) | – | 7655 or a Unix socket | 5432 | 8443 (image) | configured (`resp_listen`) |
 
 ## Native layouts and operator routes
@@ -100,6 +100,7 @@ with the same problem document as HTTP.
 | `0x0D ADMIN_STATS` | empty | `GET /v1/admin/stats` | `admin` |
 | `0x0E ADMIN_CHECK` | empty | `GET /v1/admin/check` | `admin` |
 | `0x0F MEMORY_INDEX_PURGE` | empty | `POST /v1/admin/memory/index/purge` | `admin` |
+| `0x11 SWARM` | `claim`, `heartbeat` or `release` | `POST /v1/swarm/{action}` (task claims, [agent memory](agent-memory.md#task-claims)) | `memory` |
 
 The operator routes use the same audit log and authorization as HTTP. Layout
 administration is read-only. Aggregate erasure and index purge run immediately, as on
@@ -112,8 +113,9 @@ or read it over HTTP.
 ## What to use
 
 * **A service in Rust, Java, TypeScript (Node.js) or Python**: the native protocol through the
-  official client and its typed code, the recommended default. It is the fastest way to read
-  whole aggregates, and the clients decode rows lazily.
+  official client and its typed code, the recommended default. In the [measurements](performance.md)
+  it read whole aggregates at 3.2 times HTTP's rate and 1.78 times PostgreSQL's, and the
+  clients decode rows lazily.
 * **AI agents**: MCP, under an agent profile with masks and row rules; agent memory and agent
   state go through it. Give an agent a narrow profile for any writes through
   `aggregate_txn`.

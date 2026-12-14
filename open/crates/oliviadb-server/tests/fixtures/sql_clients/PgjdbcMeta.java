@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Run by tests/sql_native.rs with `java -cp postgresql.jar PgjdbcMeta.java URL USER PASSWORD`:
+// the DatabaseMetaData calls a BI tool makes on connect, printed one row per line, columns
+// joined with `|` (JDBC API: java.sql.DatabaseMetaData getSchemas, getTables, getColumns,
+// getPrimaryKeys, getIndexInfo, getImportedKeys).
+import java.sql.*;
+
+public class PgjdbcMeta {
+    static void dump(String name, ResultSet r) throws SQLException {
+        ResultSetMetaData m = r.getMetaData();
+        int n = m.getColumnCount();
+        System.out.println("== " + name);
+        while (r.next()) {
+            StringBuilder s = new StringBuilder();
+            for (int i = 1; i <= n; i++) s.append(r.getString(i)).append(i < n ? "|" : "");
+            System.out.println(s);
+        }
+    }
+
+    public static void main(String[] a) throws Exception {
+        try (Connection c = DriverManager.getConnection(a[0], a[1], a[2])) {
+            DatabaseMetaData md = c.getMetaData();
+            dump("schemas", md.getSchemas());
+            dump("indexes", md.getIndexInfo(null, "customer", "account", false, false));
+            dump("unique indexes", md.getIndexInfo(null, "customer", "account", true, false));
+            dump("primary keys", md.getPrimaryKeys(null, "customer", "account"));
+            dump("imported keys", md.getImportedKeys(null, "customer", "account"));
+        }
+    }
+}

@@ -34,6 +34,9 @@ fn allowed_changes_and_codes_of_new_types() {
     assert!(e.warning && e.change.contains("inserts that do not give it are refused"), "{}", p.to_text());
     assert!(p.to_text().contains("warn    field Customer.email: added"), "{}", p.to_text());
     assert!(has(&p, "field Customer.kind", false), "enum widened: {}", p.to_text());
+    // Issue 85: the older code refuses a node holding the new member, and the plan says so.
+    let k = p.changes.iter().find(|c| c.what == "field Customer.kind" && c.warning).expect("a warning for the new member");
+    assert!(k.change.contains("new member public") && k.change.contains("SchemaMismatch"), "{}", p.to_text());
     assert!(has(&p, "index txn_by_merchant", false));
     assert_eq!(p.build, ["cust_by_branch"]);
     // Deployed codes: Customer 0x100, Account 0x200, Txn 0x300, Card 0x400, Note 0x500
@@ -129,6 +132,31 @@ fn profile_check_needs_a_cheap_plan_or_a_declared_scan() {
     assert_eq!(r.iter().filter(|p| p.fails).count(), 3, "{}", check::to_text(&r));
 }
 
+/// A primary-key page of non-leaf roots must seek past each subtree unless a listing
+/// index is present. A listing index recommendation is advisory, not a failed profile.
+#[test]
+fn issue_174_profile_check_suggests_listing_index_for_subtrees() {
+    let src = r#"schema ledger version 1
+aggregate Account {
+  key id: string(12)
+  1 label: string(20)
+  child Entry [seq: int64] unique { 1 amount: decimal(18,2) }
+}
+profile ledger for service "teller" {
+  list Account limit 100
+  list Account/{id}/Entry limit 100
+}
+"#;
+    for (schema, suggest) in [(src.to_string(), true), (src.replace("1 label:", "listing index\n  1 label:"), false)] {
+        let sc = load(&schema).unwrap_or_else(|e| panic!("{}", oliviadb_schema::report("ledger", &e)));
+        let plans = check::check(&sc, None);
+        assert_eq!(plans.len(), 2);
+        assert!(!plans[0].fails && !plans[1].fails);
+        assert_eq!(plans[0].warn.as_deref().is_some_and(|warning| warning.contains("listing index")), suggest);
+        assert!(plans[1].warn.is_none(), "a leaf listing has no subtree to skip");
+    }
+}
+
 /// Issues 16 and 27: a subtree grant over a child type the profile also pages through is
 /// reported (a tree read above 1000 nodes is refused, docs/network-api.md), and a search
 /// grant names its ceiling. A subtree grant with no paged child says nothing.
@@ -146,4 +174,129 @@ fn profile_check_warns_of_unbounded_subtrees_and_names_the_search_ceiling() {
     let viewer = r.iter().find(|p| p.profile == "viewer").unwrap();
     assert!(viewer.warn.is_none(), "{t}");
     assert!(t.contains("-> BM25 scan (at most 100 000 nodes of the aggregate; 501 beyond)"), "{t}");
+}
+
+/// Issue 16 (reopened): a subtree grant plus an `insert` of a child type, with no list or range
+/// grant, still has a child type that can only grow.
+#[test]
+fn an_insert_grant_on_a_child_makes_the_subtree_unbounded() {
+    let src = "schema ledger version 1\naggregate Customer {\n  key id: string(12)\n  1 name: string(80)\n  child Note [n: int64] unique { 1 text: string(200) }\n}\n\
+        profile writer for service \"w\" {\n  get Customer/{id}/**\n  insert Customer/{id}/Note\n}\n\
+        profile reader for service \"r\" {\n  get Customer/{id}/**\n}\n";
+    let sc = load(src).unwrap_or_else(|e| panic!("{}", oliviadb_schema::report("ledger", &e)));
+    let r = check::check(&sc, None);
+    let t = check::to_text(&r);
+    let w = r.iter().find(|p| p.profile == "writer" && p.grant.starts_with("get ")).unwrap();
+    assert!(w.warn.as_deref().is_some_and(|x| x.starts_with("includes Note,")), "{t}");
+    assert!(r.iter().find(|p| p.profile == "reader").unwrap().warn.is_none(), "{t}");
+}
+
+/// Changes that drop data or weaken a guarantee are warnings, and a rule that only matters for
+/// later deletes is not a breaking type change (issue 128). The wording of each warning follows
+/// from the rule it names: history older than the window is collected (spec/schema.md 4.8),
+/// `pii` masks (schema-language, Data protection), `unique async` is not checked at commit
+/// (spec/schema.md 4.8, indexes), an `on delete` rule is applied when a node is deleted
+/// (spec/schema.md 3, `Ref`).
+#[test]
+fn plan_warns_about_changes_that_drop_data_or_weaken_a_guarantee() {
+    let base = |history: &str, pii: &str, rule: &str, index: &str, twins: &str| {
+        format!(
+            "schema s version 1
+aggregate Owner {{ key id: string(4)  1 n: string(8) }}
+aggregate X {{
+  key id: string(4)
+  history {history}
+  1 name: string(20) {pii}
+  2 owner: ref Owner on delete {rule}
+  child Item {twins} {{ 1 v: string(4) }}
+}}
+index by_name on X(name) {index}
+"
+        )
+    };
+    let old = load(&base("7y", "", "keep", "unique", "ordered")).unwrap();
+    let new = load(&base("1d", "pii", "cascade", "unique async", "ordered")).unwrap();
+    let mut new = new;
+    new.version = 2;
+    let p = plan::plan(&old, &new);
+    let t = p.to_text();
+    assert!(!p.breaking(), "{t}");
+    let warn = |what: &str, part: &str| p.changes.iter().any(|c| c.what == what && c.warning && !c.breaking && c.change.contains(part));
+    assert!(warn("aggregate X", "history older than 1d is dropped"), "{t}");
+    assert!(warn("field X.name", "see this field masked"), "{t}");
+    assert!(warn("index by_name", "uniqueness is no longer checked at commit"), "{t}");
+    assert!(warn("field X.owner", "on delete keep -> cascade"), "{t}");
+    // A longer history is no warning; a changed kind of twins is refused for its own reason.
+    let longer = load(&base("30y", "", "keep", "unique", "ordered")).unwrap();
+    let mut longer = longer;
+    longer.version = 2;
+    let p = plan::plan(&old, &longer);
+    assert!(p.changes.iter().all(|c| !c.warning), "{}", p.to_text());
+    let keyed = base("7y", "", "keep", "unique", "[k: string(2)] unique");
+    let mut keyed = load(&keyed).unwrap();
+    keyed.version = 2;
+    let p = plan::plan(&old, &keyed);
+    let t = p.to_text();
+    assert!(p.changes.iter().any(|c| c.breaking && c.change.contains("twins ordered -> unique")), "{t}");
+    assert!(!t.contains("key format"), "{t}");
+}
+
+// ---- optional fields (spec/schema.md 4.5) ----
+
+fn base(extra: &str) -> oliviadb_schema::ir::Schema {
+    base_v(1, extra)
+}
+
+fn base_v(v: u32, extra: &str) -> oliviadb_schema::ir::Schema {
+    load(&format!("schema o version {v}\naggregate A {{\n key id: string(4)\n 1 a: int8\n 2 nick: string(5){extra}\n}}")).unwrap()
+}
+
+#[test]
+fn a_required_field_may_become_optional() {
+    let p = plan::plan(&base(""), &base_v(2, " optional"));
+    assert!(!p.breaking(), "{}", p.to_text());
+    assert!(has(&p, "field A.nick", false), "{}", p.to_text());
+    assert!(p.changes.iter().any(|c| c.warning && c.change.contains("regenerate")), "{}", p.to_text());
+}
+
+#[test]
+fn an_optional_field_does_not_become_required() {
+    let p = plan::plan(&base(" optional"), &base_v(2, ""));
+    assert!(p.breaking(), "{}", p.to_text());
+    assert!(p.to_text().contains("optional -> required is refused") && p.to_text().contains("backfill"), "{}", p.to_text());
+    // With a backfill clause the change is accepted: readers show the value (spec/schema.md 9).
+    let p = plan::plan(&base(" optional"), &base_v(2, " backfill \"none\""));
+    assert!(!p.breaking() && p.to_text().contains("backfill"), "{}", p.to_text());
+    // A new field does not take one: it is for an optional field that becomes required.
+    let p = plan::plan(
+        &base(""),
+        &load("schema o version 2\naggregate A {\n key id: string(4)\n 1 a: int8\n 2 nick: string(5)\n 3 b: int8 backfill \"1\"\n}").unwrap(),
+    );
+    assert!(p.breaking() && p.to_text().contains("added with a backfill"), "{}", p.to_text());
+    // Text and ref values lie after the fixed area and take none.
+    assert!(load("schema o version 1\naggregate A { key id: string(4)\n 1 a: text backfill \"x\" }").is_err());
+    // A backfill that is no value of the type is a schema error; so is one on an optional field.
+    assert!(load("schema o version 1\naggregate A { key id: string(4)\n 1 a: int8 backfill \"x\" }").is_err());
+    assert!(load("schema o version 1\naggregate A { key id: string(4)\n 1 a: int8 optional backfill \"1\" }").is_err());
+}
+
+#[test]
+fn an_added_optional_field_is_allowed_without_a_warning() {
+    let old = base("");
+    let new = load("schema o version 2\naggregate A {\n key id: string(4)\n 1 a: int8\n 2 nick: string(5)\n 3 more: int32 optional\n}").unwrap();
+    let p = plan::plan(&old, &new);
+    assert!(!p.breaking() && has(&p, "field A.more", false), "{}", p.to_text());
+    assert!(!p.changes.iter().any(|c| c.warning), "{}", p.to_text());
+}
+
+#[test]
+fn optional_is_refused_where_the_field_must_have_a_value() {
+    for (src, what) in [
+        ("schema o version 1\naggregate A { key id: string(4)\n 1 k: enum { a = \"A\" } optional\n variant on k { a { 2 x: int8 } } }", "discriminator"),
+        ("schema o version 1\naggregate A { key id: string(4)\n 1 k: enum { a = \"A\" }\n variant on k { a { 2 x: int8 optional } } }", "variant case"),
+        ("schema o version 1\naggregate A { key id: string(4)\n 1 n: string(3) optional }\nindex i on A(n)", "index"),
+    ] {
+        let e = load(src).unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ");
+        assert!(e.contains("required") || e.contains("optional"), "{what}: {e}");
+    }
 }

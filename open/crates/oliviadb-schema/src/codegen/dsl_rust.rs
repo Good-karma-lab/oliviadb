@@ -71,6 +71,7 @@ const KEYWORDS: &[&str] = &[
     "new",
     "is_tree",
     "ordinal",
+    "node",
 ];
 
 fn id(s: &str) -> String {
@@ -241,6 +242,9 @@ impl W<'_> {
         let e = if by_ref { expr.to_string() } else { format!("&{expr}") };
         if f.required {
             self.line(&format!("                {m}.insert({}.into(), Val::to_json({e}));", q(&f.name)));
+        } else if f.optional {
+            // No value is written as null: an insert leaves the field absent, an update clears it.
+            self.line(&format!("                {m}.insert({}.into(), match {e} {{ Some(x) => Val::to_json(x), None => Value::Null }});", q(&f.name)));
         } else {
             self.line(&format!("                if let Some(x) = {e} {{ {m}.insert({}.into(), Val::to_json(x)); }}", q(&f.name)));
         }
@@ -272,6 +276,8 @@ impl W<'_> {
             self.line("    /// The twin's ordinal (`~` in paths).");
             self.line("    pub ordinal: Option<String>,");
         }
+        self.line("    /// The node's path as the server named it (`None` for a model a program built); see `node()`.");
+        self.line("    pub path: Option<Path>,");
         let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
         for f in &n.fields {
             if disc.contains(&f.name) {
@@ -304,6 +310,7 @@ impl W<'_> {
         if n.twin {
             self.line("            ordinal: r.ordinal(),");
         }
+        self.line("            path: r.path(),");
         for f in &n.fields {
             if disc.contains(&f.name) {
                 let t = self.enum_name(n, &f.name);
@@ -350,6 +357,11 @@ impl W<'_> {
         self.line("        m");
         self.line("    }");
         self.line("}");
+        self.line(&format!("impl {name} {{"));
+        self.line("    /// The typed path of this node, as the server named it: what `update`, `delete` and `get` take.");
+        self.line("    /// `None` for a model the program built (it was not read).");
+        self.line(&format!("    pub fn node(&self) -> Option<{name}Path> {{ self.path.clone().map({name}Path) }}"));
+        self.line("}");
         self.paths(i);
         self.patch_and_new(i, new_differs);
     }
@@ -378,10 +390,55 @@ impl W<'_> {
             self.line(&format!("impl CanUpdate for {name}Path {{ type Patch = {name}Patch; }}"));
         }
         if n.list {
-            self.line(&format!("impl CanList for {name}Coll {{}}"));
+            match n.list_limit {
+                Some(l) => self.line(&format!("impl CanList for {name}Coll {{ const LIMIT: Option<u32> = Some({}); }}", l.min(u32::MAX as u64))),
+                None => self.line(&format!("impl CanList for {name}Coll {{}}")),
+            }
+        }
+        if (n.get || n.list) && n.fields.iter().any(|f| !f.masked) {
+            let wn = format!("{name}Where");
+            self.line(&format!("/// Conditions on a `{}` node (the fields the profile shows): a transaction's `check`, a listing's `where_`.", n.tpath));
+            self.line("#[derive(Debug, Clone, Default, PartialEq)]");
+            self.line(&format!("pub struct {wn}(Where);"));
+            self.line(&format!("impl From<Where> for {wn} {{ fn from(w: Where) -> Self {{ {wn}(w) }} }}"));
+            self.line(&format!("impl From<{wn}> for Where {{ fn from(w: {wn}) -> Self {{ w.0 }} }}"));
+            self.line(&format!("impl {wn} {{"));
+            let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
+            for f in n.fields.iter().filter(|f| !f.masked && !disc.contains(&f.name)) {
+                let t = self.ty(&n, f);
+                self.line(&format!("    pub fn {0}(self, v: {t}) -> Self {{ {wn}(self.0.with({1}, Cmp::Eq, &v)) }}", id(&f.name), q(&f.name)));
+                self.line(&format!("    pub fn {0}_cmp(self, c: Cmp, v: {t}) -> Self {{ {wn}(self.0.with({1}, c, &v)) }}", id(&f.name), q(&f.name)));
+            }
+            self.line("}");
+            if n.get {
+                self.line(&format!("impl CanCheck for {name}Path {{ type Where = {wn}; }}"));
+            }
+            if n.list {
+                self.line(&format!("impl CanFilter for {name}Coll {{ type Where = {wn}; }}"));
+            }
+        }
+        if n.list {
+            // Handles of the fields `sum`, `min` and `max` take (`spec/sdk-dsl.md` 3): only a
+            // field the profile shows as stored has one; `sum` needs `Summable`, which only
+            // integers and decimals implement, so a float has `min` and `max` only.
+            let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
+            let fs: Vec<&DField> = n.fields.iter().filter(|f| f.orderable() && !disc.contains(&f.name)).collect();
+            if !fs.is_empty() {
+                self.line(&format!("/// Handles of the fields of a `{}` node that a listing's `sum`, `min` and `max` take.", n.tpath));
+                self.line(&format!("pub struct {name}Fields;"));
+                self.line(&format!("impl {name}Fields {{"));
+                for f in fs {
+                    let t = self.ty(&n, f);
+                    self.line(&format!("    pub fn {0}() -> Field<{name}, {t}> {{ Field::new({1}) }}", id(&f.name), q(&f.name)));
+                }
+                self.line("}");
+            }
         }
         if n.insert {
             self.line(&format!("impl CanInsert for {name}Coll {{}}"));
+        }
+        if n.can_put() {
+            self.line(&format!("impl CanPut for {name}Coll {{}}"));
         }
         if let Some(ws) = n.watch.clone() {
             let ch = format!("{name}Change");
@@ -413,6 +470,8 @@ impl W<'_> {
             self.line(&format!("impl {name} {{"));
             self.line(&format!("    /// The `{name}` node with this key."));
             self.line(&format!("    pub fn key({params}) -> {name}Path {{ {name}Path(Path::root({}).level(&{level})) }}", q(&n.tpath)));
+            self.line(&format!("    /// The `{name}` node a reference names: `{name}::of(&account.customer)`, for `list(..).include(..)` and `get`."));
+            self.line(&format!("    pub fn of(r: &Ref<{name}>) -> {name}Path {{ {name}Path(Path::root({}).level(&r.text)) }}", q(&n.tpath)));
             self.line(&format!("    /// Every `{name}` (listings, inserts)."));
             self.line(&format!("    pub fn all() -> {name}Coll {{ {name}Coll(Path::root({})) }}", q(&n.tpath)));
             self.line(&format!("    /// Every `{name}` node's path (`*` for its key): what a watch names."));
@@ -491,6 +550,14 @@ impl W<'_> {
                     snake(&f.name),
                     q(&f.name)
                 ));
+                if f.optional {
+                    self.line("    /// Clears the field: it has no value afterwards.");
+                    self.line(&format!(
+                        "    pub fn clear_{}(mut self) -> Self {{ self.fields.insert({}.into(), Value::Null); self }}",
+                        snake(&f.name),
+                        q(&f.name)
+                    ));
+                }
                 if matches!(f.ty, Type::Int { .. } | Type::Decimal { .. } | Type::Float64) {
                     self.line("    /// Adds `v` to the stored value, in the update's transaction.");
                     self.line(&format!(
@@ -502,7 +569,8 @@ impl W<'_> {
             }
             self.line("}");
             self.line(&format!(
-                "impl Patch for {name}Patch {{ fn body(&self) -> (Map<String, Value>, Map<String, Value>) {{ (self.fields.clone(), self.add.clone()) }} }}"
+                "impl Patch for {name}Patch {{ fn body(&self) -> (Map<String, Value>, Map<String, Value>) {{ (self.fields.clone(), self.add.clone()) }} fn limits(&self) -> &'static [(&'static str, &'static str)] {{ {} }} }}",
+                limits_expr(fields.iter())
             ));
         }
         // The new node: its key parts and every field of the type.
@@ -517,7 +585,8 @@ impl W<'_> {
             if disc.contains(&f.name) {
                 self.line(&format!("    pub {}: {}{},", id(&f.name), self.enum_name(&n, &f.name), if new_differs { "New" } else { "" }));
             } else {
-                self.line(&format!("    pub {}: {},", id(&f.name), self.decl_ty(&n, &f.name, &f.ty)));
+                let t = self.decl_ty(&n, &f.name, &f.ty);
+                self.line(&format!("    pub {}: {},", id(&f.name), if f.optional { format!("Option<{t}>") } else { t }));
             }
         }
         self.line("}");
@@ -528,12 +597,16 @@ impl W<'_> {
             let parts: Vec<String> = n.key.iter().map(|(k, _)| format!("enc(&key_part(&self.{}))", id(k))).collect();
             self.line(&format!("    fn level(&self) -> Option<String> {{ Some([{}].join(\",\")) }}", parts.join(", ")));
         }
+        let lim = limits_expr(n.new_fields.iter().chain(n.new_variants.iter().flat_map(|v| v.cases.iter().flat_map(|c| c.fields.iter()))));
+        self.line(&format!("    fn limits(&self) -> &'static [(&'static str, &'static str)] {{ {lim} }}"));
         self.line("    fn fields(&self) -> Map<String, Value> {");
         self.line("        #[allow(unused_mut)]");
         self.line("        let mut m = Map::new();");
         for f in &n.new_fields {
             if disc.contains(&f.name) {
                 self.line(&format!("        self.{}.write(&mut m);", id(&f.name)));
+            } else if f.optional {
+                self.line(&format!("        if let Some(x) = &self.{} {{ m.insert({}.into(), Val::to_json(x)); }}", id(&f.name), q(&f.name)));
             } else {
                 self.line(&format!("        m.insert({}.into(), Val::to_json(&self.{}));", q(&f.name), id(&f.name)));
             }
@@ -542,6 +615,25 @@ impl W<'_> {
         self.line("    }");
         self.line("}");
     }
+}
+
+/// The limits of fields as a Rust expression: `&[("name", "string(20)"), ...]` (OliviaDB/oliviadb#120).
+/// A name that two variant cases give different limits is left out: the runtime checks by name.
+fn limits_expr<'a>(fields: impl Iterator<Item = &'a DField>) -> String {
+    let mut seen: Vec<(String, Option<String>)> = vec![];
+    for f in fields {
+        let l = super::dsl::limit_text(&f.ty);
+        match seen.iter_mut().find(|(n, _)| *n == f.name) {
+            Some((_, old)) => {
+                if *old != l {
+                    *old = None;
+                }
+            }
+            None => seen.push((f.name.clone(), l)),
+        }
+    }
+    let items: Vec<String> = seen.iter().filter_map(|(n, l)| l.as_ref().map(|l| format!("({}, {})", q(n), q(l)))).collect();
+    format!("&[{}]", items.join(", "))
 }
 
 fn same_cases(a: &[DCase], b: &[DCase]) -> bool {
@@ -616,6 +708,20 @@ pub fn render(m: &Dsl, sdk: &Sdk) -> Vec<(String, String)> {
             q(&ix.name),
             parts.join(", ")
         );
+        if !ix.unique {
+            // The range form: the leading parts but the last, equal; `.from`, `.to` or `.prefix`
+            // bound the rest (`db.lookup(Index::name_range(..)).from(Cursor::parts(&[..])).page()`).
+            let k = ps.len().saturating_sub(1);
+            let _ = writeln!(
+                w.out,
+                "    pub fn {}_range({}) -> Many<{}> {{ Many::new({}, vec![{}]) }}",
+                id(&ix.name),
+                ps[..k].join(", "),
+                root.name,
+                q(&ix.name),
+                parts[..k].join(", ")
+            );
+        }
     }
     w.line("}");
     // Searches.

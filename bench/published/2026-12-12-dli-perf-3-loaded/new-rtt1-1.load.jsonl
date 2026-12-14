@@ -1,0 +1,2 @@
+{"round":"1","target":"olivia-server","host_load":"33.77 41.71 24.08","other_containers":"2 containers, 2.4 %","quiet":"other_cpu=678 waited=1s NOT QUIET"}
+{"round":"2","target":"olivia-server","host_load":"4.62 19.31 18.77","other_containers":"2 containers, 0.0 %","quiet":"other_cpu=237 waited=5s NOT QUIET"}

@@ -29,6 +29,14 @@ use std::sync::Arc;
 pub const NS_LEN: usize = 2;
 pub const HDAM_BUCKET: u8 = 6;
 
+/// Whether a sequence field's raw bytes are plain printable ASCII/Latin-1 (no control
+/// characters `< 0x20` or `0x7F..=0x9F`, and not starting with `x:`), so Format-1 raw byte
+/// order (`spec/path-keys.md`, "# Hierarchical path keys, format 1", "## Components" and
+/// "## Order") matches SQL `character(n)` order when the runtime charset is ASCII.
+pub fn is_plain_ascii_key(keybytes: &[u8]) -> bool {
+    !keybytes.iter().any(|&b| b < 0x20 || (0x7F..0xA0).contains(&b)) && !keybytes.starts_with(b"x:")
+}
+
 /// Finds a logical parent's key: (its DBD, its segment, its concatenated key).
 pub type LpKeyFn<'a> = dyn Fn(&str, &str, &[u8]) -> Option<Vec<u8>> + 'a;
 
@@ -48,6 +56,9 @@ pub struct Store {
     /// DEDB subset pointers: the namespace of their entries (kept by the Fast Path
     /// extension).
     pub ssp_ns: Option<u16>,
+    /// Data set groups: the namespace of each secondary group (group g at index g-1); empty
+    /// when the database is clustered.
+    pub group_ns: Vec<u16>,
     /// Logical relationships: the namespace of segments deleted from their physical path
     /// that stay reachable through a logical relationship (see [`Store::ghost_key`]).
     pub ghost_ns: Option<u16>,
@@ -63,6 +74,11 @@ pub struct Store {
     /// Stored segments carry a version header (writer layout, variant) in front of their
     /// data (`oliviadb_core::meta`; stores created before it existed have none).
     pub meta: bool,
+    /// Whether inserts into this store record non-plain ASCII keys (`knonplain:`), so SQL
+    /// scans can trust Format-1 raw byte order (`spec/path-keys.md`, "# Hierarchical path
+    /// keys, format 1") for ASCII `character(n)` keys when no marker is set. Stores created
+    /// before this marker existed have `false` and fall back to sorting in SQL.
+    pub keys_tracked: bool,
 }
 
 /// A root key with no partition (above the highest high key, or refused by the
@@ -233,8 +249,10 @@ impl Store {
             lc_links: vec![None; n],
             lp_links: vec![vec![]; n],
             ssp_ns: None,
+            group_ns: vec![],
             ghost_ns: None,
             meta: false,
+            keys_tracked: false,
             part,
             part_prefixed,
             part_randomizers,
@@ -270,8 +288,49 @@ impl Store {
         })
     }
 
+    /// Whether some segment types are stored in secondary data set groups.
+    pub fn grouped(&self) -> bool {
+        !self.group_ns.is_empty()
+    }
+
+    /// The groups (bit g) that hold segment types in `segs`.
+    pub fn group_mask(&self, segs: impl IntoIterator<Item = usize>) -> u64 {
+        segs.into_iter().fold(0, |m, s| m | 1 << self.dbd.segments[s].group)
+    }
+
     pub fn prefix(&self) -> [u8; NS_LEN] {
         self.ns.to_be_bytes()
+    }
+
+    /// Catalog key recording that segment `seg` of this store has received at least one key
+    /// whose bytes are not plain printable ASCII (`is_plain_ascii_key`).
+    pub fn nonplain_key(&self, seg: usize) -> Vec<u8> {
+        let mut k = Vec::with_capacity(2 + 10 + 2 + 4);
+        k.extend_from_slice(&crate::system::CATALOG_NS);
+        k.extend_from_slice(b"knonplain:");
+        k.extend_from_slice(&self.ns.to_be_bytes());
+        k.extend_from_slice(&(seg as u32).to_be_bytes());
+        k
+    }
+
+    /// Whether every stored key of segment `seg` in this store is known to be plain printable
+    /// ASCII (`is_plain_ascii_key`), so Format-1 raw byte order (`spec/path-keys.md`,
+    /// "# Hierarchical path keys, format 1") agrees with SQL `character(n)` order.
+    ///
+    /// Markers are monotonic (never cleared), so checking `u64::MAX` covers both `AS OF`
+    /// snapshots taken before a reload and sorted bulk loads whose marker commits right after
+    /// `finish_bulk_load`.
+    pub fn plain_ascii_keys(&self, db: &oliviadb_core::Db, seg: usize, own: Option<&oliviadb_core::Txn>) -> bool {
+        if !self.keys_tracked {
+            return false;
+        }
+        let k = self.nonplain_key(seg);
+        if let Some(t) = own
+            && t.writes().get(&k).is_some_and(|v| v.is_some())
+        {
+            return false;
+        }
+        db.get(&k, u64::MAX).ok().flatten().is_none()
     }
 
     /// A stored segment's data (its version header stripped).

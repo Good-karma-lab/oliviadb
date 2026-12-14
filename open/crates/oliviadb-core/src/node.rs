@@ -10,6 +10,22 @@ use crate::vfs::{VFile, Vfs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// How a table read is run (see [`set_blocking_read`]).
+pub type BlockingRead = fn(&mut dyn FnMut());
+
+static BLOCKING_READ: std::sync::OnceLock<BlockingRead> = std::sync::OnceLock::new();
+
+/// Install, once per process, the function every read from a table file goes through. A host
+/// that answers requests on the threads of an asynchronous runtime uses it to tell the runtime
+/// the thread is about to block on the disk (tokio's `block_in_place`), so that the runtime's
+/// other tasks go on elsewhere: without it a cold retrieval answered on a worker holds the
+/// worker for the length of the read, and as many cold reads as there are workers are all that
+/// is in flight (the bank-scale matrix, GU at 16 programs on 100 M segments). The function
+/// must run its argument exactly once. Returns false when one is installed already.
+pub fn set_blocking_read(f: BlockingRead) -> bool {
+    BLOCKING_READ.set(f).is_ok()
+}
+
 pub struct Node {
     /// Data blocks and Bloom filter partitions (filters with a higher priority, so that a
     /// stream of random reads does not evict them).
@@ -147,7 +163,19 @@ impl Node {
                 f
             }
         };
-        f.read_at(off, buf)
+        let t0 = std::time::Instant::now();
+        let r = match BLOCKING_READ.get() {
+            None => f.read_at(off, buf),
+            Some(wrap) => {
+                let mut out = None;
+                wrap(&mut || out = Some(f.read_at(off, buf)));
+                out.expect("the wrapper runs the read")
+            }
+        };
+        crate::srvcount::since(&crate::srvcount::READ_NS, t0);
+        crate::srvcount::add(&crate::srvcount::READS, 1);
+        crate::srvcount::add(&crate::srvcount::READ_BYTES, buf.len() as u64);
+        r
     }
 
     /// A cache identity unique on this node (table ids are only unique within a tree).

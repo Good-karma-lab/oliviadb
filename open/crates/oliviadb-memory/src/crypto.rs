@@ -23,7 +23,7 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum CryptoError {
@@ -107,7 +107,9 @@ pub trait KeyMirror: Send + Sync {
 pub struct KeyStore {
     dir: PathBuf,
     master: [u8; 32],
-    cache: Mutex<HashMap<String, Option<[u8; 32]>>>,
+    cache: RwLock<HashMap<String, Option<[u8; 32]>>>,
+    /// Serialises the slow path (file read, creation, destruction) of a KEK.
+    slow: Mutex<()>,
     mirror: Option<std::sync::Arc<dyn KeyMirror>>,
 }
 
@@ -121,7 +123,7 @@ impl KeyStore {
     /// has mode 0700 (Unix), whatever the umask.
     pub fn at(dir: &Path, master: [u8; 32]) -> Result<KeyStore, CryptoError> {
         private_dir(dir)?;
-        Ok(KeyStore { dir: dir.to_path_buf(), master, cache: Mutex::new(HashMap::new()), mirror: None })
+        Ok(KeyStore { dir: dir.to_path_buf(), master, cache: RwLock::new(HashMap::new()), slow: Mutex::new(()), mirror: None })
     }
 
     /// Report every change of the directory to `m`.
@@ -172,14 +174,19 @@ impl KeyStore {
     pub fn kek(&self, id: &str, create: bool) -> Result<[u8; 32], CryptoError> {
         // One lookup or creation at a time: two threads creating the same KEK would share
         // its temporary file (one rename would fail, or the two would differ).
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(c) = cache.get(id) {
+        // The hot path (every seal and open of a state item) is a shared lock; only a KEK not
+        // yet cached takes the slow path, one at a time.
+        if let Some(c) = self.cache.read().unwrap().get(id) {
+            return c.ok_or_else(|| CryptoError::Shredded(id.into()));
+        }
+        let _slow = self.slow.lock().unwrap();
+        if let Some(c) = self.cache.read().unwrap().get(id) {
             return c.ok_or_else(|| CryptoError::Shredded(id.into()));
         }
         let path = self.dir.join(file_name(id));
         let tomb = self.dir.join(format!("{}.destroyed", file_name(id)));
         if tomb.exists() {
-            cache.insert(id.into(), None);
+            self.cache.write().unwrap().insert(id.into(), None);
             return Err(CryptoError::Shredded(id.into()));
         }
         let k = match std::fs::read(&path) {
@@ -204,7 +211,7 @@ impl KeyStore {
             }
             Err(_) => return Err(CryptoError::Shredded(id.into())),
         };
-        cache.insert(id.into(), Some(k));
+        self.cache.write().unwrap().insert(id.into(), Some(k));
         Ok(k)
     }
 
@@ -226,7 +233,7 @@ impl KeyStore {
             m.changed(&file_name(id), None);
             m.changed(&format!("{}.destroyed", file_name(id)), Some(b""));
         }
-        self.cache.lock().unwrap().insert(id.into(), None);
+        self.cache.write().unwrap().insert(id.into(), None);
         Ok(existed)
     }
 
@@ -389,6 +396,34 @@ mod tests {
         let zero_key: [u8; 32] = Default::default();
         let forged = Sealed { wraps: vec![], body: seal_raw(&zero_key, b"forged", b"ad") };
         assert!(matches!(ks.open(&forged, b"ad"), Err(CryptoError::Integrity(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_kek_lookups_agree_and_shredding_reaches_the_cache() {
+        let dir = std::env::temp_dir().join(format!("oliviadb-keys-conc-{}", u64::from_le_bytes(random())));
+        let ks = std::sync::Arc::new(KeyStore::at(&dir, random()).unwrap());
+        // Eight threads create the same KEK at once: one key, the same for all.
+        let keys: Vec<[u8; 32]> = (0..8)
+            .map(|_| {
+                let ks = ks.clone();
+                std::thread::spawn(move || {
+                    let mut k = [0u8; 32];
+                    for _ in 0..200 {
+                        k = ks.kek("state:t", true).unwrap();
+                    }
+                    k
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert!(keys.iter().all(|k| *k == keys[0]));
+        // The key is cached; destroying it must still refuse every later lookup.
+        ks.destroy("state:t").unwrap();
+        assert!(matches!(ks.kek("state:t", true), Err(CryptoError::Shredded(_))));
+        assert!(ks.is_destroyed("state:t"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

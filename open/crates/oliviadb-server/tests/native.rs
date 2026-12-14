@@ -309,6 +309,33 @@ async fn transactions_stay_in_one_aggregate_record() {
     assert_eq!(st, 404);
 }
 
+#[tokio::test]
+async fn issue_173_since_rejects_negative_versions() {
+    let a = start("negative-since").await;
+    load(a).await;
+    let txn = json!({"ops": [{"op": "unchanged", "path": "Customer/C1", "since": -1}]});
+    let (st, p) = call(a, "POST", "/v1/txn", "k-admin", Some(txn)).await;
+    assert_eq!(st, 422, "{p}");
+    assert!(p["detail"].as_str().unwrap().contains("since"), "{p}");
+}
+
+#[tokio::test]
+async fn issue_173_tree_requires_a_boolean() {
+    let a = start("tree-value").await;
+    load(a).await;
+    let (st, p) = call(a, "GET", "/v1/aggregates/Customer/C1?tree=1", "k-admin", None).await;
+    assert!(matches!(st, 400 | 422), "{st}: {p}");
+    assert!(p["detail"].as_str().unwrap().contains("tree"), "{p}");
+}
+
+#[tokio::test]
+async fn issue_170_recursive_grant_syntax_is_not_a_change_selector() {
+    let a = start("cdc-invalid-selector").await;
+    let (status, problem) = call(a, "GET", "/v1/changes?path=Customer/**&from=start", "k-admin", None).await;
+    assert_eq!(status, 422, "{problem}");
+    assert!(problem["detail"].as_str().unwrap().contains("Customer/*"), "{problem}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn change_stream_decoded_by_layout_and_masked() {
     let a = start("cdc").await;

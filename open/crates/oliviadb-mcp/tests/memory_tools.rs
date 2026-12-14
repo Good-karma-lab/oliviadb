@@ -346,19 +346,52 @@ fn stdio_serves_clients_of_earlier_revisions() {
     }
 }
 
-/// Issue 80: a confirmation round trip (`input_required`) does not exist before 2026-07-28; a client of
-/// an earlier revision gets a tool error that names the revision, never a result it cannot read.
+/// Issue 80: a confirmation round trip (`input_required`) does not exist before 2026-07-28. A
+/// client of an earlier revision gets a tool error that names the revision for a tool that needs
+/// one, and for the erasure of a data subject a result it can read: `confirmation_required` with
+/// a `request_state` and where to confirm (no erasure, no elicitation), then the same call with
+/// `request_state` and `confirm: true` erases once another admin confirmed, and only once.
 #[test]
-fn earlier_revisions_get_an_error_for_a_round_trip_tool() {
+fn earlier_revisions_confirm_an_erasure_through_arguments() {
     let e = env("earlier80-erase");
     let s = Server::new(e.mem.clone(), "acme", "root", vec![], vec![Profile::Read, Profile::Memory, Profile::Admin]);
-    let r = s.handle_legacy(
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memory_erase_subject", "arguments": {"entity": "Eve"}}}),
-        "2025-06-18",
-    );
-    assert_eq!(r[0]["result"]["isError"], json!(true), "{}", r[0]);
-    assert!(r[0]["result"]["content"][0]["text"].as_str().unwrap().contains("2026-07-28"), "{}", r[0]);
-    assert!(r[0]["result"].get("requestState").is_none());
+    for version in ["2025-06-18", "2025-11-25"] {
+        let who = format!("Eve{}", &version[3..4]);
+        call(&s, "memory_assert", json!({"entity": who, "attr": "location", "value": "Lyon", "evidence": "x"}));
+        let call = |id: u64, args: Value| {
+            s.handle_legacy(
+                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "memory_erase_subject", "arguments": args}}),
+                version,
+            )
+        };
+        let r = call(3, json!({"entity": who}));
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(false), "{}", r[0]);
+        assert_eq!(res["structuredContent"]["status"], json!("confirmation_required"), "{}", r[0]);
+        assert!(res.get("requestState").is_none() && res.get("resultType").is_none(), "{}", r[0]);
+        let state = res["structuredContent"]["request_state"].as_str().unwrap().to_string();
+        let url = res["structuredContent"]["confirm_with"].as_str().unwrap().to_string();
+        let with = |confirm: Option<bool>| {
+            let mut a = json!({"entity": who, "request_state": state});
+            if let Some(c) = confirm {
+                a["confirm"] = json!(c);
+            }
+            a
+        };
+        let no = call(4, with(None));
+        assert_eq!(no[0]["result"]["isError"], json!(true), "request_state without confirm: true: {}", no[0]);
+        let no = call(5, with(Some(true)));
+        assert_eq!(no[0]["result"]["isError"], json!(true), "not confirmed by another admin yet: {}", no[0]);
+        s.approve(url.rsplit('/').next().unwrap());
+        let done = call(6, with(Some(true)));
+        assert_eq!(done[0]["result"]["structuredContent"]["key_destroyed"], json!(true), "{}", done[0]);
+        let again = call(7, with(Some(true)));
+        assert_eq!(again[0]["result"]["isError"], json!(true), "a confirmation is single use: {}", again[0]);
+    }
+    // The tool offers the arguments.
+    let t = s.handle_legacy(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}), "2025-06-18");
+    let erase = t[0]["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "memory_erase_subject").unwrap().clone();
+    assert!(erase["inputSchema"]["properties"].get("request_state").is_some() && erase["inputSchema"]["properties"].get("confirm").is_some());
 }
 
 /// Scoped timelines through MCP with team visibility (the memory crate's `scoped_timelines.rs`
@@ -402,4 +435,151 @@ fn team_scope_has_its_own_timeline() {
     let bad = call(&eve, "memory_assert", json!({"entity": "widget", "attr": "port", "value": "9", "evidence": "x", "visibility": "team:T"}));
     assert_eq!(bad["isError"], json!(true), "a team the caller is not in is refused: {bad}");
     assert!(facts(&ann, "").iter().all(|f| f.1 != "9"));
+}
+
+/// Task claims of a swarm (`swarm_claim`, `swarm_heartbeat`, `swarm_release`): one holder of a
+/// lease per task; a claim of a held task answers `claimed: false` with the holder; a heartbeat
+/// or release is only the holder's, at the epoch it was given; a task whose lease ended or was
+/// released is claimable and the epoch grows by one, so a late worker of the old epoch is refused.
+/// The history is one entry per epoch, visible to the whole tenant. The expected values are those
+/// of this protocol's description in the tools' text and docs/agent-memory.md.
+#[test]
+fn swarm_claims_give_one_holder_per_lease_and_a_history_per_epoch() {
+    let e = env("swarm-claims");
+    let (ann, bob) = (agent(&e, "ann", &["T"]), agent(&e, "bob", &["T"]));
+    let a = call(&ann, "swarm_claim", json!({"task": "t1", "lease_ms": 60_000}));
+    assert_eq!((a["structuredContent"]["claimed"].clone(), a["structuredContent"]["epoch"].clone()), (json!(true), json!(1)), "{a}");
+    let held = call(&bob, "swarm_claim", json!({"task": "t1"}));
+    let h = &held["structuredContent"];
+    assert_eq!((&h["claimed"], &h["owner"], &h["epoch"]), (&json!(false), &json!("ann"), &json!(1)), "{held}");
+    assert_ne!(held["isError"], json!(true), "a held task is an answer, not an error");
+    let stolen = call(&bob, "swarm_heartbeat", json!({"task": "t1", "epoch": 1}));
+    assert_eq!(stolen["isError"], json!(true), "{stolen}");
+    let stolen = call(&bob, "swarm_release", json!({"task": "t1", "epoch": 1}));
+    assert_eq!(stolen["isError"], json!(true), "{stolen}");
+    let hb = call(&ann, "swarm_heartbeat", json!({"task": "t1", "epoch": 1, "lease_ms": 120_000}));
+    assert!(hb["structuredContent"]["lease_until_ms"].as_u64().unwrap() > a["structuredContent"]["lease_until_ms"].as_u64().unwrap(), "{hb}");
+    let again = call(&ann, "swarm_claim", json!({"task": "t1"}));
+    assert_eq!((&again["structuredContent"]["renewed"], &again["structuredContent"]["epoch"]), (&json!(true), &json!(1)), "the holder's claim renews: {again}");
+    let rel = call(&ann, "swarm_release", json!({"task": "t1", "epoch": 1}));
+    assert_eq!(rel["structuredContent"]["released"], json!(true), "{rel}");
+    let b = call(&bob, "swarm_claim", json!({"task": "t1"}));
+    assert_eq!((&b["structuredContent"]["claimed"], &b["structuredContent"]["epoch"]), (&json!(true), &json!(2)), "{b}");
+    let late = call(&ann, "swarm_heartbeat", json!({"task": "t1", "epoch": 1}));
+    assert_eq!(late["isError"], json!(true), "the old epoch is refused: {late}");
+    // A lease that ended: anyone claims, the epoch grows.
+    let a2 = call(&ann, "swarm_claim", json!({"task": "t2", "lease_ms": 1}));
+    assert_eq!(a2["structuredContent"]["epoch"], json!(1));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let b2 = call(&bob, "swarm_claim", json!({"task": "t2"}));
+    assert_eq!((&b2["structuredContent"]["claimed"], &b2["structuredContent"]["epoch"]), (&json!(true), &json!(2)), "{b2}");
+    assert_eq!(call(&ann, "swarm_heartbeat", json!({"task": "t2", "epoch": 1}))["isError"], json!(true));
+    // The history: epoch 1 claimed and released by ann, epoch 2 claimed by bob; the tenant reads it.
+    let log = call(&bob, "state_list", json!({"namespace": ["swarm", "claims", "t1", "log"]}));
+    let keys: Vec<&str> = log["structuredContent"]["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["00000001", "00000001.end", "00000002"], "{log}");
+    let cur = call(&ann, "state_get", json!({"namespace": ["swarm", "claims"], "key": "t1"}));
+    assert_eq!(cur["structuredContent"]["value"]["owner"], json!("bob"), "{cur}");
+}
+
+#[test]
+fn swarm_claims_are_visible_to_the_team_and_to_the_tenant_only_when_asked() {
+    let e = env("swarm-claims-teams");
+    let (ann, bob, eve, solo) = (agent(&e, "ann", &["T"]), agent(&e, "bob", &["T"]), agent(&e, "eve", &["U"]), agent(&e, "solo", &[]));
+    // Ann claims for her team (the default): a teammate sees the holder, an outsider does not.
+    let a = call(&ann, "swarm_claim", json!({"task": "build"}));
+    assert_eq!((&a["structuredContent"]["claimed"], &a["structuredContent"]["scope"]), (&json!(true), &json!("team T")), "{a}");
+    let seen = call(&bob, "state_get", json!({"namespace": ["swarm", "claims"], "key": "build"}));
+    assert_eq!((&seen["structuredContent"]["value"]["owner"], &seen["structuredContent"]["visibility"]), (&json!("ann"), &json!("team")), "{seen}");
+    assert_eq!(call(&bob, "swarm_claim", json!({"task": "build"}))["structuredContent"]["owner"], json!("ann"));
+    assert_eq!(call(&eve, "state_get", json!({"namespace": ["swarm", "claims"], "key": "build"}))["isError"], json!(true), "an outsider reads nothing");
+    let list = call(&eve, "state_list", json!({"namespace": ["swarm", "claims"]}));
+    assert_eq!(list["structuredContent"]["items"], json!([]), "{list}");
+    let hits = call(&eve, "state_search", json!({"namespace_prefix": ["swarm"]}));
+    assert_eq!(hits["structuredContent"]["items"], json!([]), "{hits}");
+    let ns = call(&eve, "state_namespaces", json!({"prefix": ["swarm"]}));
+    assert_eq!(ns["structuredContent"]["namespaces"], json!([]), "{ns}");
+    let ns = call(&bob, "state_namespaces", json!({"prefix": ["swarm"]}));
+    assert_eq!(ns["structuredContent"]["namespaces"], json!([["swarm", "claims"], ["swarm", "claims", "build", "log"]]), "{ns}");
+    // The outsider cannot claim into the team's scope, and her own team's claim of the same name is another claim.
+    let no = call(&eve, "swarm_claim", json!({"task": "build", "team": "T"}));
+    assert_eq!(no["isError"], json!(true), "{no}");
+    let mine = call(&eve, "swarm_claim", json!({"task": "build"}));
+    assert_eq!((&mine["structuredContent"]["claimed"], &mine["structuredContent"]["scope"]), (&json!(true), &json!("team U")), "{mine}");
+    assert_eq!(call(&eve, "swarm_heartbeat", json!({"task": "build", "epoch": 1, "team": "T"}))["isError"], json!(true));
+    // A teammate takes the team's claim over once it is released.
+    assert_eq!(call(&ann, "swarm_release", json!({"task": "build", "epoch": 1}))["structuredContent"]["released"], json!(true));
+    assert_eq!(call(&bob, "swarm_claim", json!({"task": "build"}))["structuredContent"]["epoch"], json!(2));
+    // Tenant-wide only when asked: everyone sees it, and it is not the team's claim of the name.
+    let t = call(&ann, "swarm_claim", json!({"task": "deploy", "visibility": "tenant"}));
+    assert_eq!((&t["structuredContent"]["claimed"], &t["structuredContent"]["scope"]), (&json!(true), &json!("tenant")), "{t}");
+    let seen = call(&eve, "state_get", json!({"namespace": ["swarm", "claims"], "key": "deploy"}));
+    assert_eq!((&seen["structuredContent"]["value"]["owner"], &seen["structuredContent"]["visibility"]), (&json!("ann"), &json!("tenant")), "{seen}");
+    assert_eq!(call(&eve, "swarm_claim", json!({"task": "deploy", "visibility": "tenant"}))["structuredContent"]["claimed"], json!(false));
+    assert_eq!(
+        call(&bob, "swarm_claim", json!({"task": "deploy"}))["structuredContent"]["claimed"],
+        json!(true),
+        "the team's claim of that name is another claim"
+    );
+    // Without a team the default is refused with a way out; several teams need a name.
+    let none = call(&solo, "swarm_claim", json!({"task": "x"}));
+    assert_eq!(none["isError"], json!(true), "{none}");
+    assert_eq!(call(&solo, "swarm_claim", json!({"task": "x", "visibility": "tenant"}))["structuredContent"]["claimed"], json!(true));
+    let two = agent(&e, "dan", &["T", "U"]);
+    assert_eq!(call(&two, "swarm_claim", json!({"task": "y"}))["isError"], json!(true));
+    assert_eq!(call(&two, "swarm_claim", json!({"task": "y", "team": "U"}))["structuredContent"]["scope"], json!("team U"));
+}
+
+/// Issue 161: a subject the store does not hold is refused at the first step of the erasure,
+/// not after a second administrator has confirmed; one that only has agent state about it
+/// (a Mem0 memory of that `user_id`) is accepted, and the answer says what was not reached.
+#[test]
+fn erasure_checks_the_subject_at_the_first_step() {
+    let e = env("erase-first-step");
+    let admin = Server::new(e.mem.clone(), "acme", "root", vec![], vec![Profile::Read, Profile::Memory, Profile::Admin]);
+    let r = rpc(&admin, "tools/call", json!({"name": "memory_erase_subject", "arguments": {"entity": "Nobody Atall"}}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("not found"), "{r}");
+    assert!(r["result"].get("requestState").is_none(), "{r}");
+    e.mem
+        .state
+        .put(
+            "acme",
+            "planner",
+            &["mem0".to_string(), "memories".to_string()],
+            "m1",
+            json!({"memory": "likes tea", "user_id": "Zed Quill"}),
+            &oliviadb_memory::state::Put::default(),
+        )
+        .unwrap();
+    let r = rpc(&admin, "tools/call", json!({"name": "memory_erase_subject", "arguments": {"entity": "Zed Quill"}}));
+    assert!(r["result"]["requestState"].is_string(), "{r}");
+}
+
+/// Issue 98: a hit's own `kind` is accepted back by the filter; retracting an episode twice is
+/// answered alike; the ids in the text of `memory_remember` are strings; discovery lists
+/// the revisions the server serves.
+#[test]
+fn mcp_consistency_items() {
+    let e = env("issue98");
+    let s = Server::new(e.mem.clone(), "acme", "root", vec![], vec![Profile::Read, Profile::Memory]);
+    let r = call(
+        &s,
+        "memory_remember",
+        json!({"step_id": "s1", "thread": "t", "text": "The port of widget is 3000.", "entities": ["widget"], "facts": [{"entity": "widget", "attr": "port", "value": "3000"}]}),
+    );
+    // Ids above 2^53 are strings in the text as in structuredContent.
+    assert!(!text(&r).contains("{\"New\":1") && text(&r).contains("\"New\":\""), "{}", text(&r));
+    for kind in ["episode", "episodes", "fact", "facts", "any"] {
+        let r = call(&s, "memory_search", json!({"query": "port widget", "kind": kind}));
+        assert!(r["isError"] != json!(true), "{kind}: {}", text(&r));
+    }
+    let ep = r["structuredContent"]["episode"].clone();
+    let a = call(&s, "memory_episode_retract", json!({"episode_id": ep, "reason": "test"}));
+    assert!(a["isError"] != json!(true), "{}", text(&a));
+    let b = call(&s, "memory_episode_retract", json!({"episode_id": ep, "reason": "test"}));
+    assert!(b["isError"] != json!(true), "the second retract answers like the first: {}", text(&b));
+    let d = rpc(&s, "server/discover", json!({}));
+    let v = d["result"]["supportedVersions"].as_array().unwrap();
+    assert!(v.contains(&json!("2026-07-28")) && v.contains(&json!("2025-06-18")) && v.contains(&json!("2025-11-25")), "{d}");
 }

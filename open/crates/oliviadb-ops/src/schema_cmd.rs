@@ -24,7 +24,7 @@ pub const USAGE: &str = "  oliviadb schema  check FILE...
   oliviadb schema  export --lib DIR... [--name NAME] [--json]
   oliviadb schema  plan FILE --against STORE|FILE [--lib DIR...] [--json]
   oliviadb schema  apply FILE --store DIR [--lib DIR...]
-  oliviadb codegen FILE --lang rust|ts|python|java --out DIR [--profile NAME] [--sdk version:REQ|path:DIR|git:URL[#REV]] [--plural Type=word]... [--package NAME]
+  oliviadb codegen FILE --lang rust|ts|python|java --out DIR [--profile NAME] [--sdk version:REQ|path:DIR|git:URL[#REV]] [--plural Type=word]... [--package NAME] [--validation] [--spring]
   oliviadb schema  client FILE --lang rust|ts|python|java --profile NAME --out DIR [the options of codegen]
   oliviadb profile check FILE [--profile NAME]";
 
@@ -40,6 +40,8 @@ struct A {
     name: Option<String>,
     profile: Option<String>,
     package: Option<String>,
+    validation: bool,
+    spring: bool,
     plurals: Vec<String>,
     write: bool,
     json: bool,
@@ -61,6 +63,8 @@ fn parse(args: &[String]) -> Result<A, String> {
             "--lang" => a.lang = Some(val()?),
             "--sdk" => a.sdk = Some(val()?),
             "--package" => a.package = Some(val()?),
+            "--validation" => a.validation = true,
+            "--spring" => a.spring = true,
             "--plural" => a.plurals.push(val()?),
             "--store" => a.store = Some(val()?.into()),
             "--name" => a.name = Some(val()?),
@@ -109,7 +113,7 @@ pub fn import_libraries(name: &str, libs: &[PathBuf]) -> Result<Schema, String> 
     Ok(oliviadb_dli::ir::library(name, 1, &dbds, &psbs))
 }
 
-fn open_store(p: &Path) -> Result<System, String> {
+pub(crate) fn open_store(p: &Path) -> Result<System, String> {
     System::open(OsVfs::arc(), p.to_str().ok_or("path not UTF-8")?, oliviadb_core::Options::default()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -144,10 +148,16 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
             let mut code = 0;
             for f in &a.files {
                 match load(f)? {
-                    Ok(sc) => w(
-                        out,
-                        &format!("{}: ok, {} aggregates, {} indexes, {} profiles\n", f.display(), sc.aggregates.len(), sc.indexes.len(), sc.profiles.len()),
-                    )?,
+                    Ok(sc) => {
+                        w(
+                            out,
+                            &format!("{}: ok, {} aggregates, {} indexes, {} profiles\n", f.display(), sc.aggregates.len(), sc.indexes.len(), sc.profiles.len()),
+                        )?;
+                        // What passes and works but has no effect or costs more than it looks.
+                        for m in oliviadb_schema::lint::warnings(&sc) {
+                            w(out, &format!("{}: warning: {m}\n", f.display()))?;
+                        }
+                    }
                     Err(e) => {
                         w(out, &e)?;
                         code = 2;
@@ -247,7 +257,16 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
             let lang = a.lang.as_deref().ok_or("--lang rust|java|ts|python is required")?;
             let lang = oliviadb_schema::codegen::Lang::from_word(lang).ok_or_else(|| format!("--lang {lang}: rust, java, ts or python"))?;
             let dir = a.out.clone().ok_or("--out DIR is required")?;
-            let mut opts = oliviadb_schema::codegen::dsl::DslOptions { profile: a.profile.clone(), package: a.package.clone(), ..Default::default() };
+            if a.spring && lang != oliviadb_schema::codegen::Lang::Java {
+                return Err("--spring is for --lang java".into());
+            }
+            let mut opts = oliviadb_schema::codegen::dsl::DslOptions {
+                profile: a.profile.clone(),
+                package: a.package.clone(),
+                validation: a.validation,
+                spring: a.spring,
+                ..Default::default()
+            };
             if let Some(x) = &a.sdk {
                 if lang != oliviadb_schema::codegen::Lang::Rust {
                     return Err("--sdk is for --lang rust".into());
@@ -283,6 +302,7 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
                 return Err(format!("no profile {n}"));
             }
             let r = oliviadb_schema::check::check(&sc, a.profile.as_deref());
+            w(out, &oliviadb_schema::check::declaration_lines(&sc, a.profile.as_deref()))?;
             w(out, &oliviadb_schema::check::to_text(&r))?;
             Ok(if r.iter().any(|x| x.fails) { 2 } else { 0 })
         }

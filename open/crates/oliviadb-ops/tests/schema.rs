@@ -200,3 +200,89 @@ fn help_prints_the_usage() {
     let (c, o) = oliviadb(&["backup", "--help"]);
     assert!(c == 0 && o.contains("oliviadb backup  --store") && o.contains("--server-dir") && !o.contains("oliviadb restore"), "{o}");
 }
+
+#[test]
+fn check_warns_of_declarations_with_no_effect_and_profile_check_lists_scope_and_approval() {
+    // Issue 129: these pass the check and work; the warnings say what has no effect or costs.
+    let d = tmp("warn");
+    let f = d.join("w.olv");
+    std::fs::write(
+        &f,
+        r#"schema w version 1
+aggregate Doc {
+  key id: string(4)
+  1 name: string(8)
+  2 blob: bytes(100000)
+  child Line [n: int32] { 1 qty: int16 }
+}
+index line_by_qty on Doc/Line(qty) unique async
+profile loader for service "loader" {
+  txn scope cross on (Doc)
+  get Doc/{id}
+  insert Doc fields(name)
+  update Doc/{id} fields(name) except Doc.id
+}
+profile agent for agent "agent" {
+  txn scope cross max 3 records
+  propose update Doc/{id} fields(name)
+}
+profile boss for service "boss" {
+  approve proposals of agent
+  get Doc/{id}
+}
+"#,
+    )
+    .unwrap();
+    let (c, o) = oliviadb(&["schema", "check", p(&f)]);
+    assert_eq!(c, 0, "{o}");
+    for want in [
+        "Doc.blob: a fixed width of 100000 bytes",
+        "index line_by_qty: unique async does not check uniqueness",
+        "profile loader: insert Doc fields(...) has no effect",
+        "profile loader: except Doc.id has no effect",
+    ] {
+        assert!(o.contains(want), "{want} in\n{o}");
+    }
+    let (c, o) = oliviadb(&["profile", "check", p(&f)]);
+    assert_eq!(c, 0, "{o}");
+    assert!(o.contains("scope loader: txn scope cross on (Doc)\n"), "{o}");
+    assert!(o.contains("scope agent: txn scope cross max 3 records\n"), "{o}");
+    assert!(o.contains("approve boss: approve proposals of agent\n"), "{o}");
+}
+
+#[test]
+fn codegen_spring_option_emits_java_repositories_and_rejects_other_languages() {
+    let d = tmp("spring-cg");
+    let f = d.join("shop.olv");
+    std::fs::write(
+        &f,
+        r#"schema shop version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+}
+index shelves_by_label on Shelf(label)
+profile app for service "app" {
+  get Shelf/{id}
+  list Shelf limit 100
+  insert Shelf
+  update Shelf/{id} fields(label)
+  delete Shelf/{id}
+  lookup shelves_by_label -> Shelf
+}
+"#,
+    )
+    .unwrap();
+    let out = d.join("java");
+    let (c, o) = oliviadb(&["codegen", p(&f), "--lang", "java", "--profile", "app", "--spring", "--out", p(&out)]);
+    assert_eq!(c, 0, "{o}");
+    let repo = std::fs::read_to_string(out.join("com/oliviadb/gen/shop/app/ShelfRepository.java")).unwrap();
+    assert!(repo.contains("interface ShelfRepository extends AggregateRepository<Shelf, String>"), "{repo}");
+    assert!(repo.contains("findByIdStartingWith(String prefix)"), "{repo}");
+    assert!(repo.contains("findByLabel(String label)"), "{repo}");
+    let cfg = std::fs::read_to_string(out.join("com/oliviadb/gen/shop/app/ShopRepositories.java")).unwrap();
+    assert!(cfg.contains("AggregateMapping<Shelf, String> shelfMapping()"), "{cfg}");
+
+    let (c, o) = oliviadb(&["codegen", p(&f), "--lang", "rust", "--profile", "app", "--spring", "--out", p(&d.join("rs"))]);
+    assert_eq!(c, 3, "{o}");
+}

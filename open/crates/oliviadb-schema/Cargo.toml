@@ -1,12 +1,11 @@
 [package]
 name = "oliviadb-schema"
-description = "OliviaDB schemas and access profiles: the aggregate/profile language, its IR and canonical JSON, evolution plans, profile checks and enforcement"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB schemas and access profiles: the aggregate/profile language, its IR and canonical JSON, evolution plans, profile checks and enforcement"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }

@@ -55,14 +55,15 @@ erasure: [operations, back up and restore](operations.md#back-up-and-restore).
 
 | Watch | Route | Who may call it |
 |---|---|---|
-| Is the process alive | `GET /healthz` | anyone |
-| Should it get traffic | `GET /readyz` (no answer while starting; on an HA node 503 unless it is the primary and not frozen) | anyone |
+| Is the process alive | `GET /healthz` (`{"status":"ok"}`; `"frozen"` with a `detail` naming the store, the failed operation and the error when writes are frozen: alive, reads work, writes are refused) | anyone |
+| Should it get traffic | `GET /readyz` (no answer while starting; 503 retryable while writes are frozen, on a single server too; on an HA node 503 unless it is the primary and not frozen) | anyone |
 | Requests, statuses, transactions | `GET /metrics` (Prometheus text) | a key with the `admin` profile |
 | Trees, caches, write freeze | `GET /v1/admin/stats` | `admin` |
-| Storage integrity | `GET /v1/admin/check` | `admin` |
+| Storage integrity | `GET /v1/admin/check` (a freeze is a `frozen` warning: `result` "warning", `exit_code` 1) | `admin` |
 | Who did what | the audit log (`audit_log` in the configuration) | the file's readers |
 
 What each prints and what to alert on: [operations, monitor](operations.md#monitor).
+For OTLP and per-request diagnostics, see [Observability and profiling](observability.md).
 
 ## Upgrades
 
@@ -77,6 +78,7 @@ named in the release notes and in the server's refusal when it is skipped (for e
 
 | I want to | Page |
 |---|---|
+| Follow a procedure step by step (install, backup, recovery, monitoring, incidents, hardening, capacity) | [Runbooks](runbooks/index.md) |
 | Run the container image, with every variable and volume | [The container image](docker.md) |
 | Back up, restore, check, rotate keys, monitor, upgrade | [Operations](operations.md) |
 | Keep serving when a machine fails | [High availability](ha.md) (Enterprise) |

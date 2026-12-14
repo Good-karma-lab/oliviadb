@@ -1,17 +1,22 @@
 [package]
 name = "oliviadb-dli"
-description = "OliviaDB: DL/I compatibility (DBD/PSB import, calls, PCB, SSA, status codes) over the OliviaDB engine"
+description = "Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library. OliviaDB: DL/I compatibility (DBD/PSB import, calls, PCB, SSA, status codes) over the OliviaDB engine"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+
+[features]
+# Opt-in fault injection for conformance mutation testing (docs/conformance-mutation.md).
+# Never enabled in default or release builds.
+conformance-mutation = []
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core" }
-oliviadb-schema = { path = "../oliviadb-schema" }
-parking_lot = "0.12"
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
+parking_lot = "0.13"
 
 [dev-dependencies]
 oliviadb-core = { path = "../oliviadb-core", features = ["test-iterator-work"] }

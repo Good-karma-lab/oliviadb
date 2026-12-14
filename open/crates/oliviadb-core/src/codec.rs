@@ -32,26 +32,35 @@ pub fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
 }
 
 pub fn get_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
-    let Some(s) = buf.get(*pos..*pos + 4) else {
+    let Some(end) = pos.checked_add(4) else {
         return corrupt("u32 past end");
     };
-    *pos += 4;
+    let Some(s) = buf.get(*pos..end) else {
+        return corrupt("u32 past end");
+    };
+    *pos = end;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 pub fn get_u64(buf: &[u8], pos: &mut usize) -> Result<u64> {
-    let Some(s) = buf.get(*pos..*pos + 8) else {
+    let Some(end) = pos.checked_add(8) else {
         return corrupt("u64 past end");
     };
-    *pos += 8;
+    let Some(s) = buf.get(*pos..end) else {
+        return corrupt("u64 past end");
+    };
+    *pos = end;
     Ok(u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 pub fn get_bytes<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
-    let Some(s) = buf.get(*pos..*pos + n) else {
+    let Some(end) = pos.checked_add(n) else {
         return corrupt("bytes past end");
     };
-    *pos += n;
+    let Some(s) = buf.get(*pos..end) else {
+        return corrupt("bytes past end");
+    };
+    *pos = end;
     Ok(s)
 }
 
@@ -81,5 +90,10 @@ mod tests {
         }
         let mut p = 0;
         assert!(get_varint(&[0x80, 0x80], &mut p).is_err());
+        let mut p = 1;
+        assert!(get_bytes(&[1, 2, 3], &mut p, usize::MAX).is_err());
+        let mut p = usize::MAX;
+        assert!(get_u32(&[1, 2, 3, 4], &mut p).is_err());
+        assert!(get_u64(&[1, 2, 3, 4, 5, 6, 7, 8], &mut p).is_err());
     }
 }

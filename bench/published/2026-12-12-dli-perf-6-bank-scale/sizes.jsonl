@@ -1,0 +1,6 @@
+{"run":"size-2k","target":"olivia-offline-load","customers":2000,"segments":171123,"store_kb":13920,"bytes_per_segment":83.3,"load_s":1.2,"host_load":"load average 91-102 (shared machine, other workers building)"}
+{"run":"size-2k","target":"pg-copy","customers":2000,"segments":171123,"bytes":32391168,"bytes_per_segment":189,"copy_s":1,"fk_s":1,"host_load":"as above"}
+{"run":"size-20k","target":"olivia-offline-load","customers":20000,"segments":1715744,"store_kb":150812,"bytes_per_segment":90.0,"load_s":13.1,"host_load":"load average 91-102"}
+{"run":"size-20k","target":"pg-copy","customers":20000,"segments":1715744,"bytes":306855936,"bytes_per_segment":178,"copy_s":9,"fk_s":3,"checkpoint_s":1,"host_load":"load average 91-102"}
+{"run":"size-10m","target":"olivia-offline-load","customers":116900,"segments":10013916,"store_kb":785316,"bytes_per_segment":80.3,"load_s":62,"loader_max_rss_bytes":3086827520,"generator_s":53,"extract_bytes":1676745225,"host_load":"load average 90-100"}
+{"run":"size-10m","target":"pg-copy","customers":116900,"segments":10013916,"bytes":1779195904,"bytes_per_segment":177,"copy_s":60,"fk_s":16,"checkpoint_s":1,"host_load":"load average 90-100"}

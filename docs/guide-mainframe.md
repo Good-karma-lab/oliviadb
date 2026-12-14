@@ -1,124 +1,105 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Guide: migrate from the mainframe (IMS DL/I)
+# Runbook: move an IMS DB application off the mainframe
 
-IMS databases are trees of segments in hierarchic sequence. OliviaDB stores trees in that
-same order, so a DL/I application moves without being rewritten: its DBDs and PSBs are
-read as they are, its data is reloaded from IMS unloads, and its COBOL, PL/I, C or Java
-programs keep calling `CBLTDLI` against `liboliviadb_dli`. New applications then reach the
-same data over the network API, under profiles. This guide is the order to do it in.
+This runbook takes a team with an IMS DB application (COBOL, PL/I or assembler programs that
+make DL/I calls, their DBDs and PSBs, perhaps HDAM randomizing routines, secondary indexes,
+logical relationships and GSAM data sets) from the first inventory to production on OliviaDB,
+and on to running it. The data stays hierarchical and the programs keep their DL/I calls:
+nothing is turned into tables, nothing is rewritten.
+
+## What you keep, what changes
+
+| You keep | What changes |
+|---|---|
+| The DBDGEN and PSBGEN sources, as they are | They are read by OliviaDB from a directory, not generated into control blocks |
+| The data's hierarchy, keys, segment bytes and field formats | It lives in a store (a directory) instead of VSAM or OSAM data sets |
+| The programs' DL/I calls, SSAs, PCB masks and status codes | The program links `liboliviadb_dli` instead of the IMS language interface, and a small host schedules the PSB as the region controller does |
+| Batch steps and online sharing | A batch step runs the program in its own process; shared work goes through `oliviadb-server` |
+
+What OliviaDB does not have, and what each edition has, is listed in stage 1. OliviaDB
+refuses what it does not have with a status or an error that names it, never with a blank
+status for something that did not happen.
+
+## The stages
 
 <figure class="olv-diagram" markdown>
 
---8<-- "docs/assets/diagrams/ims-to-aggregate.svg"
+--8<-- "docs/assets/diagrams/mainframe-runbook.svg"
 
-<figcaption>IMS segments become node types of an aggregate: the DBD's hierarchy is the aggregate's, the PSB's sensitivity is the profile's</figcaption>
+<figcaption>The nine stages of the move. A mismatch found in stage 6 goes back to the data or the programs; the cut-over comes only after parity holds</figcaption>
 </figure>
 
-## 1. Take the definitions over
-
-DBDGEN and PSBGEN sources are the input, unchanged: the DL/I layer parses them itself
-(`lib/*.dbd`, `lib/*.psb`). `oliviadb schema export` shows them in the schema language,
-the form new applications and profiles are written in (every attribute without a place in
-the schema language is kept in `ims` members, so nothing is lost):
-
-<!-- test: guide-mainframe/lib/PARTDB.dbd -->
-```text
-         DBD   NAME=PARTDB,ACCESS=(HIDAM,VSAM)
-         SEGM  NAME=PART,PARENT=0,BYTES=20
-         FIELD NAME=(PARTNO,SEQ,U),BYTES=6,START=1
-         FIELD NAME=DESC,BYTES=14,START=7
-         SEGM  NAME=STOCK,PARENT=PART,BYTES=10
-         FIELD NAME=(LOC,SEQ,U),BYTES=4,START=1
-         FIELD NAME=QTY,BYTES=6,START=5
-         DBDGEN
-         FINISH
-         END
-```
-
-<!-- test: guide-mainframe/lib/PARTPSB.psb -->
-```text
-         PCB   TYPE=DB,DBDNAME=PARTDB,PROCOPT=A,KEYLEN=10
-         SENSEG NAME=PART,PARENT=0
-         SENSEG NAME=STOCK,PARENT=PART
-         PSBGEN LANG=COBOL,PSBNAME=PARTPSB
-         END
-```
-
-<!-- test: guide-mainframe/01-export.sh -->
-```sh
-oliviadb schema export --lib lib --name parts > parts.olv
-oliviadb schema check parts.olv
-cat parts.olv
-```
-
-The DBD becomes `aggregate PARTDB root PART` with `STOCK` as a child type; the PSB becomes
-`profile PARTPSB for program "PARTPSB"` with one grant per segment and processing option.
-The keys keep the DL/I format (`format 1`: the sequence field's bytes), so the database is
-served by the DL/I layer, to programs, to the read-only HTTP view and to SQL; native
-aggregates of the network API take typed keys (format 2).
-
-## 2. Move the data
-
-| From | With | Notes |
+| Stage | You finish with | Page |
 |---|---|---|
-| An HD Reorganization Unload, HISAM, SHISAM, DEDB unload | `oliviadb-migrate load --format hd\|hisam\|shisam\|dedb --dbd NAME --in FILE` | OliviaDB Enterprise; keys, secondary indexes and logical relationships rebuilt ([operations](operations.md#ims-unloads-and-data-sets-oliviadb-migrate-load-format)) |
-| OliviaDB's text extract | `oliviadb load --store DIR --lib DIR --in FILE` | every build; lossless, layouts kept ([operations](operations.md#text-extract-and-load-oliviadb-extract-oliviadb-load)) |
-| A live IMS database, kept in step | the replica (change capture applied in order) | OliviaDB Enterprise ([status](status.md)) |
+| 1. Assess | an inventory of databases, PSBs, programs and interfaces; each part marked open core, Enterprise, refused or planned; a size estimate | [Assess](mainframe/assess.md) |
+| 2. Prepare the target | a server (or the in-process library) with TLS, one API key per job, grants per PSB, the stores' layout decided | [Prepare the target](mainframe/target.md) |
+| 3. Import the definitions | every DBD and PSB read without error, randomizing modules registered | [Import the definitions](mainframe/definitions.md) |
+| 4. Move the data | each database loaded, segment counts and contents equal to the source | [Move the data](mainframe/data.md) |
+| 5. Run the programs | the programs built against the library and run in process and through the server | [Run the programs](mainframe/programs.md) |
+| 6. Prove parity | the same call log and the same data on both systems, program by program | [Prove parity](mainframe/parity.md) |
+| 7. Cut over | IMS frozen, the final load checked, the jobs switched, a rollback plan | [Cut over](mainframe/cutover.md) |
+| 8. Operate | backups, point-in-time recovery, monitoring, upgrades, tuning | [Operate](mainframe/operate.md) |
+| 9. Open the data | new applications and agents reading the same data under views | [Open the data](mainframe/new-apps.md) |
 
-Data stays in its encoding (EBCDIC by default, `--ascii` for ASCII programs): packed and
-zoned decimals, binary fields and the bytes outside any field are kept as IMS wrote them.
-`oliviadb check` verifies a loaded store (pointers, indexes, logical relationships).
+When something goes wrong at any stage: [troubleshooting](mainframe/troubleshooting.md), the
+status codes and errors seen after a move with their usual causes.
 
-## 3. Run the programs
+## What is in which edition, and what is planned
 
-**In process**, as a batch job runs today: the program (GnuCOBOL, C; Rust, Java and Python
-through their bindings) links `liboliviadb_dli`, which opens the store directly, schedules the
-PSB and takes the calls. One process owns a store at a time. Step by step, with a COBOL
-program, a C host and the bindings: [Start: a COBOL DL/I
-program](dli-quickstart.md).
+| | Open core (Apache-2.0) | OliviaDB Enterprise | Planned |
+|---|---|---|---|
+| Full-function databases: HDAM, HIDAM, HISAM, SHISAM, HSAM, SHSAM, GSAM, secondary indexes, logical relationships | yes | yes | |
+| Fast Path (DEDB, MSDB), HALDB (PHDAM, PHIDAM, PSINDEX) | refused, naming the extension | yes ([Fast Path and HALDB](fastpath-haldb.md)) | |
+| Loading OliviaDB's own formats (text extract, portable unload, NDJSON, CSV, Parquet) | yes | yes | |
+| Reading IMS unloads (HD Reorganization Unload, HISAM, SHISAM, DEDB) | no | `oliviadb-migrate load` | |
+| A high-availability pair | no: one node | yes ([high availability](ha.md)) | |
+| A database kept in step with IMS while IMS still runs (initial load plus change capture) for a cut-over with a short freeze | no | no | [#180](https://github.com/OliviaDB/oliviadb/issues/180), release 0.6.0 |
+| Data set groups (segment types stored apart, as `DATASET` statements declare) | no | no | [#204](https://github.com/OliviaDB/oliviadb/issues/204), release 0.5.0 |
+| A compatibility matrix generated from the tests | the [status code coverage](dli-coverage.md) page today | | [#206](https://github.com/OliviaDB/oliviadb/issues/206), release 0.6.0 |
 
-**Through one server**, as online programs share IMS: `oliviadb-server` holds the stores
-(`dli.programs` in its configuration, or `OLIVIADB_DLI_PROGRAMS` in the image), and every
-program's library sends its calls there (`OLIVIADB_DLI_SERVER=host:7655` or a Unix
-socket). Programs are isolated as IMS's program isolation isolates them; a deadlock ends one
-with BC or U0777; a program whose connection drops is backed out to its last commit point
-([DL/I programs](network-api.md#dli-programs), [client mode](integration.md#c-abi-version-14-client-mode)).
+Planned means not in this build: plan without it, and do not schedule a cut-over that needs it.
 
-**COBOL compilers.** GnuCOBOL is tested (CI on Ubuntu 24.04, and macOS arm64). Programs
-call `CBLTDLI` with the parameter count first or without it, as on IMS; on Apple arm64 the
-library has fixed-argument entry points for callers that do not use the variadic
-convention ([platforms](platforms.md)).
+## The rehearsal
 
-## 4. What is covered, what is not
+Every stage page carries one part of a rehearsal you can run on a laptop: a parts database
+(`PARTDB`, HIDAM) and an orders database (`ORDDB`, HDAM with the installation's randomizing
+module `ORDRAND`), a COBOL report program, a server with TLS, a load, a parity check, a
+cut-over and a day of operation. The pages' blocks run in CI, in order, in one empty directory
+(`tools/docs-snippets.py`, group `guide-mainframe`): what they print is what the pages show.
 
-* **Covered**: full-function databases (HDAM, HIDAM, HISAM, SHISAM, HSAM, SHSAM, GSAM, secondary INDEX and LOGICAL databases),
-  the database calls (GU, GN, GNP and hold forms, ISRT, REPL, DLET), SSAs with command
-  codes and boolean qualification, secondary indexes, logical relationships, variable-length
-  segments, your own HDAM randomizing routines, FLD, and the system service calls CHKP, XRST, ROLL,
-  ROLB, ROLS, SETS, SETU, SYNC, INIT, INQY, LOG, DEQ, STAT, SNAP, RLSE. Every status code, row
-  by row, with its test or the reason it cannot occur: [status code coverage](dli-coverage.md).
-* **Extensions (OliviaDB Enterprise)**: Fast Path (DEDB, MSDB), HALDB, the IMS unload
-  readers, change capture from IMS logs.
-* **Not there**: the transaction manager (message queues, MPP/IFP regions, terminals),
-  EXEC DLI command-level programs (a host translates them to calls), the CICS DL/I interface,
-  the IMS catalog database (GUR is refused), the Utility Control Facility. A program that
-  needs one of them gets a status or error that names it, never a silent success.
+What you need for the rehearsal:
 
-## 5. Open the data to new applications
+* a release archive of OliviaDB for your platform ([run the server](run.md)), with
+  `OLIVIADB_HOME` pointing at the unpacked directory and that directory on `PATH`:
 
-Once the data is in OliviaDB, new code reads it without touching the programs:
+    ```sh
+    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.0-x86_64-unknown-linux-gnu
+    export PATH=$OLIVIADB_HOME:$PATH
+    ```
 
-* **HTTP and the native protocol**, read only, under a view PSB with field masks and row
-  rules: `GET /v1/dli/PARTDB/PART/P00011` ([DL/I databases](network-api.md#dli-databases)).
-* **SQL**: the [SQL projection](sql.md) serves the databases as read-only tables over the
-  PostgreSQL protocol, for reports and BI tools.
-* **AI agents** read through agent PSBs and MCP ([agent data access](agent-data.md));
-  field meanings can be derived from the COBOL copybooks ([semantic catalog](semantic-catalog.md)).
+* GnuCOBOL 3.1 or later (`cobc`), a C compiler, `curl`, `openssl`, `awk`.
+
+For the shorter path of one program through one database, read [Start: a COBOL DL/I
+program](dli-quickstart.md) first; this runbook assumes it.
+
+## Roles and order of work
+
+| Who | Does |
+|---|---|
+| The IMS database administrator | the DBD, PSB and randomizer sources (stage 1, 3), the unloads and the freeze (4, 7) |
+| The application team | the programs, their hosts and job scripts (5), the reference runs and the comparison (6) |
+| Operations | the server, keys and certificates (2), backups and monitoring (8) |
+| Security | the API keys, grants and view PSBs (2, 9) |
+
+Move one database and the programs that use it at a time, and run stages 4 to 6 for each
+before the cut-over of any. A program that uses several databases moves with all of them.
 
 !!! agent "Ask your agent"
     ```text
-    Using the oliviadb-migrate skill, take the DBDs and PSBs in ims/lib, export them to the
-    schema language, load the HD unload in ims/unload/PARTDB.unl into a new store, check it,
-    and run the COBOL program src/PARTUPD.cbl against it with GnuCOBOL, first in process,
-    then through a local server.
+    Using the oliviadb-migrate skill, read the runbook "Move an IMS DB application off the
+    mainframe" and make a migration plan for the IMS application in ims/ (DBDs and PSBs in
+    ims/lib, programs in ims/src): which databases move together with which programs, in what
+    order, what each needs from the open core or from OliviaDB Enterprise, and what depends
+    on planned work (#180, #204). Write the plan to docs/migration-plan.md, one section per
+    stage, and list the checks that prove each stage done.
     ```

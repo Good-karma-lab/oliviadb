@@ -133,7 +133,7 @@ fn server(dir: &Path) -> (tokio::runtime::Runtime, Arc<oliviadb_server::App>, Pa
         runtime: oliviadb_dli::Runtime::ASCII_BE,
         views: vec![],
         randomizers: vec![],
-        programs: Some(oliviadb_server::dli_programs::ProgramsConfig { unix: None, lock_timeout: None, grants }),
+        programs: Some(oliviadb_server::dli_programs::ProgramsConfig { unix: None, lock_timeout: None, grants, ..Default::default() }),
     };
     let dli = oliviadb_server::dli::Dli::open(&cfg).unwrap();
     let mem = Arc::new(oliviadb_memory::Memory::open(oliviadb_memory::Config::new(dir.join("mem"), oliviadb_testkit::key("master-4"))).unwrap());

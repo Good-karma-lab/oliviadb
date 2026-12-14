@@ -74,23 +74,63 @@ def handler(store):
                     k = self.path[len("/v1/aggregates/"):]
                     if k not in store.recs:
                         return self.reply(404)
-                    val, ver = store.recs[k]
-                    return self.reply(200, {"fields": {"val": val}, "version": ver})
+                    fields, ver = store.recs[k]
+                    return self.reply(200, {"fields": dict(fields), "version": ver})
+                if method == "GET" and self.path.startswith("/v1/lookup/"):
+                    ix, _, qs = self.path[len("/v1/lookup/"):].partition("?")
+                    params = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
+                    want = params.get("key", "")
+                    field_name = "tag" if ix == "idx_by_tag" else "code"
+                    res = [{"path": p} for p, (f, _) in store.recs.items() if f.get(field_name) == want]
+                    return self.reply(200, {"results": res})
                 if method == "POST" and self.path.startswith("/v1/aggregates/"):
                     k = self.path[len("/v1/aggregates/"):]
                     if k in store.recs:
                         return self.reply(409)
-                    store.recs[k] = (body["fields"]["val"], 1)
+                    store.recs[k] = (dict(body["fields"]), 1)
                     return self.reply(201, {})
                 if method == "POST" and self.path == "/v1/txn":
                     ops = body["ops"]
                     for o in ops:
-                        if o["op"] == "unchanged" and store.recs[o["path"]][1] != o["since"]:
+                        if o["op"] == "unchanged":
+                            if o["path"] not in store.recs or store.recs[o["path"]][1] != o["since"]:
+                                return self.reply(412)
+                        elif o["op"] == "insert" and o["path"] in store.recs:
                             return self.reply(409)
+                    # Enforce unique code across UniqBranch nodes if present.
+                    owners = {f["code"]: p for p, (f, _) in store.recs.items() if "/UniqBranch/" in p and "code" in f}
+                    for o in ops:
+                        if o["op"] == "update" and "/UniqBranch/" in o["path"] and "code" in o["fields"]:
+                            old_code = store.recs[o["path"]][0].get("code")
+                            if old_code in owners and owners[old_code] == o["path"]:
+                                del owners[old_code]
+                            nc = o["fields"]["code"]
+                            if nc in owners and owners[nc] != o["path"]:
+                                return self.reply(409, {"type": "conflict", "detail": "unique"})
+                            owners[nc] = o["path"]
                     for o in ops:
                         if o["op"] == "update":
-                            store.recs[o["path"]] = (o["fields"]["val"], store.recs[o["path"]][1] + 1)
-                    return self.reply(200, {})
+                            cur, ver = store.recs[o["path"]]
+                            nxt = dict(cur)
+                            nxt.update(o["fields"])
+                            store.recs[o["path"]] = (nxt, ver + 1)
+                        elif o["op"] == "insert":
+                            store.recs[o["path"]] = (dict(o["fields"]), 1)
+                        elif o["op"] == "delete":
+                            p = o["path"]
+                            if p in store.recs:
+                                del store.recs[p]
+                            for k in [k for k in store.recs if k.startswith(p + "/")]:
+                                del store.recs[k]
+                            if "/Target/" in p:
+                                root, tid = p.split("/Target/", 1)
+                                dep_prefix = f"{root}/Dep/"
+                                doomed = [k for k, (f, _) in store.recs.items() if k.startswith(dep_prefix) and f.get("target") == tid]
+                                for dk in doomed:
+                                    del store.recs[dk]
+                                    for sk in [k for k in store.recs if k.startswith(dk + "/")]:
+                                        del store.recs[sk]
+                    return self.reply(200, {"attempts": 1})
             self.reply(400)
 
         def do_GET(self):
@@ -189,6 +229,63 @@ class Workload(unittest.TestCase):
         # run must fail rather than write the short history.
         with self.assertRaises(subprocess.CalledProcessError):
             run([], keys=2)
+
+    def test_mutation_patch_applies_cleanly(self):
+        root = os.path.abspath(os.path.join(HERE, "..", ".."))
+        p = subprocess.run(["git", "apply", "--check", "tools/elle/mutation.patch"], cwd=root, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, f"tools/elle/mutation.patch does not apply:\n{p.stderr}")
+
+    def test_broken_mutation_patch_fails_with_clear_message(self):
+        root = os.path.abspath(os.path.join(HERE, "..", ".."))
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as f:
+            f.write("--- a/open/crates/oliviadb-server/src/native/write.rs\n"
+                    "+++ b/open/crates/oliviadb-server/src/native/write.rs\n"
+                    "@@ -1,3 +1,4 @@\n"
+                    " nonexistent context line\n"
+                    "+broken mutation\n")
+            bad_patch = f.name
+        try:
+            env = dict(os.environ, ELLE_MUTATION_PATCH=bad_patch)
+            p = subprocess.run(["sh", "tools/elle/run.sh", "--mutation"], cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("failed to apply", p.stderr)
+        finally:
+            os.unlink(bad_patch)
+
+
+def run_hotroot(case, faults=(), clients=2, txns=8, extra=(), keys=6, model="list-append"):
+    store = Store(faults)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler(store))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "h.edn")
+            p = subprocess.run(
+                [sys.executable, os.path.join(HERE, "hotroot_workload.py"), "--url", f"http://127.0.0.1:{srv.server_address[1]}", "--key", "k",
+                 "--case", case, "--model", model, "--clients", str(clients), "--txns", str(txns), "--keys", str(keys), "--out", out, *extra],
+                capture_output=True, timeout=120)
+            if p.returncode != 0:
+                raise subprocess.CalledProcessError(p.returncode, "hotroot_workload.py", p.stdout, p.stderr.decode()[-2000:])
+            with open(out) as f:
+                lines = f.read().splitlines()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    return store, lines
+
+
+class HotRootWorkload(unittest.TestCase):
+    def test_all_hotroot_cases_run_and_emit_valid_history(self):
+        for case in ("plain", "disjoint", "sec-index", "uniq-index", "cascade"):
+            _, lines = run_hotroot(case, clients=2, txns=8, keys=6)
+            self.assertEqual(len(lines), 16, f"case {case}: expected 8 invoke + 8 completion lines")
+
+    def test_disjoint_fails_when_abort_rate_exceeds_limit(self):
+        # Injecting a 412 conflict on a disjoint client commit must fail the abort-rate check.
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            run_hotroot("disjoint", faults=[("POST", "/v1/txn", 412)], clients=2, txns=4, extra=("--max-abort-rate", "0.0"))
+        self.assertIn("abort rate", ctx.exception.stderr)
 
 
 if __name__ == "__main__":

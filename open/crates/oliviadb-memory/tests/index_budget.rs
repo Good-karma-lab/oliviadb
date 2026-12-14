@@ -89,6 +89,7 @@ fn five_times_the_budget_of_episodes_stays_within_it() {
     let open = |t: &str| Db::open(OsVfs::arc(), d.join(t).to_str().unwrap(), opts.clone(), Arc::new(SystemClock)).unwrap();
     let mut c = Config::new(&d, oliviadb_testkit::key("master-8"));
     c.index_budget_bytes = budget;
+    c.allow_format_upgrade = true; // trees written without a mark
     let m = Memory::open_with_trees(c, open("durable"), open("session")).unwrap();
     let words = ["harbour", "violin", "orchard", "ledger", "glacier", "pepper", "canyon", "lantern", "meadow", "quartz"];
     let q = |text: &str| Recall {

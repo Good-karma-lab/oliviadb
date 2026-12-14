@@ -62,13 +62,13 @@ HTTP, then the facades. All of them end in one server and one access profile.</f
 | 1 | **Native binary protocol** ([spec](spec/native-protocol.md)): length-prefixed frames on one TLS connection, rows decoded per field | services in Rust, Java, Node.js, Python (typed clients) | `"native_listen": "0.0.0.0:7655"`; a Unix socket: `"native_socket"`; plain text off loopback only with `"native_plaintext_remote": true`; limits `native_limits`; image `OLIVIADB_NATIVE=1` | leave `native_listen` out |
 | 1 | **MCP** ([MCP server](mcp.md)): `POST /mcp`, or stdio | AI agents | always with the server; stdio: run `oliviadb-mcp` | do not give keys the `read` or `memory` profile; data tools: `"mcp_data": false` |
 | 2 | **DL/I** ([quick start](dli-quickstart.md)): `CBLTDLI`, `AIBTDLI`, `PLITDLI`, `ASMTDLI` | IMS programs | in process: link `liboliviadb_dli`; through the server: a `dli` section, `OLIVIADB_DLI_SERVER` in the program | leave out the `dli` section |
-| 3 | **SQL** ([SQL projection](sql.md)): PostgreSQL wire protocol | psql, JDBC, BI tools | an `sql` section with `listen` and `users`; image: on unless `OLIVIADB_SQL=0` | leave out `sql` |
+| 3 | **SQL** ([SQL projection](sql.md)): PostgreSQL wire protocol | psql, JDBC, BI tools | an `sql` section with `listen` and `users`; image: on with the demo or custom SQL paths | leave out `sql` |
 | 3 | **HTTP and JSON** ([network API](network-api.md)) | any language; scripts; browsers | always (`listen`, `tls`, `api_keys` or `jwt`) | not available; listen on `127.0.0.1` or publish no port |
 | 4 | **Redis protocol** ([facades](facades.md)) | applications written for Redis | `"resp_listen": "0.0.0.0:6380"` | leave out |
 | 4 | **Mem0-compatible routes** ([network API](network-api.md#mem0-compatible-api)) | agent frameworks written against Mem0 | on with the HTTP API; no separate switch | give the keys no `memory` profile |
 
 What to use when: [Protocols](protocols.md) compares them (what each reads, writes, latency,
-default port). The native protocol reads whole aggregates fastest; MCP is the agent's way;
+default port). The native protocol read whole aggregates at the highest rate in the [measurements](performance.md); MCP is the agent's way;
 DL/I keeps IMS programs unchanged; SQL and HTTP are for reports and other languages.
 
 !!! agent "Ask your agent"
@@ -303,6 +303,7 @@ oliviadb profile check shop.olv
 <!-- test: schema-features/01-check.out -->
 ```text
 shop.olv: ok, 1 aggregates, 1 indexes, 2 profiles
+scope teller: txn scope cross on (Customer) max 2 records
 ok   teller: get Customer/{id} -> key
 ok   teller: update Customer/{id} fields(balance) -> key
 ok   teller: lookup order_by_status -> Customer -> index order_by_status
@@ -317,8 +318,12 @@ select who is under which. `"environment": "production"` (default) gives a calle
 profile no data; `"staging"` honours `mode observe` and lets callers without a profile through,
 recording each call a profile would have refused. API keys are stored as SHA-256
 (`oliviadb-server --hash-key`); `jwt` takes OAuth tokens (`tenant_claim`, `teams_claim`,
-`attr_claims`). `audit_log` writes each refusal and each several-record transaction as a JSON
-line. Reference: [The schema language](schema-language.md#profiles).
+`attr_claims`). Write `attr_claims` as an object from JWT claim name to profile attribute
+name, for example `"attr_claims": {"department": "branch"}` makes the string claim
+`department` available to a row rule as `$user.branch`. A list or a non-string value
+stops startup. An empty tenant claim is refused with 401; only an absent claim can use
+`default_tenant`. `audit_log` writes each refusal and each several-record transaction as a
+JSON line. Reference: [The schema language](schema-language.md#profiles).
 
 !!! agent "Ask your agent"
     ```text
@@ -449,7 +454,7 @@ a DBD/PSB can also be written as DL/I calls, beside the programs that use it.</f
 | `oliviadb-server` | `"sql": {"listen": "127.0.0.1:5433", "users": [...]}` | leave out `sql` |
 | SQL writes | `"sql": {..., "writes": true}`; image `OLIVIADB_SQL_WRITES=1` | `"writes": false` (default): SQLSTATE 25006 |
 | a store no server holds | `oliviadb-sql-server --config sql.json` | stop the process |
-| the image | on by default, port 5432 (`OLIVIADB_SQL_USER`, `OLIVIADB_SQL_PASSWORD`) | `OLIVIADB_SQL=0` |
+| the image | on with the demo or custom SQL paths, port 5432 (`OLIVIADB_SQL_USER`, `OLIVIADB_SQL_PASSWORD`) | `OLIVIADB_SQL=0` |
 | an HA pair (Enterprise) | `oliviadb-ha-node ... --sql sql.json` | leave out `--sql` |
 
 Reference and the first session: [The SQL projection](sql.md).
@@ -474,7 +479,7 @@ server over the native protocol.</figcaption>
 |---|---|---|
 | **In process** | `liboliviadb_dli` opens the store itself: the fastest path, one process per store | the program uses `oliviadb_open(dir, sync)` |
 | **Through the server** | the same library in client mode: many programs share the databases with program isolation | the server's `dli` section (`store`, `library`, `databases`, `runtime`, `views`, `randomizers`, `programs` with `unix`, `lock_timeout_s`, `grants`); the program sets `OLIVIADB_DLI_SERVER` (`host:port` or `unix:/path`), `OLIVIADB_DLI_KEY` or `OLIVIADB_DLI_KEY_FILE`, `OLIVIADB_DLI_CA_FILE`, `OLIVIADB_DLI_SERVER_NAME`, `OLIVIADB_DLI_STORE`; image: `OLIVIADB_DLI_STORE`, `OLIVIADB_DLI_LIBRARY`, `OLIVIADB_DLI_PROGRAMS` ...; `oliviadb serve` for a stand-alone server |
-| **Read-ahead** | the server runs a program's next GN or GNP calls ahead and sends the results with the answer; another program never waits for a record read ahead beyond the first program's position | `OLIVIADB_DLI_READ_AHEAD` (default 64 calls; `0` off), or the connect option `read_ahead` |
+| **Read-ahead** | the server runs a program's next GN or GNP calls ahead and sends the results with the answer; another program never waits for a record read ahead beyond the first program's position | `OLIVIADB_DLI_READ_AHEAD` (the window follows the program, up to 1024; `0` off), `OLIVIADB_DLI_RECORD_PREFETCH=0` (the whole record after a GU off), `OLIVIADB_DLI_PATTERN=0` (call patterns off: a dossier of several segment types in one request once its shape is learned), or the connect options `read_ahead`, `record_prefetch`, `pattern` |
 | **Group commit** | a sync point writes its unit of work to the log without syncing; one log sync makes every commit before it durable; the call returns, and the locks go, only once its commit is durable | always on, in process and through the server; there is no switch |
 
 Retrievals (GU, GN, GNP and their hold forms) run with the DL/I system shared rather than
@@ -565,7 +570,7 @@ writes, and a read-only console.</figcaption>
 | Backup | `oliviadb backup --server-dir DIR --out DIR`, `oliviadb restore --backup DIR --server-dir NEWDIR` while the server writes | | [Operations](operations.md#back-up-and-restore) |
 | Integrity check | `oliviadb check`; `GET /v1/admin/check` | | [Operations](operations.md#integrity-check-oliviadb-check) |
 | Console | `GET /console` (read-only; the key you type stays in the tab) | do not publish the port | [Container image](docker.md) |
-| Limits | `http_limits`, `native_limits`, `watch_limits`, `stream_limits`, `change_interval_ms`, `txn_limits`, `cache_mb`, `recall_index_mb` | | [Limits](limits.md) |
+| Limits | `http_limits`, `native_limits`, `watch_limits`, `stream_limits`, `change_interval_ms`, `txn_limits`, `memory_query`, `cache_mb`, `recall_index_mb` | | [Limits](limits.md) |
 | TLS, keys | `tls`, `api_keys`, `jwt`, `public_url` | plain text only on loopback | [Network API](network-api.md#turn-it-on-change-it-turn-it-off) |
 
 !!! agent "Ask your agent"

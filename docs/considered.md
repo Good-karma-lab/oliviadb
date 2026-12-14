@@ -45,7 +45,9 @@ differ from DL/I databases in their physical order.
 
 **Why not now.** Measured on core `page-fast` in 4-CPU containers (`docs/benchmarks.md`,
 2026-12-03): the whole-record read is OliviaDB's strongest workload (1.55 times
-PostgreSQL's throughput); the listing is at 0.80 to 0.82. Most of the listing's remaining
+PostgreSQL's throughput). (The final series of 2026-12-08
+measured the whole record at 1.78 over the native protocol:
+[evidence](performance.md).) Most of the listing's remaining
 cost is the search inside blocks during each seek (44 % of the read in a profile), which
 can be made cheaper without changing the storage format. Type clustering would trade the
 first for the second and change the format of every native store (a migration for each).
@@ -59,7 +61,7 @@ process on whole-record reads, listings and subtree deletes before any format ch
 
 **The question.** `oliviadb profile check` warns of a `get Type/{id}/**` grant over a child
 type that can grow without a bound, because a tree read of a record over 1000 nodes is
-refused (422). It decides from what the profile does (it pages through the type), not from
+cut at 1000 (its `next` names what was left). It decides from what the profile does (it pages through the type), not from
 the schema, which does not say how many children a type has. A declared bound would let the
 warning be exact: bounded children are counted into the subtree's worst case, unbounded ones
 named.

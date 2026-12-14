@@ -12,12 +12,17 @@ type Res<T> = Result<T, SyntaxError>;
 /// `node/A/B/C`, `field/A/B/name`, `index/I`, `profile/P`, `grant/P/<n>`,
 /// `rows/P/<n>`, `mask/P/<n>`); the checks of [`crate::validate`] report under the same
 /// keys.
+/// The deepest nesting of child blocks (the node types an aggregate holds).
+const MAX_DEPTH: usize = 254;
+
 pub type Spans = std::collections::HashMap<String, (usize, usize)>;
 
 struct P {
     t: Vec<Token>,
     i: usize,
     spans: Spans,
+    /// How many child blocks are open: the parser recurses once per block.
+    depth: usize,
 }
 
 impl P {
@@ -317,9 +322,13 @@ impl P {
         let name = self.name("a field name")?;
         self.p(":")?;
         let ty = self.ty()?;
-        let mut f = Field { number, name, ty, pii: None, label: None, description: None, ims: None };
+        let mut f = Field { number, name, ty, optional: false, backfill: None, pii: None, label: None, description: None, ims: None };
         loop {
-            if self.eat_word("pii") {
+            if self.eat_word("optional") {
+                f.optional = true;
+            } else if self.eat_word("backfill") {
+                f.backfill = Some(self.string("a backfill value in its text form")?);
+            } else if self.eat_word("pii") {
                 f.pii = Some(if self.eat_p("(") {
                     let c = self.name("a personal-data class")?;
                     self.p(")")?;
@@ -344,10 +353,31 @@ impl P {
     /// statements when this is an aggregate's body.
     fn node_body(&mut self, n: &mut NodeType, path: &str, mut agg: Option<&mut Aggregate>) -> Res<()> {
         let mut twins_set = false;
-        loop {
-            if self.eat_p("}") {
-                break;
+        while !self.eat_p("}") {
+            if matches!(self.peek(), Tok::Ident { text, quoted: false } if text == "child") {
+                let (line, col) = self.here();
+                self.bump();
+                let c = self.child(path, (line, col))?;
+                if n.children.iter().any(|x| x.name == c.name) {
+                    return Err(SyntaxError { line, col, msg: format!("{}: a second child type of this name", c.name) });
+                }
+                n.children.push(c);
+            } else {
+                self.node_item(n, path, &mut agg, &mut twins_set)?;
             }
+        }
+        if n.key.is_empty() {
+            n.key_format = 1;
+        }
+        Ok(())
+    }
+
+    /// One declaration of a type body other than `child`. Kept apart from `node_body` so that the
+    /// frames of the recursion through nested child types stay small (a debug build gives this
+    /// function a large frame; issue 136).
+    #[inline(never)]
+    fn node_item(&mut self, n: &mut NodeType, path: &str, agg: &mut Option<&mut Aggregate>, twins_set: &mut bool) -> Res<()> {
+        {
             let (line, col) = self.here();
             let at = |msg: String| SyntaxError { line, col, msg };
             match self.peek().clone() {
@@ -371,22 +401,14 @@ impl P {
                         if self.eat_word("format") {
                             n.key_format = self.key_format()?;
                         }
-                        twins_set = true;
+                        *twins_set = true;
                     }
                     "ordered" if agg.is_some() => {
                         self.bump();
-                        if twins_set {
+                        if *twins_set {
                             return Err(at("ordered: the root already has a key".into()));
                         }
                         n.twins = Twins::Ordered;
-                    }
-                    "child" => {
-                        self.bump();
-                        let c = self.child(path, (line, col))?;
-                        if n.children.iter().any(|x| x.name == c.name) {
-                            return Err(at(format!("{}: a second child type of this name", c.name)));
-                        }
-                        n.children.push(c);
                     }
                     "variant" => {
                         self.bump();
@@ -422,6 +444,13 @@ impl P {
                         let c = self.int("a type code")?;
                         n.code = Some(u16::try_from(c).map_err(|_| at(format!("code {c} is out of range (0 to 65535)")))?);
                     }
+                    "group" => {
+                        self.bump();
+                        if n.group.is_some() {
+                            return Err(at("a second group on one type".to_string()));
+                        }
+                        n.group = Some(self.name("a group name")?);
+                    }
                     "ims" => {
                         self.bump();
                         if let Some(a) = agg.as_mut().filter(|_| self.is_word("aggregate")) {
@@ -453,6 +482,9 @@ impl P {
                     }
                     "history" if agg.is_some() => {
                         self.bump();
+                        if agg.as_ref().unwrap().history.is_some() {
+                            return self.err("history is declared twice in this aggregate");
+                        }
                         let d = self.duration()?;
                         agg.as_mut().unwrap().history = Some(d);
                     }
@@ -465,9 +497,6 @@ impl P {
                 },
                 _ => return self.expected("a field (number name: type), child, variant, ref, tier, listing index, code, ims or '}'"),
             }
-        }
-        if n.key.is_empty() {
-            n.key_format = 1;
         }
         Ok(())
     }
@@ -513,7 +542,15 @@ impl P {
             return self.err(format!("{}: unique or duplicate needs a key [name: type]", n.name));
         }
         self.p("{")?;
-        self.node_body(&mut n, &path, None)?;
+        // An aggregate holds at most 254 node types (`oliviadb_core::schema::Schema::new`), and
+        // so nests at most that deep: refuse before recursing further (issue 136).
+        if self.depth >= MAX_DEPTH {
+            return self.err(format!("child types nested more than {MAX_DEPTH} deep (an aggregate holds at most {MAX_DEPTH} node types)"));
+        }
+        self.depth += 1;
+        let r = self.node_body(&mut n, &path, None);
+        self.depth -= 1;
+        r?;
         Ok(n)
     }
 
@@ -534,6 +571,9 @@ impl P {
                 match self.peek().clone() {
                     Tok::Str(s) => {
                         self.bump();
+                        // Where each value of a case is written: a value in two cases is
+                        // reported at the second (the last one written wins the entry).
+                        self.spans.insert(format!("case/{path}/{s}"), (line, col));
                         values.push(s);
                     }
                     Tok::Ident { text, .. } => {
@@ -543,6 +583,7 @@ impl P {
                             col,
                             msg: format!("{text}: not a member of {fname}'s enum (write a stored value as a string)"),
                         })?;
+                        self.spans.insert(format!("case/{path}/{}", m.value), (line, col));
                         values.push(m.value.clone());
                     }
                     _ => return self.expected("a case: an enum member or a value string"),
@@ -693,6 +734,7 @@ impl P {
         let kind = PrincipalKind::from_word(&self.choice(&["service", "agent", "program"])?).unwrap();
         let id = self.string("the service, agent or program name (a string)")?;
         let mut p = Profile::new(&name, kind, &id);
+        let mut txn_seen = false;
         self.p("{")?;
         let mut consistency_set = false;
         while !self.eat_p("}") {
@@ -750,6 +792,10 @@ impl P {
                     p.consistency = Consistency { level, as_of };
                 }
                 "txn" => {
+                    if txn_seen {
+                        return self.err(format!("profile {name}: txn scope is declared twice"));
+                    }
+                    txn_seen = true;
                     self.word("scope")?;
                     p.cross_aggregate = self.choice(&["aggregate", "cross"])? == "cross";
                     if p.cross_aggregate {
@@ -870,7 +916,7 @@ pub fn parse(src: &str) -> Result<Schema, SyntaxError> {
 
 /// Parse `.olv` text and say where each element was declared.
 pub fn parse_spans(src: &str) -> Result<(Schema, Spans), SyntaxError> {
-    let mut p = P { t: lex(src)?, i: 0, spans: Spans::new() };
+    let mut p = P { t: lex(src)?, i: 0, spans: Spans::new(), depth: 0 };
     let mut sc = Schema { name: String::new(), version: 1, aggregates: vec![], indexes: vec![], profiles: vec![] };
     if p.eat_word("schema") {
         sc.name = p.name("the schema's name")?;

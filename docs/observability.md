@@ -1,0 +1,190 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Observability and profiling
+
+Use traces to see where one request spent its time, and metrics to see whether the same
+thing is happening across the server. Use the developer diagnostics to see how a particular
+query reached its data. You can use either independently; neither requires a collector by
+default. The [health and Prometheus endpoints](operations.md#monitor) keep working without
+OpenTelemetry.
+
+## Send telemetry to a collector
+
+Give `oliviadb-server` these environment variables at startup. For example, with an OTLP
+HTTP receiver on the same host:
+
+```sh
+OLIVIADB_OTLP=http/protobuf OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+  OLIVIADB_TRACE_RATIO=0.1 OTEL_SERVICE_NAME=oliviadb \
+  oliviadb-server --config server.json
+```
+
+| Setting | Default | What it changes |
+|---|---|---|
+| `OLIVIADB_OTLP` | `off` | `grpc` or `http/protobuf` starts OTLP export. The `OTEL_*` variables alone do not enable it. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | local OTLP receiver for the selected transport | Set the collector's base URL. HTTP appends `/v1/traces` and `/v1/metrics`; gRPC uses its export services. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` take precedence and are complete URLs. Include the scheme explicitly. |
+| `OLIVIADB_TRACE_RATIO` | `1` when OTLP is on | Fraction of new traces to sample, from `0` to `1`. For any positive ratio, a valid upstream parent's sampling decision takes precedence. At `0` the trace pipeline is not built, even for an upstream sampled trace. |
+| `OLIVIADB_OTLP_METRICS` | `1` when OTLP is on | `0` disables metric export. Use `1` with a trace ratio of `0` for metrics only. |
+| `OTEL_SERVICE_NAME` | the serving binary's name | Overrides `service.name`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | no extra attributes | Resource metadata such as `deployment.environment.name=test,service.namespace=database`. Do not put keys or secrets here. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | Optional comma-separated export authorization or routing headers, supplied by the deployment. Set `OTEL_EXPORTER_OTLP_TRACES_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS` for one signal. These are not request headers. |
+
+Use a trusted collector. Keep export authorization headers out of command lines, examples,
+and logs. The exporters batch spans and read metrics periodically on background workers;
+a collector outage does not block the database request waiting for an export. Telemetry
+is best effort: a full batch queue or an interrupted process can lose spans. Validate
+export by querying the collector for the service and making a sampled test request.
+Check the transport, receiver address, and header configuration if no batches arrive.
+See the [OTLP exporter specification][otlp-config] for the SDK's endpoint and header
+syntax and [opentelemetry-otlp][otlp-rust] and [opentelemetry-sdk][sdk-rust] for the Rust
+exporter and SDK (Apache-2.0).
+
+!!! agent "Ask your agent"
+    ```text
+    Using the oliviadb-operate skill, turn on OpenTelemetry export for our OliviaDB server
+    to the collector at http://127.0.0.1:4318 with OLIVIADB_OTLP=http/protobuf and a trace
+    ratio of 0.1. Send one request with a traceparent header, find its trace in the
+    collector, and confirm that no key, value or token appears in any span attribute.
+    Then set OLIVIADB_OTLP=off and confirm the server opens no connection to the collector.
+    ```
+
+### Traces
+
+The server records one span for each data-plane request: native, MCP, DL/I, SQL and HTTP.
+On the PostgreSQL wire this covers simple Query, extended Execute, and Describe. A
+simple Query can contain several statements, and describing a portal can materialize it
+before the first Execute. A stream can continue after the initial HTTP response;
+the native change stream's request span ends at cancel or completion. Wire framing,
+connection setup and authentication messages on non-HTTP transports are not database
+requests.
+
+Where work runs in the request, child spans mark storage reads, writes, commits, group
+commit waits, lock waits, vector and BM25 maintenance, embedder and reranker calls, and
+replication waits. Maintenance and replication applying changes without an active request
+are not children of a client request. A native request retried on the blocking pool may
+show work from its first attempt as well.
+
+Database attributes use `db.system.name=oliviadb` and `db.operation.name`; the `db.system`
+and `db.operation` aliases are also set. See the [database semantic conventions][semconv].
+Operations, protocol labels and status codes are from the server, not from user strings.
+Spans do not include raw paths, SQL text, SSAs (segment search arguments), query literals,
+values, keys, or credentials. Do not copy raw user data into resource attributes either.
+The existing audit log and standalone SQL statement debug log are separate from tracing.
+
+The server accepts [W3C `traceparent`][w3c] as follows:
+
+| Client | Where to send it |
+|---|---|
+| HTTP and MCP over HTTP | `traceparent` header |
+| MCP over stdio | `params._meta.traceparent` in the request |
+| Native data requests | `traceparent` string in the `REQUEST` query map |
+| DL/I program frames and PostgreSQL messages | No request metadata carrier; the server starts a new trace |
+
+The header is checked against the grammar of W3C Trace Context section 3.2.2 (lowercase
+hex, 32 and 16 digits, no all-zero id, version `ff` refused) before it is used. An
+invalid input starts a new trace. A valid upstream parent that is sampled makes the request
+sampled whatever the ratio, so a client can raise your export volume; set the ratio to `0`
+to ignore upstream decisions. The server does not import arbitrary baggage or
+`tracestate` into telemetry.
+
+### Metrics
+
+The admin-only `/metrics` scrape includes HTTP requests by route template and status,
+requests in flight, stream polls, and transaction commit, attempt, pessimistic, record and
+refusal counts. OTLP exports the same counters and gauges; scraping is not required.
+The counters are cumulative by default. Labels name operations or route templates, not
+request paths or caller identities.
+
+| Metric | What it counts |
+|---|---|
+| `oliviadb_native_requests_total{op,status}` | finished native requests; status `499` means cancellation or disconnect |
+| `oliviadb_native_in_flight` | unfinished native requests other than long-lived streams |
+| `oliviadb_native_connections` | admitted connections at the native protocol layer; not TLS handshakes or refusal sockets |
+| `oliviadb_native_streams` | unfinished native requests and open change and control streams |
+| `oliviadb_native_refusals_total{reason}` | rejected sockets (`connections`) and requests over the `max_streams` limit (`streams`, P09/429) |
+| `oliviadb_native_change_streams`, `oliviadb_http_change_streams` | open native CHANGES streams and open HTTP change event streams (not JSON batches) |
+| `oliviadb_stream_polls_total` | event-stream polls, including native CHANGES |
+| `oliviadb_native_request_duration_seconds` | Prometheus histogram by `op`, from dispatch to completion, including blocking-pool wait; for CHANGES it measures the lifetime of the stream |
+
+## Diagnose one request
+
+Use `profile=explain` to get only a plan and statistics, or `profile=stats` to get the
+normal reply under `result` alongside `stats`. The caller needs the `admin` scope and
+its normal read or write rights. A diagnostic request never bypasses row visibility or
+masks; a refused read is still refused. The `explain` mode runs the read under its usual
+limits and omits the rows. It takes work, unlike a SQL `EXPLAIN` without `ANALYZE`.
+
+* **Native and MCP:** for GET on an aggregate path or DL/I read path, set the native
+  `REQUEST` query map's `profile` value, or pass `"profile": "explain"` in the
+  `aggregate_read` or `dli_read` MCP tool's arguments. The native diagnostic reply is a
+  `JSON` frame instead of `ROWS`. `profile=stats` also works for native lookup, search,
+  or writes (including `aggregate_txn` in MCP).
+* **HTTP:** the same argument is a query parameter, for example
+  `GET /v1/aggregates/Customer?limit=10&profile=explain`.
+* **DL/I program calls:** a diagnostic native client can use the `DLI_EXPLAIN` frame
+  (`0x40`), with the [ordinary DLI_CALL body](spec/dli-programs.md) on an already
+  scheduled program. Use a database PCB and `GU`, `GN` or `GNP` with `seq=0`. The
+  response is `JSON`, not a PCB mask or an I/O area. It includes the DL/I status and
+  whether the call abended. This is a real retrieval, so it advances the program's
+  position. Use a separate diagnostic program rather than replacing a call in an
+  application. The MCP `dli_read` tool is the read-view diagnostic, not a way to invoke a
+  scheduled program's PCB.
+* **SQL:** add `"profile": true` to the SQL user's server configuration. `EXPLAIN
+  SELECT ...` reports the access path, key pushdown and available index, with literals
+  omitted. `EXPLAIN ANALYZE SELECT ...` (also `EXPLAIN (ANALYZE true) SELECT ...`)
+  runs the same `SELECT` under the session's rights and limits, without returning its
+  rows. A full unique-key probe has an estimate of at most one row; scans without
+  cardinality statistics report an unknown estimate, not a fabricated count. ANALYZE
+  reports actual output rows, entries examined and phase timings. A SQL user without
+  the grant gets SQLSTATE `42501`. For the MCP `memory_query` tool the grant is `admin`.
+  See [PostgreSQL EXPLAIN][pg-explain] for the distinction between planning and execution.
+
+Aggregate and DL/I read-view plan paths contain only catalog type names. `index` is
+`primary` or `listing` for aggregate reads and can name a secondary processing sequence
+for a DL/I program retrieval. `segments_visited` counts candidates considered by the
+reader, not rows shown. A qualified DL/I program path names its target types; an
+unqualified sequential call has no requested path. DL/I paths outside hierarchical
+retrieval can have no reported access path. Individual storage reads (including misses,
+cursor steps and helper reads) and the storage value bytes they returned are reported
+separately. `phase_ns` is inclusive, so phases can overlap. `storage.lock_wait` measures
+instrumented lock acquisition and wait, not all scheduler delay. The counters describe
+local instrumented storage, not remote backend disk I/O.
+
+## Find slow or hot work
+
+* Start with `OLIVIADB_SLOW_REQUEST_MS=50` to log requests taking at least 50 ms.
+  The threshold is unset by default; `0` logs each instrumented request. Lines on standard
+  error contain the protocol, operation class, status and elapsed microseconds, not the
+  request's arguments or error text.
+* Set `OLIVIADB_DLI_TRACE=1` to log DL/I program frames and read-view requests without a
+  threshold. Remove the setting when done. A slow DL/I request is logged as slow if both
+  switches apply. The trace is not a dump of PCB masks, SSAs or I/O areas.
+* Start with `OLIVIADB_HOT_PROFILE=1` to count successful native aggregate gets, subtree
+  reads and listings (including their HTTP and MCP forms). Ask for the top N with
+  `profile_hot` in MCP, `GET /v1/admin/hot?limit=10` in HTTP, or native `REQUEST` route
+  `0x10 PROFILE_HOT` (core extension) with empty path and body and a `limit` query option. All three are admin-only and
+  confined to the caller's tenant. The default is 10, maximum 100. Counts are approximate
+  lower bounds from a bounded table per category, reset on restart. Key IDs are opaque,
+  keyed fingerprints of point-read keys; the fingerprint key is not exported or kept on
+  disk. Listings contribute to aggregate counts only. There are no per-key metric labels.
+
+## Measure tracing cost before a load test
+
+Run the native wire GET benchmark on a quiet host. It uses one outstanding GET at a time
+on a warm fixture, and sends sampled spans to an in-process OTLP/HTTP collector stub that
+consumes the export. Metrics, slow logging and hot counters are off. It rotates the order
+of off, ratio 0, and ratio 1 across nine rounds and prints the median nanoseconds per GET
+and the overhead relative to off. This measures the request path, not network or
+collector deployment costs. The ratio-0 target is less than 2%; rerun when other work
+on the host makes the measurements noisy.
+
+```sh
+cargo test --release -p oliviadb-server --test observability \
+  native_get_overhead -- --ignored --nocapture
+```
+
+[otlp-config]: https://opentelemetry.io/docs/specs/otel/protocol/exporter/
+[otlp-rust]: https://docs.rs/opentelemetry-otlp/0.33.1/opentelemetry_otlp/
+[sdk-rust]: https://docs.rs/opentelemetry_sdk/0.33.1/opentelemetry_sdk/
+[semconv]: https://opentelemetry.io/docs/specs/semconv/database/database-spans/
+[w3c]: https://www.w3.org/TR/trace-context/#traceparent-header
+[pg-explain]: https://www.postgresql.org/docs/16/sql-explain.html

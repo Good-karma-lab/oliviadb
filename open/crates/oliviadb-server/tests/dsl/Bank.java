@@ -35,6 +35,19 @@ public class Bank {
         eq(c.accounts().stream().map(Account::number).toList(), List.of("A1", "A2"), "accounts");
         Account a1 = c.accounts().get(0);
         eq(List.of(a1.currency(), a1.status()), List.of("EUR", AccountStatus.OPEN), "A1");
+        Account detached = new Account(a1.number(), a1.currency(), a1.balance(), a1.status(), a1.txns(), null);
+        eq(detached, a1, "model equality ignores the path");
+        eq(a1, detached, "model equality is symmetric");
+        eq(detached, new Account(a1.number(), a1.currency(), a1.balance(), a1.status(), a1.txns()),
+                "local constructor needs no path");
+        eq(detached.hashCode(), a1.hashCode(), "equal models have equal hashes");
+        eq(a1.node(), Customer.key("C1").account("A1"), "address of a read node");
+        try {
+            detached.node();
+            throw new AssertionError("detached node() returned a path");
+        } catch (IllegalStateException e) {
+            eq(e.getMessage().contains("no path"), true, "detached node error identifies missing path");
+        }
         // Newest first (posted desc); the two twins of T1 in their insertion order.
         eq(a1.txns().stream().map(t -> t.amount().toPlainString()).toList(), List.of("-12.00", "-4.50", "-3.00"), "amounts");
         eq(a1.txns().get(0).merchant().text(), "M2", "merchant");
@@ -50,6 +63,25 @@ public class Bank {
         Optional<LookupHit<Customer>> owner = db.lookup(Index.cardByPan("4111111111111111")).send();
         eq(owner.map(h -> h.root().id()), Optional.of("C1"), "owner");
         eq(db.lookup(Index.cardByPan("0000")).send(), Optional.empty(), "no owner");
+        // count and where on a listing; an index range: txn_by_merchant (merchant, posted desc), M1's two
+        // entries then M2's one (the index is async: its entries appear after the maintenance pass).
+        var txns = Customer.key("C1").account("A1").txns();
+        eq(db.list(txns).count(), 3L, "count");
+        eq(db.list(txns, w -> w.merchant(new com.oliviadb.client.dsl.Ref<>("M1"))).count(), 2L, "where count");
+        var m2 = db.list(txns, w -> w.merchant(new com.oliviadb.client.dsl.Ref<>("M2"))).send();
+        eq(m2.nodes().stream().map(t -> t.amount().toPlainString()).toList(), List.of("-12.00"), "where");
+        for (int i = 0; i < 100 && db.range(Index.txnByMerchantRange(new com.oliviadb.client.dsl.Ref<>("M1"))).count() != 2; i++) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
+        eq(db.range(Index.txnByMerchantRange(new com.oliviadb.client.dsl.Ref<>("M1"))).count(), 2L, "range count");
+        var r1 = db.range(Index.txnByMerchantRange(new com.oliviadb.client.dsl.Ref<>("M1"))).limit(1).page();
+        var r2 = db.range(Index.txnByMerchantRange(new com.oliviadb.client.dsl.Ref<>("M1"))).limit(1).afterNext(r1.next()).page();
+        eq(List.of(r1.hits().size(), r2.hits().size(), !r1.hits().get(0).path().equals(r2.hits().get(0).path())), List.of(1, 1, true), "range pages");
+        eq(db.range(Index.txnByMerchantRange(new com.oliviadb.client.dsl.Ref<>("M2"))).count(), 1L, "range M2");
         var any = db.getUntyped(Path.root("Customer").key("C1")).send();
         eq(List.of(any.type(), any.fields().path("name").asText()), List.of("Customer", "Ada Lovelace"), "untyped");
         return c;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! The DL/I engine of a server (spec dli-programs.md, section 1): one DL/I system, the
 //! programs of many clients scheduled on it at once, each in its own unit of work.
 //!
@@ -26,14 +28,17 @@
 
 pub mod rmlib;
 
+mod changed;
+use changed::Changed;
 use oliviadb_core::json::Json;
 use oliviadb_dli::enforce::{self, Narrowed};
 use oliviadb_dli::lock::AheadBatch;
-use oliviadb_dli::{PcbRef, Program, ReadAheadMark, Runtime, Status, System};
+use oliviadb_dli::pattern::{Outcome, Pattern};
+use oliviadb_dli::{PcbRef, Program, ReadAheadMark, Runtime, SharedSystem, Status, System};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// How the engine runs its programs.
@@ -59,6 +64,13 @@ pub struct Options {
     /// the next commit point asked for with a sequence number, before its commit or after
     /// it and before the answer.
     pub abort_at: Option<String>,
+    /// The most bytes the results run ahead of a GU may carry (the database record a program
+    /// is expected to walk, [`Engine::read_ahead`]); `None`: [`RECORD_PREFETCH_BYTES`]; 0 turns
+    /// the prefetch of the record off (spec/dli-programs.md 3.6).
+    pub record_prefetch_bytes: Option<usize>,
+    /// The most bytes the results run ahead by a call pattern a client sent carry
+    /// ([`Engine::read_ahead_pattern`]); `None`: [`PATTERN_BYTES`]; 0 runs no pattern.
+    pub pattern_bytes: Option<usize>,
 }
 
 /// A request the engine refuses (nothing was done).
@@ -119,9 +131,10 @@ pub struct Member {
 }
 
 pub struct Engine {
-    sys: Arc<Mutex<System>>,
+    /// Retrieval calls hold the system shared, every other request alone.
+    sys: Arc<SharedSystem>,
     /// Woken after every change of the lock table (a call, a commit point, a backout, an end).
-    changed: Condvar,
+    changed: Changed,
     lock_timeout: Option<Duration>,
     /// Programs' PSBs under their profiles, by PSB name (`None`: no profiles).
     profiles: Option<HashMap<String, Arc<Narrowed>>>,
@@ -133,6 +146,10 @@ pub struct Engine {
     /// How to ask a program's client to take back its read-ahead, by the program's number
     /// in the lock table ([`Engine::set_revoker`]).
     revokers: Mutex<HashMap<u64, Revoker>>,
+    /// The most bytes the results run ahead of a GU carry (0: none are run ahead).
+    record_bytes: usize,
+    /// The most bytes the results run ahead by a client's call pattern carry (0: none).
+    pattern_bytes: usize,
 }
 
 /// A read-ahead to take back: the program's number in the lock table and the read-ahead's
@@ -171,6 +188,8 @@ pub struct Scheduled {
     revoker: bool,
     /// Read-aheads that gave results so far (the last one's number).
     batches: u32,
+    /// The read-ahead kept across an update call that is running now ([`Engine::pause_ahead`]).
+    paused: Option<(Ahead, usize)>,
 }
 
 /// Calls run ahead of a program: `marks[k]` is where the program was before result `k`,
@@ -182,7 +201,18 @@ struct Ahead {
     /// Where the program is after the last result (its positional locks as its own calls
     /// would have left them).
     end: ReadAheadMark,
+    /// The PCB's mask after the last result.
+    end_mask: Vec<u8>,
     took: Vec<(Status, Duration)>,
+    /// The function of each result's call (a pattern runs different calls; else all `func`).
+    funcs: Vec<Vec<u8>>,
+    /// Run for a client's call pattern: settled as a pattern hit or miss.
+    pattern: bool,
+    /// Results whose calls were counted already (a read-ahead kept across an update call
+    /// counts the ones the program was given before it).
+    recorded: usize,
+    /// The calls the program made while the read-ahead was kept (the update calls).
+    extra_calls: u64,
 }
 
 /// A call run ahead of the program ([`Engine::read_ahead`]): what the same call would give
@@ -199,7 +229,15 @@ pub struct AheadResult {
 const FILLER: u8 = 0xA5;
 
 /// The most calls one read-ahead runs ([`Engine::read_ahead`]; spec/dli-programs.md 3.6).
-pub const MAX_READ_AHEAD: usize = 64;
+pub const MAX_READ_AHEAD: usize = 1024;
+
+/// The most bytes the results run ahead of a GU carry unless [`Options::record_prefetch_bytes`]
+/// says otherwise (spec/dli-programs.md 3.6): the database record the program walks next.
+pub const RECORD_PREFETCH_BYTES: usize = 256 * 1024;
+
+/// The most bytes the results run ahead by a client's call pattern carry unless
+/// [`Options::pattern_bytes`] says otherwise (spec/dli-programs.md 3.6, "Patterns").
+pub const PATTERN_BYTES: usize = 256 * 1024;
 
 /// The different layouts one scheduled program may register through its call sites
 /// (`spec/dli-programs.md` 3.5).
@@ -228,8 +266,8 @@ impl Engine {
             None => None,
         };
         Ok(Arc::new(Engine {
-            sys: Arc::new(Mutex::new(sys)),
-            changed: Condvar::new(),
+            sys: Arc::new(SharedSystem::new(sys)),
+            changed: Changed::default(),
             lock_timeout: opts.lock_timeout,
             profiles,
             staging: opts.staging,
@@ -238,11 +276,13 @@ impl Engine {
             announced: AtomicBool::new(false),
             members: Mutex::new(members),
             revokers: Mutex::default(),
+            record_bytes: opts.record_prefetch_bytes.unwrap_or(RECORD_PREFETCH_BYTES),
+            pattern_bytes: opts.pattern_bytes.unwrap_or(PATTERN_BYTES),
         }))
     }
 
     /// The system, shared with readers at committed versions (the read-only DL/I view).
-    pub fn system(&self) -> &Arc<Mutex<System>> {
+    pub fn system(&self) -> &Arc<SharedSystem> {
         &self.sys
     }
 
@@ -255,7 +295,7 @@ impl Engine {
 
     /// Look at the system without changing it (no waiting call is woken).
     pub fn read_system<T>(&self, f: impl FnOnce(&System) -> T) -> T {
-        f(&self.sys.lock().unwrap())
+        f(&self.sys.read().unwrap())
     }
 
     /// Import every `*.dbd` and `*.psb` file of `dir` (as [`System::load_library`]) and keep
@@ -358,6 +398,7 @@ impl Engine {
             ahead: None,
             revoker: false,
             batches: 0,
+            paused: None,
         })
     }
 
@@ -387,6 +428,7 @@ impl Engine {
             ahead: None,
             revoker: false,
             batches: 0,
+            paused: None,
         })
     }
 
@@ -396,7 +438,7 @@ impl Engine {
     pub fn try_call(&self, s: &mut Scheduled, func: &[u8], pcb_no: usize, io: &mut [u8], ssas: &[&[u8]]) -> Result<Option<Called>, Refusal> {
         self.settle_ahead(s, None);
         let mut sys = self.sys.lock().unwrap();
-        let r = self.attempt(&mut sys, s, func, pcb_no, &mut |p, sys, mask| p.call(sys, func, pcb_ref(pcb_no), mask, io, ssas), ssas);
+        let r = self.attempt(&mut sys, s, func, pcb_no, &mut |p, sys, mask| p.call(sys, func, pcb_ref(pcb_no), mask, io, ssas), ssas, None);
         drop(sys);
         self.changed.notify_all();
         self.settle(s)?;
@@ -434,16 +476,17 @@ impl Engine {
     }
 
     /// Whether [`Engine::call_now`] may run a call on the caller's thread: a retrieval (GU,
-    /// GN, GNP and their hold forms) through a full-function database PCB of a program that
+    /// GN, GNP and their hold forms) or an ISRT, REPL or DLET through a full-function database PCB of a program that
     /// is not in observe mode (whose findings are written to the record). Never the I/O PCB
-    /// (sync points, CHKP, the end of the program), never ISRT, REPL or DLET, never a GSAM
-    /// PCB (its records are a file), never a commit point.
+    /// (sync points, CHKP, the end of the program), never a GSAM PCB (its records are a file), never a commit point.
     pub fn may_try(&self, s: &Scheduled, func: &[u8], pcb_no: usize) -> bool {
         let Some(p) = s.prog.as_ref() else { return false };
         // The function code in the program's character set.
         let f = p.rt.charset.decode(&func[..func.len().min(4)]);
         let f = std::str::from_utf8(&f).unwrap_or("").trim_end();
-        let retrieval = matches!(f, "GU" | "GN" | "GNP" | "GHU" | "GHN" | "GHNP");
+        // Writes too: ISRT, REPL and DLET change the program's unit of work in memory (the
+        // log is written at its sync point, which never runs here).
+        let retrieval = matches!(f, "GU" | "GN" | "GNP" | "GHU" | "GHN" | "GHNP" | "ISRT" | "REPL" | "DLET");
         let full_function = match pcb_ref(pcb_no) {
             PcbRef::Db(i) => p.pcb_def(i).is_some_and(|d| d.kind == oliviadb_dli::psb::PcbKind::Db),
             PcbRef::Io => false,
@@ -493,6 +536,28 @@ impl Engine {
         tag: Option<(&str, u64)>,
         no_wait: bool,
     ) -> Result<Option<Called>, Refusal> {
+        use oliviadb_core::srvcount as sc;
+        let t0 = Instant::now();
+        let r = self.run_call_timed(s, func, pcb_no, mask, areas, tag, no_wait);
+        // A call that did not run (it must wait, `Ok(None)`) is counted when it does.
+        if !matches!(r, Ok(None)) {
+            sc::add(&sc::CALLS, 1);
+            sc::since(&sc::ENGINE_NS, t0);
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_call_timed(
+        &self,
+        s: &mut Scheduled,
+        func: &[u8],
+        pcb_no: usize,
+        mask: Option<&[u8]>,
+        areas: &mut [Vec<u8>],
+        tag: Option<(&str, u64)>,
+        no_wait: bool,
+    ) -> Result<Option<Called>, Refusal> {
         if pcb_no >= s.masks.len() {
             return Err(Refusal::new(format!("no PCB {pcb_no}")));
         }
@@ -512,17 +577,37 @@ impl Engine {
             }
         }
         let deadline = self.lock_timeout.map(|t| Instant::now() + t);
+        // A retrieval holds the system shared: calls of several programs run at once.
+        if !tagged && self.may_try(s, func, pcb_no) {
+            let r = match areas.split_first_mut() {
+                Some((io, rest)) => {
+                    let ssas: Vec<&[u8]> = rest.iter().map(|a| a.as_slice()).collect();
+                    self.run_shared(s, func, pcb_no, io.as_mut_slice(), &ssas, deadline, no_wait)
+                }
+                None => self.run_shared(s, func, pcb_no, &mut [], &[], deadline, no_wait),
+            };
+            if let Some(r) = r {
+                self.changed.notify_all();
+                self.settle(s)?;
+                return r;
+            }
+        }
         let mut sys = if no_wait {
             match self.sys.try_lock() {
                 Ok(g) => g,
                 Err(_) => return Ok(None),
             }
         } else {
-            self.sys.lock().unwrap()
+            let _lock = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
+            let t0 = Instant::now();
+            let g = self.sys.lock().unwrap();
+            oliviadb_core::srvcount::since(&oliviadb_core::srvcount::SYSTEM_WAIT_NS, t0);
+            g
         };
         let ssa_copy: Vec<Vec<u8>> = if pcb_no == 0 { vec![] } else { areas.iter().skip(1).cloned().collect() };
         let ssa_refs: Vec<&[u8]> = ssa_copy.iter().map(|v| v.as_slice()).collect();
         let result = loop {
+            let t = self.changed.ticket();
             let r = self.attempt(
                 &mut sys,
                 s,
@@ -539,6 +624,7 @@ impl Engine {
                     }
                 },
                 &ssa_refs,
+                Some(&t),
             );
             match r {
                 Ok(None) if s.cancelled.load(Ordering::Acquire) => break Err(Refusal::new("the program's client went away while its call waited for a lock")),
@@ -546,9 +632,18 @@ impl Engine {
                 // changes stand, as before a wait here.
                 Ok(None) if no_wait => return Ok(None),
                 Ok(None) => {
-                    // Wait for a change of the lock table, then run the call again.
+                    // Wait for a change of the lock table since the ticket was taken (see
+                    // `changed`), then run the call again.
+                    let _lock = oliviadb_observe::phase(oliviadb_observe::Phase::LockWait);
                     match deadline {
-                        None => sys = self.changed.wait(sys).unwrap(),
+                        None => {
+                            drop(sys);
+                            let t0 = Instant::now();
+                            t.wait(None);
+                            oliviadb_core::srvcount::since(&oliviadb_core::srvcount::LOCK_WAIT_NS, t0);
+                            drop(t);
+                            sys = self.sys.lock().unwrap();
+                        }
                         Some(d) => {
                             let now = Instant::now();
                             if now >= d {
@@ -565,7 +660,12 @@ impl Engine {
                                     updates: vec![],
                                 }));
                             }
-                            sys = self.changed.wait_timeout(sys, d - now).unwrap().0;
+                            drop(sys);
+                            let t0 = Instant::now();
+                            t.wait(Some(d));
+                            oliviadb_core::srvcount::since(&oliviadb_core::srvcount::LOCK_WAIT_NS, t0);
+                            drop(t);
+                            sys = self.sys.lock().unwrap();
                         }
                     }
                 }
@@ -584,15 +684,105 @@ impl Engine {
         result
     }
 
-    #[allow(clippy::type_complexity)]
+    /// [`Engine::run_call`] for a retrieval with the system shared ([`Program::call_shared`]):
+    /// `None` when the program cannot make the call so (the caller makes it alone); else the
+    /// call's answer as [`Engine::run_call`] gives it, with `Ok(None)` for a call that must
+    /// wait when `no_wait` (its attempt's lock-table changes stand, as there). A call that
+    /// waits for a lock sleeps until the lock table changes, holding nothing; one still
+    /// refused at the lock wait limit is left to the caller to end (`None`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_shared(
+        &self,
+        s: &mut Scheduled,
+        func: &[u8],
+        pcb_no: usize,
+        io: &mut [u8],
+        ssas: &[&[u8]],
+        deadline: Option<Instant>,
+        no_wait: bool,
+    ) -> Option<Result<Option<Called>, Refusal>> {
+        loop {
+            let sys = if no_wait {
+                match self.sys.try_read() {
+                    Ok(g) => g,
+                    Err(_) => return Some(Ok(None)),
+                }
+            } else {
+                self.sys.read().unwrap()
+            };
+            let t = self.changed.ticket();
+            let r = self.attempt_shared(&sys, s, func, pcb_no, io, ssas, Some(&t));
+            match r {
+                None => return None,
+                Some(Ok(Some(c))) => return Some(Ok(Some(c))),
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok(None)) => {}
+            }
+            if s.cancelled.load(Ordering::Acquire) {
+                return Some(Err(Refusal::new("the program's client went away while its call waited for a lock")));
+            }
+            if no_wait {
+                return Some(Ok(None));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            // What changed since the ticket was taken (see `changed`) ends the sleep at once.
+            drop(sys);
+            let t0 = Instant::now();
+            t.wait(deadline);
+            oliviadb_core::srvcount::since(&oliviadb_core::srvcount::LOCK_WAIT_NS, t0);
+        }
+    }
+
+    /// One attempt of a retrieval call with the system shared: [`Engine::attempt`] for the
+    /// calls [`Program::call_shared`] makes (`None`: not one of them, nothing done).
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_shared(
+        &self,
+        sys: &System,
+        s: &mut Scheduled,
+        func: &[u8],
+        pcb_no: usize,
+        io: &mut [u8],
+        ssas: &[&[u8]],
+        own: Option<&changed::Ticket<'_>>,
+    ) -> Option<Result<Option<Called>, Refusal>> {
+        let Some(p) = s.prog.as_mut() else { return Some(Err(Refusal::new("no program scheduled"))) };
+        if pcb_no >= s.masks.len() {
+            return Some(Err(Refusal::new(format!("no PCB {pcb_no}"))));
+        }
+        let generation = sys.locks().generation();
+        let st = p.call_shared(sys, func, pcb_ref(pcb_no), &mut s.masks[pcb_no], io, ssas)?;
+        self.ask_revokes(sys);
+        if st == Status::WAIT {
+            if sys.locks().generation() != generation {
+                self.changed.notify_others(own);
+            }
+            return Some(Ok(None));
+        }
+        self.announce(sys);
+        Some(Ok(Some(Called {
+            status: st,
+            abend: p.abend_code().map(String::from),
+            frozen: sys.frozen().is_some(),
+            error: p.last_error().map(|e| e.to_string()),
+            observed: None,
+            io_used: p.io_used(),
+            updates: vec![],
+        })))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn attempt(
         &self,
-        sys: &mut MutexGuard<'_, System>,
+        sys: &mut RwLockWriteGuard<'_, System>,
         s: &mut Scheduled,
         func: &[u8],
         pcb_no: usize,
         run: &mut dyn FnMut(&mut Program, &mut System, &mut [u8]) -> Status,
         ssas: &[&[u8]],
+        own: Option<&changed::Ticket<'_>>,
     ) -> Result<Option<Called>, Refusal> {
         let Some(p) = s.prog.as_mut() else { return Err(Refusal::new("no program scheduled")) };
         if pcb_no >= s.masks.len() {
@@ -605,7 +795,7 @@ impl Engine {
             // A request that waits may still have changed the lock table (a deadlock victim
             // chosen, its PCB's positional locks given up): wake the waiting calls then.
             if sys.locks().generation() != generation {
-                self.changed.notify_all();
+                self.changed.notify_others(own);
             }
             return Ok(None);
         }
@@ -681,7 +871,11 @@ impl Engine {
     /// sequence number) is recorded with the commit ([`Engine::outcome`]). A commit that fails
     /// is backed out.
     pub fn commit(&self, s: &mut Scheduled, end: bool, tag: Option<(&str, u64)>) -> Result<(), Refusal> {
+        let _span = oliviadb_core::srvcount::Span::new(&oliviadb_core::srvcount::COMMIT_NS);
+        oliviadb_core::srvcount::add(&oliviadb_core::srvcount::COMMITS, 1);
+        let t_settle = std::time::Instant::now();
         self.settle_ahead(s, None);
+        oliviadb_core::srvcount::since(&oliviadb_core::srvcount::COMMIT_SETTLE_NS, t_settle);
         let Some(p) = s.prog.as_mut() else { return Err(Refusal::new("no program scheduled")) };
         if let Some((session, seq)) = tag
             && seq > 0
@@ -692,7 +886,10 @@ impl Engine {
         if self.abort_at.as_deref() == Some("before-commit") {
             std::process::abort();
         }
+        let t_lock = std::time::Instant::now();
         let mut sys = self.sys.lock().unwrap();
+        oliviadb_core::srvcount::since(&oliviadb_core::srvcount::COMMIT_LOCK_NS, t_lock);
+        let _log = oliviadb_core::srvcount::Span::new(&oliviadb_core::srvcount::COMMIT_LOG_NS);
         let r = if end {
             let p = s.prog.take().unwrap();
             self.revokers.lock().unwrap().remove(&p.lock_id());
@@ -700,6 +897,7 @@ impl Engine {
         } else {
             p.sync_point(&mut sys)
         };
+        drop(_log);
         if self.abort_at.as_deref() == Some("after-commit") && r.is_ok() {
             std::process::abort();
         }
@@ -711,7 +909,9 @@ impl Engine {
         self.announce(&sys);
         drop(sys);
         self.changed.notify_all();
+        let _wait = oliviadb_core::srvcount::Span::new(&oliviadb_core::srvcount::COMMIT_WAIT_NS);
         self.settle(s)?;
+        drop(_wait);
         out
     }
 
@@ -773,18 +973,102 @@ impl Engine {
     /// The program's next call settles the read-ahead ([`Engine::settle_ahead`]).
     #[allow(clippy::too_many_arguments)]
     pub fn read_ahead(&self, s: &mut Scheduled, func: &[u8], pcb_no: usize, io: &[u8], ssas: &[Vec<u8>], max: usize, budget: usize) -> Vec<AheadResult> {
-        self.settle_ahead(s, None);
+        self.read_ahead_with(s, func, pcb_no, io, ssas, max, budget, false, None)
+    }
+
+    /// [`Engine::read_ahead`] for a caller that must not block (the network server runs it on
+    /// the task that received the call, [`Engine::call_now`]'s way): no results, and nothing
+    /// changed, when another call holds the system's lock. A read-ahead takes no record lock
+    /// it would have to wait for, so this is CPU work on in-memory state and cached blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_read_ahead(&self, s: &mut Scheduled, func: &[u8], pcb_no: usize, io: &[u8], ssas: &[Vec<u8>], max: usize, budget: usize) -> Vec<AheadResult> {
+        self.read_ahead_with(s, func, pcb_no, io, ssas, max, budget, true, None)
+    }
+
+    /// [`Engine::read_ahead`] for the calls of a call pattern a client learned (spec/dli-programs.md
+    /// 3.6, "Patterns"): after the program's call `func` (the pattern's first step), run the
+    /// steps that follow it ([`Pattern::advance`]) up to `max` calls and `budget` bytes
+    /// ([`Options::pattern_bytes`] at most). Only GU, GN and GNP steps are run (never a call that
+    /// holds or changes), under the same isolation and the same stopping rules as
+    /// [`Engine::read_ahead`]; a GE result does not end it, the next step goes on. A program
+    /// is put back by [`Engine::settle_ahead`] as for every read-ahead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_ahead_pattern(&self, s: &mut Scheduled, pcb_no: usize, pattern: &Pattern, max: usize, budget: usize) -> Vec<AheadResult> {
+        self.read_ahead_with(s, &[], pcb_no, &[], &[], max, budget, false, Some(pattern))
+    }
+
+    /// [`Engine::read_ahead_pattern`] for a caller that must not block ([`Engine::try_read_ahead`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_read_ahead_pattern(&self, s: &mut Scheduled, pcb_no: usize, pattern: &Pattern, max: usize, budget: usize) -> Vec<AheadResult> {
+        self.read_ahead_with(s, &[], pcb_no, &[], &[], max, budget, true, Some(pattern))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_ahead_with(
+        &self,
+        s: &mut Scheduled,
+        func: &[u8],
+        pcb_no: usize,
+        io: &[u8],
+        ssas: &[Vec<u8>],
+        max: usize,
+        budget: usize,
+        no_wait: bool,
+        pattern: Option<&Pattern>,
+    ) -> Vec<AheadResult> {
+        let _span = oliviadb_core::srvcount::Span::new(&oliviadb_core::srvcount::AHEAD_NS);
+        if no_wait {
+            if !self.try_settle_ahead(s, None) {
+                return vec![];
+            }
+        } else {
+            self.settle_ahead(s, None);
+        }
         let max = max.min(MAX_READ_AHEAD);
         if max == 0 || pcb_no == 0 || pcb_no >= s.masks.len() || s.observing.is_some() || !s.revoker {
             return vec![];
         }
         let Some(p) = s.prog.as_mut() else { return vec![] };
         let f = p.rt.charset.decode(&func[..func.len().min(4)]);
-        if !matches!(&f[..], b"GN  " | b"GNP " | b"GN" | b"GNP") || !p.read_ahead_ok(pcb_no - 1) {
-            return vec![];
-        }
+        let mut cursor = None;
+        let (budget, func, ssas): (usize, Vec<u8>, &[Vec<u8>]) = if let Some(pt) = pattern {
+            // A client's call pattern: only calls that read without holding are run, on a PCB
+            // read-ahead is allowed on, and with the switch on.
+            let reads = |st: &oliviadb_dli::pattern::Step| matches!(&p.rt.charset.decode(&st.call.func)[..], b"GU  " | b"GN  " | b"GNP ");
+            if self.pattern_bytes == 0 || !p.read_ahead_ok(pcb_no - 1) || !pt.steps.iter().all(reads) {
+                return vec![];
+            }
+            cursor = pt.advance(pt.first(), Outcome::Found);
+            if cursor.is_none() {
+                return vec![];
+            }
+            (budget.min(self.pattern_bytes), vec![], &[])
+        } else {
+            // After a GU the calls run ahead are the unqualified GNPs under the segment it found
+            // (a program that reads a parent's dependents: a dossier): the client gives their
+            // results only while its next calls are those calls, and the server puts the program
+            // back where it was for the rest.
+            let after_gu = matches!(&f[..], b"GU  " | b"GU");
+            if !(after_gu || matches!(&f[..], b"GN  " | b"GNP " | b"GN" | b"GNP" | b"GHN " | b"GHNP" | b"GHN")) || !p.read_ahead_ok(pcb_no - 1) {
+                return vec![];
+            }
+            // The record of a GU is walked with GNPs only where the PCB is sensitive to a segment
+            // below the one the GU found, and the switch is on: else nothing is run ahead.
+            if after_gu && (self.record_bytes == 0 || p.sensitive_types(pcb_no - 1) < 2) {
+                return vec![];
+            }
+            let budget = if after_gu { budget.min(self.record_bytes) } else { budget };
+            if after_gu { (budget, p.rt.charset.encode(b"GNP "), &[]) } else { (budget, func.to_vec(), ssas) }
+        };
         let ssa_refs: Vec<&[u8]> = ssas.iter().map(|v| v.as_slice()).collect();
-        let mut sys = self.sys.lock().unwrap();
+        let sys = if no_wait {
+            match self.sys.try_read() {
+                Ok(g) => g,
+                Err(_) => return vec![],
+            }
+        } else {
+            self.sys.read().unwrap()
+        };
         if sys.frozen().is_some() {
             return vec![];
         }
@@ -792,9 +1076,20 @@ impl Engine {
         let mut out = vec![];
         let mut marks = vec![];
         let mut took = vec![];
+        let mut funcs: Vec<Vec<u8>> = vec![];
         let mut bytes = 0usize;
-        s.prog.as_mut().unwrap().speculate(&mut sys, true);
+        s.prog.as_mut().unwrap().speculate(&sys, true);
         while out.len() < max && bytes < budget {
+            // A pattern's next step is the call to run (its own I/O area length and SSAs).
+            let (call_func, call_ssas): (&[u8], Vec<&[u8]>) = match (pattern, cursor) {
+                (Some(pt), Some(j)) => {
+                    let st = &pt.steps[j.step].call;
+                    io.resize(st.io_len as usize, 0);
+                    (&st.func, st.ssas.iter().map(|v| v.as_slice()).collect())
+                }
+                (Some(_), None) => break,
+                (None, _) => (&func, ssa_refs.clone()),
+            };
             let p = s.prog.as_mut().unwrap();
             let mark = (p.read_ahead_mark(&sys, pcb_no - 1), s.masks[pcb_no].clone());
             // The I/O area is the call's output: a result carries the bytes the call returned
@@ -802,7 +1097,7 @@ impl Engine {
             // wrote beyond those (seen against this filler) is not given.
             io.fill(FILLER);
             let t0 = Instant::now();
-            let r = self.attempt(&mut sys, s, func, pcb_no, &mut |p, sys, mask| p.call(sys, func, pcb_ref(pcb_no), mask, &mut io, &ssa_refs), &ssa_refs);
+            let r = self.attempt_shared(&sys, s, call_func, pcb_no, &mut io, &call_ssas, None).unwrap_or(Ok(None));
             let elapsed = t0.elapsed();
             let given = match r {
                 Ok(Some(c))
@@ -818,12 +1113,18 @@ impl Engine {
             let Some(c) = given else {
                 // Not given: the program and the lock table as they were.
                 let p = s.prog.as_mut().unwrap();
-                p.read_ahead_restore(&mut sys, &mark.0);
+                p.read_ahead_restore(&sys, &mark.0);
                 s.masks[pcb_no] = mark.1;
                 break;
             };
-            let last = matches!(c.status, Status::GB | Status::GE);
-            bytes += io.len() + s.masks[pcb_no].len() + 64;
+            let mut last = matches!(c.status, Status::GB | Status::GE);
+            if let (Some(pt), Some(j)) = (pattern, cursor) {
+                // A pattern goes on past GE, to its next step; GB and the end of its steps end it.
+                cursor = pt.advance(j, Outcome::of(c.status.0));
+                last = cursor.is_none();
+            }
+            bytes += c.io_used.min(io.len()) + s.masks[pcb_no].len() + 64;
+            funcs.push(call_func.to_vec());
             took.push((c.status, elapsed));
             marks.push(mark);
             let used = c.io_used.min(io.len());
@@ -834,18 +1135,36 @@ impl Engine {
         }
         let p = s.prog.as_mut().unwrap();
         let end = p.read_ahead_mark(&sys, pcb_no - 1);
-        p.speculate(&mut sys, false);
+        p.speculate(&sys, false);
         if !out.is_empty() {
             // The locks the program holds once given each number of results, for taking the
             // read-ahead back when another program needs a record beyond its position.
             s.batches += 1;
             let sets = marks.iter().map(|(m, _)| m.locks().to_vec()).chain(std::iter::once(end.locks().to_vec())).collect();
-            let ranges = sys.locks().take_ahead_ranges();
+            let ranges = sys.locks().take_ahead_ranges(p.lock_id());
             sys.locks().begin_batch(p.lock_id(), AheadBatch::new(s.batches, pcb_no - 1, sets, ranges));
-            s.ahead = Some(Ahead { pcb: pcb_no, func: func.to_vec(), marks, end, took });
+            s.ahead = Some(Ahead {
+                pcb: pcb_no,
+                func: func.to_vec(),
+                marks,
+                end,
+                end_mask: s.masks[pcb_no].clone(),
+                took,
+                funcs,
+                pattern: pattern.is_some(),
+                recorded: 0,
+                extra_calls: 0,
+            });
         }
         drop(sys);
         self.changed.notify_all();
+        oliviadb_core::srvcount::add(&oliviadb_core::srvcount::AHEAD_RESULTS, out.len() as u64);
+        if !out.is_empty() {
+            oliviadb_core::srvcount::add(&oliviadb_core::srvcount::READ_AHEADS, 1);
+            if pattern.is_some() {
+                oliviadb_core::srvcount::add(&oliviadb_core::srvcount::PATTERN_AHEADS, 1);
+            }
+        }
         out
     }
 
@@ -857,7 +1176,7 @@ impl Engine {
         if s.ahead.is_none() || s.prog.is_none() {
             return;
         }
-        let sys = self.sys.lock().unwrap();
+        let sys = self.sys.read().unwrap();
         self.settle_ahead_with(sys, s, served);
     }
 
@@ -868,29 +1187,135 @@ impl Engine {
         if s.ahead.is_none() || s.prog.is_none() {
             return true;
         }
-        let Ok(sys) = self.sys.try_lock() else { return false };
+        let Ok(sys) = self.sys.try_read() else { return false };
         self.settle_ahead_with(sys, s, served);
         true
     }
 
-    fn settle_ahead_with(&self, mut sys: MutexGuard<'_, System>, s: &mut Scheduled, served: Option<usize>) {
+    fn settle_ahead_with(&self, sys: RwLockReadGuard<'_, System>, s: &mut Scheduled, served: Option<usize>) {
         let Some(a) = s.ahead.take() else { return };
         let Some(p) = s.prog.as_mut() else { return };
         // Taken back before: the client gave what it said then, and no more.
         let taken = sys.locks().end_batch(p.lock_id());
         let n = taken.or(served).unwrap_or(a.marks.len()).min(a.marks.len());
-        for (st, t) in &a.took[..n] {
-            p.record_call(&sys, &a.func, pcb_ref(a.pcb), *st, *t);
+        oliviadb_core::srvcount::add(&oliviadb_core::srvcount::AHEAD_UNUSED, (a.marks.len() - n) as u64);
+        if a.pattern {
+            use oliviadb_core::srvcount as c;
+            c::add(if n == a.marks.len() { &c::PATTERN_HITS } else { &c::PATTERN_MISSES }, 1);
+            c::add(&c::PATTERN_UNUSED, (a.marks.len() - n) as u64);
+        }
+        for (k, (st, t)) in a.took.iter().enumerate().take(n).skip(a.recorded) {
+            p.record_call(&sys, &a.funcs[k], pcb_ref(a.pcb), *st, *t);
         }
         if n < a.marks.len() {
             let (mark, mask) = &a.marks[n];
-            p.read_ahead_restore(&mut sys, mark);
+            p.read_ahead_restore(&sys, mark);
             s.masks[a.pcb] = mask.clone();
         } else {
-            p.read_ahead_restore(&mut sys, &a.end);
+            p.read_ahead_restore(&sys, &a.end);
+        }
+        p.set_call_count(p.call_count() + a.extra_calls);
+        drop(sys);
+        self.changed.notify_all();
+    }
+
+    /// An update call (a REPL on the segment the program's last result gave) is about to run
+    /// while the program holds results of a read-ahead of a hold walk (GHN, GHNP): instead of
+    /// settling the read-ahead, put the program where the `served` results it was given leave
+    /// it and set the read-ahead aside, with the locks it took beyond that position still
+    /// held ([`Engine::resume_ahead`] takes it up again after the call). `Some(true)`: set
+    /// aside; `Some(false)`: not possible here, the read-ahead was settled as
+    /// [`Engine::settle_ahead`] does; `None` (only with `no_wait`): the system's lock is busy,
+    /// nothing changed.
+    ///
+    /// A REPL changes the data of the segment it replaces and nothing else the walk reads: the
+    /// segments after it in the hierarchic sequence, and the locks held on them, are as they
+    /// were (IMS 15 Application Programming APIs, "REPL call": the segment must have been
+    /// retrieved with a get hold call and its sequence field is not changed). A DLET or an ISRT
+    /// is not kept across: they change what comes after.
+    pub fn pause_ahead(&self, s: &mut Scheduled, func: &[u8], pcb_no: usize, served: Option<usize>, no_wait: bool) -> Option<bool> {
+        let keep_ok = s.ahead.as_ref().is_some_and(|a| a.pcb == pcb_no)
+            && s.prog.as_ref().is_some_and(|p| {
+                let walk = s.ahead.as_ref().is_some_and(|a| matches!(&p.rt.charset.decode(&a.func[..a.func.len().min(4)])[..], b"GHN " | b"GHNP" | b"GHN"));
+                walk && p.read_ahead_repl_ok(pcb_no - 1) && matches!(&p.rt.charset.decode(&func[..func.len().min(4)])[..], b"REPL")
+            });
+        let sys = if no_wait {
+            match self.sys.try_read() {
+                Ok(g) => g,
+                Err(_) => return None,
+            }
+        } else {
+            self.sys.read().unwrap()
+        };
+        let live = s.prog.as_ref().is_some_and(|p| sys.locks().batch_state(p.lock_id()) == Some(None));
+        if !keep_ok || !live {
+            self.settle_ahead_with(sys, s, served);
+            return Some(false);
+        }
+        let mut a = s.ahead.take().expect("a read-ahead");
+        let p = s.prog.as_mut().expect("a program");
+        let n = served.unwrap_or(a.marks.len()).min(a.marks.len());
+        for (k, (st, t)) in a.took.iter().enumerate().take(n).skip(a.recorded) {
+            p.record_call(&sys, &a.funcs[k], pcb_ref(a.pcb), *st, *t);
+        }
+        a.recorded = a.recorded.max(n);
+        let (mark, mask) = if n < a.marks.len() { (&a.marks[n].0, Some(a.marks[n].1.clone())) } else { (&a.end, None) };
+        p.read_ahead_move(mark);
+        p.set_call_count(mark.calls() + a.extra_calls);
+        sys.locks().park_ahead(p.lock_id(), a.pcb - 1, s.batches, n);
+        if let Some(m) = mask {
+            s.masks[a.pcb] = m;
+        }
+        s.paused = Some((a, n));
+        Some(true)
+    }
+
+    /// The update call of [`Engine::pause_ahead`] ended: the read-ahead goes on from where it
+    /// was (its results are still the program's next ones, its locks still held), unless it was
+    /// taken back meanwhile, or the call backed the program out: then it is settled as the
+    /// client's count says. `false` (only with `no_wait`): the system's lock is busy; call
+    /// again.
+    pub fn resume_ahead(&self, s: &mut Scheduled, no_wait: bool) -> bool {
+        if s.paused.is_none() {
+            return true;
+        }
+        let sys = if no_wait {
+            match self.sys.try_read() {
+                Ok(g) => g,
+                Err(_) => return false,
+            }
+        } else {
+            self.sys.read().unwrap()
+        };
+        let (mut a, n) = s.paused.take().expect("a paused read-ahead");
+        let Some(p) = s.prog.as_mut() else { return true };
+        let id = p.lock_id();
+        let base = if n < a.marks.len() { a.marks[n].0.calls() } else { a.end.calls() };
+        a.extra_calls += p.call_count().saturating_sub(base + a.extra_calls);
+        sys.locks().unpark_ahead(id, a.pcb - 1);
+        match sys.locks().batch_state(id) {
+            Some(None) => {
+                p.read_ahead_move(&a.end);
+                p.set_call_count(a.end.calls() + a.extra_calls);
+                s.masks[a.pcb] = a.end_mask.clone();
+                s.ahead = Some(a);
+            }
+            Some(Some(given)) => {
+                // Taken back while the call ran: the program holds what its own calls would.
+                a.recorded = a.recorded.min(n);
+                s.ahead = Some(a);
+                self.settle_ahead_with(sys, s, Some(given.max(n)));
+                self.changed.notify_all();
+                return true;
+            }
+            None => {
+                // The call ended the program's locks (a backout): nothing to put back.
+                let _ = a;
+            }
         }
         drop(sys);
         self.changed.notify_all();
+        true
     }
 
     /// How to reach the client of `s` to take back a read-ahead (the server's control
@@ -906,14 +1331,14 @@ impl Engine {
     /// holds the locks its own calls would hold there; requests waiting for the read-ahead's
     /// records run again. An answer for a read-ahead already settled changes nothing.
     pub fn revoked(&self, r: Revocation, given: usize) {
-        let sys = self.sys.lock().unwrap();
+        let sys = self.sys.read().unwrap();
         sys.locks().revoked(r.prog, r.batch, given);
         drop(sys);
         self.changed.notify_all();
     }
 
     /// Ask the clients of read-aheads other programs' requests need taken back.
-    fn ask_revokes(&self, sys: &mut System) {
+    fn ask_revokes(&self, sys: &System) {
         let revokes = sys.locks().take_revokes();
         if revokes.is_empty() {
             return;
@@ -930,14 +1355,13 @@ impl Engine {
     /// the call gives up (refused) and the program is backed out when it is dropped.
     pub fn cancel(&self, token: &Arc<AtomicBool>) {
         token.store(true, Ordering::Release);
-        let _guard = self.sys.lock().unwrap();
         self.changed.notify_all();
     }
 
     /// The last sequence number of session `session` that committed (0: none).
     pub fn outcome(&self, session: &str) -> Result<u64, Refusal> {
         let k = [&oliviadb_dli::system::CATALOG_NS[..], &uow_key(session)].concat();
-        let sys = self.sys.lock().unwrap();
+        let sys = self.sys.read().unwrap();
         match sys.db.get(&k, u64::MAX) {
             Ok(v) => Ok(v.filter(|v| v.len() == 8).map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))),
             Err(e) => Err(Refusal { error: e.to_string(), retryable: e.is_retryable(), frozen: false }),
@@ -946,6 +1370,12 @@ impl Engine {
 }
 
 impl Scheduled {
+    /// Decode a database function in the program's runtime, without running it.
+    pub fn db_function(&self, func: &[u8]) -> Option<oliviadb_dli::program::Func> {
+        let p = self.prog.as_ref()?;
+        oliviadb_dli::program::Func::parse(&p.rt.charset.decode(&func[..func.len().min(4)]))
+    }
+
     /// The program (its PCBs, runtime, abend code).
     pub fn program(&self) -> Option<&Program> {
         self.prog.as_ref()

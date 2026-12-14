@@ -193,3 +193,94 @@ fn a_server_backup_refuses_what_it_cannot_restore_whole() {
     assert_eq!(city(&r, "Ann Lee"), vec!["Lyon".to_string()]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// OliviaDB/oliviadb#154: the format mark (what version wrote the data, which features it
+/// uses) is part of a server backup, so a restored directory is guarded like the original.
+#[test]
+fn the_format_mark_travels_with_a_server_backup() {
+    let root = tmp("server-backup-format");
+    let dir = root.join("data");
+    let mem = open_server(&dir);
+    mem.declare_cardinality("acme", "spoken language", Cardinality::Many).unwrap();
+    let out = root.join("bk");
+    backup::backup_server(&dir, &out).unwrap();
+    let marked = std::fs::read_to_string(dir.join("memory/FORMAT")).unwrap();
+    assert!(marked.contains("multi-valued attributes"), "{marked}");
+    assert_eq!(std::fs::read_to_string(out.join("FORMAT")).unwrap(), marked, "the backup holds the mark");
+    let new = root.join("restored");
+    backup::restore_server(&out, &new, None).unwrap();
+    assert_eq!(std::fs::read_to_string(new.join("memory/FORMAT")).unwrap(), marked, "the restored directory has it");
+    drop(mem);
+    // The mark of a newer version in the backup refuses the restored directory's opening.
+    let newer = root.join("restored-newer");
+    std::fs::write(out.join("FORMAT"), r#"{"oliviadb_format":99,"written_by":"9.9.9","features":[]}"#).unwrap();
+    backup::restore_server(&out, &newer, None).unwrap();
+    let master = KeyStore::master_from_file(&newer.join("master.key")).unwrap();
+    let e = Memory::open(Config::new(newer.join("memory"), master)).err().expect("refused").to_string();
+    assert!(e.contains("9.9.9"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// OliviaDB/oliviadb#155: `check --server-dir` checks the trees, keys and mark of a server's
+/// data directory without the server (and on a copy beside a running one, `--online`);
+/// `check --store` on one of its trees is refused with a pointer instead of reporting the
+/// tree's data as unknown namespaces.
+#[test]
+fn a_server_directory_is_checked_offline_and_online() {
+    let root = tmp("server-check");
+    let dir = root.join("data");
+    let mem = open_server(&dir);
+    mem.remember(&rem("s0", "Ann Lee", "Lyon")).unwrap();
+    let d = dir.to_str().unwrap();
+    // Running (the trees are held): offline refuses and says why; --online checks a copy.
+    let (code, text) = cli(&["check", "--server-dir", d]);
+    assert_eq!(code, 3, "{text}");
+    let (code, text) = cli(&["check", "--server-dir", d, "--online", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"result\":\"clean\"") && text.contains("memory/state"), "{text}");
+    drop(mem);
+    // Stopped: offline.
+    let (code, text) = cli(&["check", "--server-dir", d]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tree memory/durable:") && text.contains("keys: ") && text.contains("result: clean"), "{text}");
+    // A tree of it with --store: refused, naming the right command; no false errors.
+    let tree = dir.join("memory/state");
+    let (code, text) = cli(&["check", "--store", tree.to_str().unwrap(), "--lib", root.to_str().unwrap()]);
+    assert_eq!(code, 3, "{text}");
+    // Damage a table: found, exit 2. Push enough data first so a table exists.
+    let mem = open_server(&dir);
+    for i in 0..400 {
+        mem.remember(&rem(&format!("w{i}"), &format!("Person {i}"), &format!("City {i}"))).unwrap();
+    }
+    mem.with_tree(true, |db| db.flush()).unwrap();
+    drop(mem);
+    let t = std::fs::read_dir(dir.join("memory/durable"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("t-"))
+        .unwrap();
+    let mut b = std::fs::read(&t).unwrap();
+    b[20] ^= 0x10;
+    std::fs::write(&t, b).unwrap();
+    let (code, text) = cli(&["check", "--server-dir", d]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("ERROR memory/durable:") && text.contains("checksum"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// OliviaDB/oliviadb#154, #155: the offline check reports what opening would refuse: a feature
+/// this version does not know, at a format level it does.
+#[test]
+fn the_check_reports_a_feature_the_version_does_not_know() {
+    let root = tmp("server-check-feature");
+    let dir = root.join("data");
+    drop(open_server(&dir));
+    let d = dir.to_str().unwrap();
+    let (code, text) = cli(&["check", "--server-dir", d]);
+    assert_eq!(code, 0, "{text}");
+    std::fs::write(dir.join("memory/FORMAT"), r#"{"oliviadb_format":1,"written_by":"1.2.0","features":["graph facts"]}"#).unwrap();
+    let (code, text) = cli(&["check", "--server-dir", d]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("graph facts"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+}

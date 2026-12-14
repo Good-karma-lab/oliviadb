@@ -49,7 +49,9 @@ Properties"](https://docs.spring.io/spring-boot/reference/actuator/metrics.html)
 
 ## Add it to your build
 
-Maven Central, the version of your OliviaDB release (Java 17 or later, Spring Boot 4.2):
+Maven Central, the version of your OliviaDB release (Java 17 or later, Spring Boot 4.2). On Spring Boot 3.x the application stops at start with
+a message that names the version it runs and the one the starter needs (there is no Boot 3
+variant; the client and the generated `Db` class work without the starter):
 
 ```xml
 <dependency>
@@ -197,6 +199,18 @@ logging.level.root=warn
 generated records. With `native-address` the data go over the native protocol and `url` serves
 the health check; with `url` alone everything goes over HTTPS. `ca-file` is the PEM file of the
 CA the server's certificate comes from (the JDK's trusted roots without it).
+
+**Schema check at startup.** With `url` set, the application compares the schema name and version
+the `db-class` was generated from (`ShopDb.SCHEMA`, `ShopDb.VERSION`) with those the server
+serves (`schema` in `GET /v1/data/catalog`). A different one means the code and the server read
+different layouts: without the check the first read of an affected node fails with a
+`SchemaMismatchException`. `oliviadb.client.schema-check=warn` (the default) logs the difference
+with both sides, `fail` stops the application from starting, `off` skips it. A name and version
+that agree are not taken as proof: the generated class also lists the layout id of every node type
+(`ShopDb.LAYOUTS`), the catalog gives the current one of each type the caller's profile shows, and a
+type whose layout differs is named (a field changed without a new schema version). A server that does
+not report its schema (older than this release) and a `native-address` without `url` are not
+checked.
 
 The DL/I side reads every `*.dbd` (then every `*.psb`) under `oliviadb.library`. This DBD
 describes parts and the stock of each part:
@@ -499,6 +513,7 @@ Stop the server with `kill $(cat oliviadb.pid)`.
 | `oliviadb.client.ca-file` | the JDK's roots | PEM file of the CA of the server's certificate |
 | `oliviadb.client.server-name` | the address's host | The name the server's certificate must carry |
 | `oliviadb.client.db-class` | `com.oliviadb.client.dsl.Db` | The generated `Db` class |
+| `oliviadb.client.schema-check` | `warn` | At startup, with `url`: `off`, `warn` or `fail` when the server serves another schema name or version than the `db-class` was generated from |
 | `oliviadb.data-dir` | | The DL/I store directory (opened in process) |
 | `oliviadb.library` | `classpath:dli/` | Where the DBD and PSB sources are |
 | `oliviadb.runtime` | `EBCDIC` | The programs' encoding: `EBCDIC`, `ASCII_BE`, `ASCII_LE` |
@@ -519,16 +534,91 @@ Stop the server with `kill $(cat oliviadb.pid)`.
   commit: all or none. A write of the template inside the other manager's transaction, or in a
   read-only one, is refused instead of being sent on its own. What one transaction may write is
   the profile's `txn scope` (one aggregate record unless it says `cross`).
+* **Nested.** `PROPAGATION_NESTED` inside a transaction is refused with
+  `NestedTransactionNotSupportedException`: it needs savepoints, which the server does not
+  have. Use REQUIRED to join the outer transaction, or REQUIRES_NEW for an independent one.
 * **Optimistic checks.** `AggregateTemplate.unchangedSince(path, version)` makes the commit
   depend on a node being as it was at `version` (from `getVersioned`).
 * **DL/I.** Commit is the sync point; rollback ends the programs abnormally, so their updates
   are discarded. Read-only transactions run the read-only program (PROCOPT=G).
 
+## Spring Data repositories for typed aggregates
+
+Add `com.olivia-db:spring-data-oliviadb` alongside the starter and annotate a configuration class
+with `@EnableAggregateRepositories` to declare `com.oliviadb.data.aggregate.AggregateRepository<M, ID>`
+interfaces for typed aggregate roots (`ListCrudRepository` and `ListPagingAndSortingRepository`).
+
+* **Generated repositories (`--spring`).** Pass `--spring` to `oliviadb codegen --lang java` to
+  emit `<Aggregate>Repository` interfaces and a `<Schema>Repositories` `@Configuration` class
+  registering an `AggregateMapping` bean for each root aggregate whose profile grants full CRUD
+  (`get`, `list`, `insert`, `update` of insert fields, and `delete`):
+
+  ```sh
+  oliviadb codegen shop.olv --lang java --profile app --spring --out src/main/java
+  ```
+
+* **Optimistic locking (`@Version`).** A `Long` or `long` property annotated with Spring Data's
+  `@org.springframework.data.annotation.Version` ([Spring Data Commons Reference, Object Mapping](https://docs.spring.io/spring-data/commons/reference/object-mapping.html))
+  is automatically populated with the node's server commit version on reads (`findById`, listings,
+  scroll windows) and after standalone `save`/`saveAll` commits, and automatically adds
+  `unchangedSince` on `save` and `delete`. A stale write fails with
+  `OptimisticLockingFailureException`.
+  `save` follows Spring Data's entity state detection ([Spring Data Commons Reference, Entity
+  State Detection Strategies](https://docs.spring.io/spring-data/commons/reference/is-new-state-detection.html)):
+  an entity that is `Persistable` and new, or whose `@Version` is `null` (`0` for a primitive), is
+  inserted, and an insert of a key that exists fails with `DuplicateKeyException` and writes
+  nothing; any other entity is an update of the stored node. An entity without `@Version` and
+  without `Persistable` carries nothing that tells it from a stored one (the application assigns
+  the id), so its `save` stays an upsert.
+  The version a listed node carries is the version of the listing's snapshot, the one it was read
+  as it is. The server states no other version of a node (a `GET` of it answers the snapshot's too),
+  and `unchangedSince` at that version is exactly "unchanged since it was read".
+* **Auditing (`AuditorAware`).** Properties annotated with `@CreatedDate`, `@LastModifiedDate`,
+  `@CreatedBy`, and `@LastModifiedBy` ([Spring Data Commons Reference, Auditing](https://docs.spring.io/spring-data/commons/reference/auditing.html))
+  are populated on `save` and `saveAll` (for both Java records and mutable classes) using an
+  optional `AuditorAware<?>` bean and an optional `DateTimeProvider` bean. Creation fields are
+  set when the entity is new and preserved on updates.
+* **Derived queries and key prefix listing.** Queries that map to a key or declared index are
+  verified at startup (unindexed filters are refused): exact id, leading composite key part,
+  unique or non-unique index lookups, scalar key ranges (`Between`, `GreaterThan`,
+  `LessThanEqual`), `Top`/`First` limits, and `findByIdStartingWith(String prefix)` over
+  ascending `String` keys.
+* **`Window` / `KeysetScrollPosition` scrolling.** `findAll(ScrollPosition, Limit)` and derived
+  queries returning `Window<M>` with `ScrollPosition` ([Spring Data Commons Reference, Scrolling](https://docs.spring.io/spring-data/commons/reference/repositories/scrolling.html))
+  map `KeysetScrollPosition` directly to OliviaDB listing continuation tokens (`next` / `after`)
+  and snapshot versions (`as_of`), working with `WindowIterator`. Backward keyset scrolling is
+  refused with `IllegalArgumentException`.
+
+## Testing with `@ServiceConnection`
+
+Add `com.olivia-db:oliviadb-testcontainers` and `org.springframework.boot:spring-boot-testcontainers`
+to test scope, and annotate an `OliviaDbContainer` with `@ServiceConnection` ([Spring Boot
+Reference, Service Connections](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html#testing.testcontainers.service-connections)):
+
+```java
+@SpringBootTest
+@Testcontainers
+class ShopTest {
+    @Container
+    @ServiceConnection
+    static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.0")
+            .withSchema(Path.of("src/main/resources/shop.olv"))
+            .withKey("app", Map.of());
+}
+```
+
+The starter registers an `OliviaDbConnectionDetails` bean from the container automatically
+(native address, HTTPS URL, CA certificate file, and the default principal's API key — the first
+registered key, or the one chosen with `withDefaultPrincipal`), so no `oliviadb.client.*`
+connection properties are needed in tests. See [Testing](testing.md) for NDJSON fixtures and
+restart-free `freshTenant` sessions.
+
 ## Reads as of a version
 
 `com.oliviadb.spring.client.AsOf` on a `long` parameter of a Spring bean's method: the
 template's reads during the call are made at that commit version, the data as they were then.
-Writes are not affected; a null `Long` reads the current data. The profile must say `as_of
+Writes are not affected; a null `Long` reads the current data; a negative version is refused
+with `IllegalArgumentException` (it would travel as an unsigned number). The profile must say `as_of
 allowed`, else the server answers 403. For DL/I repositories, `com.oliviadb.data.AsOf` on a
 query method's parameter does the same in a read-only program of its own
 ([Java SDK, Spring Data OliviaDB](https://github.com/OliviaDB/oliviadb-java/blob/main/docs/java.md#spring-data-oliviadb)).
@@ -556,3 +646,14 @@ copybooks](layouts.md)). Nothing is registered by hand.
   program's lock.
 
 They bind to the registry Spring Boot makes, or to the application's own `MeterRegistry` bean.
+
+## Java 24 and later: native access
+
+The in-process DL/I engine loads a native library. From JDK 24 the JVM warns about that
+(`WARNING: java.lang.System::load has been called ... --enable-native-access`) unless native
+access is enabled. Start the application with `--enable-native-access=ALL-UNNAMED`
+(`JAVA_TOOL_OPTIONS` or the container's command), or, for an executable jar, put
+`Enable-Native-Access: ALL-UNNAMED` in its manifest (with the Spring Boot Maven plugin:
+`<manifestEntries>` of the repackage's archive). A manifest entry of a library jar such as the
+starter's does not count: the JVM reads it from the jar that is run (`oliviadb-dli` carries the
+entry in its own manifest, which therefore matters only when that jar is started).

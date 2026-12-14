@@ -373,6 +373,59 @@ int oliviadb_register_partition_selector2(oliviadb_system *sys, const char *name
  * registers it (spec/dli-programs.md 3.5). The layout's local number, or -1. */
 int64_t oliviadb_call_layout(oliviadb_program *prog, int pcb, const char *json, size_t len, int32_t variant);
 
+/* ABI 17, client mode only: an ordered group on one database PCB. Either ISRTs, or
+ * REPL/DLET followed by GHU/GHN/GHNP. Calls run until the first nonblank status or
+ * failure; no implicit commit. Each member has 1..64 argument areas (I/O then SSAs),
+ * all with explicit lengths. Inputs are copied before any call. The writable I/O
+ * areas, masks and call descriptors must not overlap. The mask is updated through the last call.
+ * The return is the number of results (1..count, count <= 4096); only these members'
+ * I/O areas, status (as from oliviadb_call), and optional result_mask (mask_len bytes)
+ * are written. A negative return is a group/transport failure, not a member status.
+ * On loss do not retry the group; normal client-loss backout rules apply. */
+typedef struct {
+    unsigned char func[4];
+    const oliviadb_arg *args;
+    size_t nargs;
+    void *result_mask;
+    int status;
+} oliviadb_group_call;
+int oliviadb_call_group(oliviadb_program *prog, int pcb, void *mask, size_t mask_len,
+                       oliviadb_group_call *calls, size_t count);
+
+/* ABI 18, client mode only: oliviadb_call_group for a group of ISRTs, one REPL or one DLET,
+ * closed by a commit point in the same request (dli_call_group=2, spec/dli-programs.md 3.7).
+ * When every member returned a blank status the server makes the commit point oliviadb_sync
+ * makes, durable before it answers, and *committed is 1; when a member stopped the group
+ * *committed is 0 and nothing was committed (the program decides what comes next). The
+ * results are as oliviadb_call_group's. -5 (OLIVIADB_LOST) is a commit point's: ask
+ * oliviadb_outcome, never repeat the group. A server that did not offer dli_call_group=2
+ * is refused (-1) before anything is sent. */
+int oliviadb_call_group_sync(oliviadb_program *prog, int pcb, void *mask, size_t mask_len,
+                             oliviadb_group_call *calls, size_t count, int *committed);
+
+/* ABI 19, client mode only: independent retrievals through distinct database PCBs in one
+ * request (dli_call_reads=1, spec/dli-programs.md 3.8). 2..64 members, each a GU, GN or GNP
+ * (not a get-hold) through its own full-function database PCB, each PCB once. Each member has
+ * its PCB number, its mask (mask_len bytes, read and updated in place) and its argument areas
+ * (I/O area first, then SSAs; 0..64), with explicit lengths. The calls run in member order as
+ * the same calls issued one by one would: a member's nonblank status does not stop the others.
+ * Returns the number of members that ran (fewer than count only when the program ended
+ * abnormally or the server refused a member, the last one's status -2 or -1), each member's
+ * status (as from oliviadb_call_group), I/O area and mask written; a negative return is a
+ * request-level failure (-5, OLIVIADB_LOST: the positions of the PCBs are then unknown, never
+ * repeat the request). A server that did not offer dli_call_reads is refused (-1) before
+ * anything is sent. */
+typedef struct {
+    int pcb;
+    unsigned char func[4];
+    void *mask;
+    size_t mask_len;
+    const oliviadb_arg *args;
+    size_t nargs;
+    int status;
+} oliviadb_read_call;
+int oliviadb_call_reads(oliviadb_program *prog, oliviadb_read_call *calls, size_t count);
+
 /* Message of the last failure in this thread (valid until the next call). */
 const char *oliviadb_last_error(void);
 

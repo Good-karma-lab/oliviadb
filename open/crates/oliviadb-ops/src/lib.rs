@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Internal crate of OliviaDB; no stability guarantee. Use `oliviadb-embedded` (Rust) or a client library.
+//!
 //! OliviaDB's operations utilities (docs/operations.md): the `oliviadb` command.
 //!
 //! * [`backup`]: online backup and restore of stores, consistent at a version.
@@ -9,13 +11,24 @@
 //! * [`server`] and [`client`]: the DL/I server process and its client, with what a
 //!   client gets when the server dies.
 
+#[cfg(unix)]
+mod admin;
 pub mod backup;
+#[cfg(unix)]
+mod bulk_cmd;
+pub mod bulk_format;
 pub mod cli;
 pub mod client;
 pub mod demo;
 mod layouts_cmd;
 #[cfg(unix)]
 mod local;
+pub mod migrate_cmd;
+pub mod ndjson_cmd;
+pub mod pitr;
+#[cfg(unix)]
+mod stats_cmd;
+pub mod upgrade;
 /// Without Unix sockets and shared mappings there is no local call path: a configuration
 /// that asks for one is refused when the server starts.
 #[cfg(not(unix))]

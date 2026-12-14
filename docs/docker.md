@@ -6,7 +6,7 @@ protocol, MCP for agents and the web console (`oliviadb-server`), and the SQL pr
 (`oliviadb-sql-server`), as a non-root user, with everything kept in one volume. Use it to try
 OliviaDB in a minute, and in production when you run containers anyway (Kubernetes, Nomad,
 Docker on a VM). Images: `ghcr.io/oliviadb/oliviadb` and Docker Hub, Linux `amd64` and
-`arm64`, tagged by release (`0.4`, `0.4.0`).
+`arm64`, tagged by release (`0.5`, `0.5.0`).
 
 <figure class="olv-diagram" markdown>
 
@@ -19,7 +19,7 @@ Docker on a VM). Images: `ghcr.io/oliviadb/oliviadb` and Docker Hub, Linux `amd6
 
 ```sh
 docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 -p 5432:5432 \
-  -e OLIVIADB_NATIVE=1 -e OLIVIADB_ADMIN_KEY=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+  -e OLIVIADB_NATIVE=1 -e OLIVIADB_ADMIN_KEY=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
 docker exec oliviadb cat /data/api-key > api-key          # the application's key
 docker exec oliviadb cat /data/admin-key > admin-key      # the operator's key
 docker cp oliviadb:/data/tls/server.pem server.pem         # the self-signed certificate
@@ -44,7 +44,7 @@ operates through the API. For production give each application its own key and p
 !!! agent "Ask your agent"
     ```text
     Using the oliviadb-operate skill, write a docker compose file for OliviaDB: the image
-    ghcr.io/oliviadb/oliviadb:0.1, a named volume for /data, our certificate mounted at
+    ghcr.io/oliviadb/oliviadb:0.5, a named volume for /data, our certificate mounted at
     /data/tls, OLIVIADB_NATIVE=1, no demo bank, and a healthcheck. Start it and show that
     /readyz answers, that the admin key from the volume reads /v1/admin/stats and that the
     API key is refused there (403).
@@ -56,7 +56,7 @@ operates through the API. For production give each application its own key and p
 |---|---|---|
 | 8443 | HTTPS: the network API, `/console`, `/mcp`, `/healthz`, `/readyz`, `/metrics` (admin) | always on |
 | 7655 | the native protocol over TLS (client libraries, DL/I programs) | off unless `OLIVIADB_NATIVE=1` |
-| 5432 | the SQL projection over the PostgreSQL protocol, TLS | `OLIVIADB_SQL=0` |
+| 5432 | the SQL projection over the PostgreSQL protocol, TLS | `OLIVIADB_SQL=0`; without the demo, off unless configured |
 
 | Path in `/data` | What | Back up |
 |---|---|---|
@@ -64,7 +64,7 @@ operates through the API. For production give each application its own key and p
 | `tls/server.pem`, `tls/server.key` | the certificate chain and key (PEM), self-signed at the first start when either is missing | yes, or keep them where you issue them |
 | `api-key`, `admin-key`, `sql-password` | generated secrets (mode 0600), when the environment does not give them (`admin-key` only with `OLIVIADB_ADMIN_KEY=1`) | yes, with the secrets |
 | `demo/` | the demo bank: `library/` (DBD, PSB), `psb/` (agent PSBs), `replica/` (the store), made at the first start | no: it is made again from its seed |
-| `server.json`, `sql.json` | the configurations, written at every start from the environment | no |
+| `server.json`, `sql.json` | configurations from the environment; `sql.json` is written only when SQL runs separately | no |
 
 **Your own certificate**: put `server.pem` (the chain) and `server.key` into `tls/` before
 the first start, or mount them: `-v /etc/oliviadb/tls:/data/tls:ro`. They serve HTTPS, the
@@ -94,14 +94,14 @@ the container.
 | `OLIVIADB_MODELS_EMBEDDER` | `bge-small-en-v1.5` | with `OLIVIADB_MODELS`: `bge-small-en-v1.5`, `all-MiniLM-L6-v2` or `lexical` | `lexical` |
 | `OLIVIADB_MODELS_RERANKER`, `OLIVIADB_MODELS_GUARD`, `OLIVIADB_MODELS_MASKER` | `1` | with `OLIVIADB_MODELS`: the reranker, the prompt-injection guard, the personal-data masker | `0` each |
 | `OLIVIADB_MODELS_BLOCK` | none | the whole `models` block as JSON, for models behind a service; their keys in the variables its `api_key_env` names, given with `-e` ([your own models](models.md#your-own-models-openai-compatible-litellm-bedrock)); not together with `OLIVIADB_MODELS` | unset |
-| `OLIVIADB_SQL` | `1` | the SQL projection (`oliviadb-sql-server`) on port 5432 | `0` |
+| `OLIVIADB_SQL` | on with the demo or with all three custom SQL paths | the SQL projection on port 5432; set `1` to require it | `0` |
 | `OLIVIADB_SQL_WRITES` | `0` | `1`: the SQL projection runs inside the network server beside the DL/I engine that holds the store (`dli` and `sql` sections of `/data/server.json`) and takes `INSERT`, `UPDATE`, `DELETE` as DL/I calls for a profile PSB (`OLIVIADB_AGENT_PSB`) whose `PROCOPT` allows them ([writes as DL/I calls](sql.md#writes-as-dli-calls)); the demo's teller PSB only reads | `0` |
 | `OLIVIADB_SQL_USER`, `OLIVIADB_SQL_PASSWORD` | `oliviadb`, generated into `/data/sql-password` | the SQL user (stored as a SCRAM-SHA-256 verifier) | |
 | `OLIVIADB_REPLICA`, `OLIVIADB_LIBRARY`, `OLIVIADB_AGENT_PSB` | the demo's | the store, DBD and PSB library and agent PSB the SQL projection serves (paths under `/data`) | |
 | `OLIVIADB_DEMO` | `1` | the demo bank, made at the first start | `0` |
 | `OLIVIADB_DEMO_CUSTOMERS`, `OLIVIADB_DEMO_DAYS`, `OLIVIADB_DEMO_SEED` | `200`, `60`, `1` | the demo's size and seed | |
 | `OLIVIADB_TLS_NAME` | `localhost` | the name in the self-signed certificate | mount your own |
-| `OLIVIADB_DLI_STORE` | none | a DL/I store served by the server (with `OLIVIADB_DLI_LIBRARY`, and `OLIVIADB_DLI_PSB` or `OLIVIADB_DLI_PROGRAMS`); the server holds it while it runs ([DL/I programs](network-api.md#dli-programs)) | unset |
+| `OLIVIADB_DLI_STORE` | none | a DL/I store served by the server (with `OLIVIADB_DLI_LIBRARY`, and `OLIVIADB_DLI_PSB` or `OLIVIADB_DLI_PROGRAMS`); the server holds it while it runs ([DL/I programs](network-api.md#dli-programs)); the SQL projection of a DL/I store holds a store the same way, so one store is served by one of them, not both (the second start answers `store ... is open in process N`) | unset |
 | `OLIVIADB_DLI_LIBRARY` | none | the DBD and PSB sources | |
 | `OLIVIADB_DLI_PSB` | none | the view PSB of `OLIVIADB_PRINCIPAL` for reads (`GET /v1/dli/...`) | unset |
 | `OLIVIADB_DLI_PROGRAMS` | none | the PSBs `OLIVIADB_PRINCIPAL` may schedule, separated by spaces or commas; programs connect over the native protocol (`OLIVIADB_NATIVE=1`) | unset |
@@ -114,6 +114,12 @@ the container.
 The `OLIVIADB_TXN_*` limits take positive decimal integers without leading zeros. Unset
 or empty values keep the server defaults independently; the effective default record count
 must not exceed the effective maximum record count.
+
+With `OLIVIADB_DEMO=0`, omit the port 5432 mapping unless you set all three of
+`OLIVIADB_REPLICA`, `OLIVIADB_LIBRARY` and `OLIVIADB_AGENT_PSB`. The image does not use a
+leftover demo on the volume. Its health check requires HTTPS `/readyz` and, when SQL is
+configured, a TCP connection to the SQL listener. If SQL fails to bind, check the container
+logs for the startup error.
 
 A value the entrypoint cannot use stops the container with a message naming the variable
 (for example `OLIVIADB_DLI_STORE needs OLIVIADB_DLI_LIBRARY`); `docker logs oliviadb` shows it.
@@ -130,7 +136,7 @@ with `randomizing module DFSHDC40 is not registered` (with your DBD's module nam
 docker run -d --name oliviadb -v oliviadb-data:/data -v "$PWD/dli:/dli:ro" -p 7655:7655 \
   -e OLIVIADB_NATIVE=1 -e OLIVIADB_DLI_STORE=/data/dli -e OLIVIADB_DLI_LIBRARY=/dli/lib \
   -e OLIVIADB_DLI_PROGRAMS=HPSB -e OLIVIADB_DLI_SOCKET=/data/dli.sock \
-  -e OLIVIADB_DLI_RANDOMIZERS=DFSHDC40=OLVHASH1 ghcr.io/oliviadb/oliviadb:0.1
+  -e OLIVIADB_DLI_RANDOMIZERS=DFSHDC40=OLVHASH1 ghcr.io/oliviadb/oliviadb:0.5
 ```
 
 * `DFSHDC40=OLVHASH1`: the module the DBD names, and what serves it. `*=OLVHASH1` serves every
@@ -159,7 +165,7 @@ the server with it instead of the entrypoint (the entrypoint takes no arguments)
 
 ```sh
 docker run --rm -v "$PWD/conf:/etc/oliviadb:ro" -v oliviadb-data:/data \
-  --entrypoint /usr/bin/tini ghcr.io/oliviadb/oliviadb:0.3 -- \
+  --entrypoint /usr/bin/tini ghcr.io/oliviadb/oliviadb:0.5 -- \
   oliviadb-server --config /etc/oliviadb/server.json
 ```
 
@@ -179,15 +185,17 @@ Two things the entrypoint does for you are yours to do now:
 
 ## Run it hardened
 
-The image runs as uid 10001 with no setuid or setgid file in it, and needs no capability and
-no writable place but `/data`. In production, tell Docker so, and the container can do no
-more than the server needs:
+The image runs as uid and gid 10001 with no setuid or setgid file in it, needs no capability and
+no writable place but `/data` (and a small `/tmp`), holds no `curl`, `wget`, compiler or `ssh`,
+and checks its own health without any of them. In production, tell Docker so, and the container
+can do no more than the server needs ([Docker's runtime privilege and capability
+options](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities)):
 
 ```sh
 docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 -p 5432:5432 \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   --cap-drop ALL --security-opt no-new-privileges \
-  -e OLIVIADB_NATIVE=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+  -e OLIVIADB_NATIVE=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
 ```
 
 | Flag | What it takes away | Turn off |
@@ -195,13 +203,20 @@ docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 -p 5432:5432 \
 | `--read-only` (with `--tmpfs /tmp`) | writing anywhere but the `/data` volume and a small `/tmp` | leave it out (nothing in the image needs it) |
 | `--cap-drop ALL` | every Linux capability (the server binds ports above 1024 and needs none) | leave it out |
 | `--security-opt no-new-privileges` | gaining privileges through any executable | leave it out |
+| Docker's default seccomp profile (on without a flag) | the system calls Docker's profile does not allow ([seccomp in Docker](https://docs.docker.com/engine/security/seccomp/)) | `--security-opt seccomp=unconfined`: do not |
+
+The server needs nothing beyond Docker's default seccomp profile; do not run it with
+`seccomp=unconfined`. To tighten it further, give your own profile with `--security-opt
+seccomp=profile.json`, starting from Docker's default and removing calls, and run `tools/docker-test.sh`
+(`OLIVIADB_IMAGE=your-image`) against it: the server's own calls are those of a Rust program using
+sockets, files, threads and `mmap`.
 
 The same in a compose file:
 
 ```yaml
 services:
   oliviadb:
-    image: ghcr.io/oliviadb/oliviadb:0.1
+    image: ghcr.io/oliviadb/oliviadb:0.5
     ports: ["8443:8443", "7655:7655", "5432:5432"]
     environment:
       OLIVIADB_NATIVE: "1"
@@ -214,9 +229,45 @@ volumes:
   oliviadb-data: {}
 ```
 
-`tools/docker-test.sh` runs every check of the image under these flags. Behind them, keep the
-other layers: a real certificate (above), the ports reachable only from the networks that
-need them, and the operator key (`OLIVIADB_ADMIN_KEY`) only where someone operates.
+**What the flags did, from inside.** `/proc/1/status` of the server's container shows it
+(proc(5)): `CapEff` and `CapPrm` all zeros, `NoNewPrivs: 1`, `Seccomp: 2` (filter mode):
+
+```sh
+docker exec oliviadb grep -E 'CapEff|CapPrm|NoNewPrivs|Seccomp:' /proc/1/status
+```
+
+**Health check without `curl`.** The image's `HEALTHCHECK` runs `oliviadb-server --health`
+(through the entrypoint, which adds the SQL port when it is on): `GET /readyz` over TLS on the
+loopback interface of the container, exit status 0 when it answers 200. The certificate is not
+verified (it is the container's own, asked on its own loopback; any other address is refused).
+Use the same command as your orchestrator's probe, for example Kubernetes `exec`:
+`["oliviadb-server", "--health", "127.0.0.1:8443"]`, or `docker exec NAME oliviadb-server --health`.
+
+**What is left in the image.** A shell: the entrypoint (`docker/entrypoint.sh`) is a shell
+script that writes the configuration from the environment, makes the first key and the
+self-signed certificate (`openssl`), and starts the servers. The server itself needs none of
+it: when you run `oliviadb-server --config FILE` with your own configuration ([above](#your-own-configuration)),
+the shell is not in the path. A distroless final stage needs the entrypoint's work moved into
+the binary; it is not done (open, below).
+
+**Keys without a restart.** With your own configuration mounted, change `api_keys` and send
+`SIGHUP`: `docker kill --signal=HUP oliviadb` (`tini` forwards it). The server reads the keys again
+and logs one line naming the keys added and removed by `id`
+([rotate keys](operations.md#rotate-keys-and-certificates)).
+
+`tools/docker-test.sh` runs every check of the image under these flags, and checks the effects
+listed above, the health probe, that the image holds no `curl` and that a `SIGHUP` replaces a key
+in a running container. Behind them, keep the other layers: a real certificate (above), the ports
+reachable only from the networks that need them, and the operator key (`OLIVIADB_ADMIN_KEY`) only
+where someone operates.
+
+!!! agent "Ask your agent"
+    ```text
+    Using the oliviadb-operate skill, run the OliviaDB image hardened (read-only root, tmpfs /tmp,
+    --cap-drop ALL, no-new-privileges, default seccomp), then show from /proc/1/status that no
+    capability is left and that a seccomp filter is on, and that `docker inspect` reports the
+    container healthy without curl in the image.
+    ```
 
 ## Verify an image
 
@@ -225,19 +276,40 @@ Each image says what it was built from. The labels give the source repository an
 to 0.1.3), and `/etc/oliviadb-revision` in the image holds the same commit:
 
 ```sh
-docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' ghcr.io/oliviadb/oliviadb:0.1
-docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' ghcr.io/oliviadb/oliviadb:0.1
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' ghcr.io/oliviadb/oliviadb:0.5
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' ghcr.io/oliviadb/oliviadb:0.5
 ```
 
 Release images also carry a build provenance (SLSA, with every build parameter) and an SPDX
-SBOM as attestations next to the image in the registry:
+SBOM as attestations next to the image in the registry (OCI image index with attestation
+manifests: [BuildKit attestations](https://docs.docker.com/build/metadata/attestations/)):
 
 ```sh
-docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.1 --format '{{ json .Provenance }}'
-docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.1 --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.5 --format '{{ json .Provenance }}'
+docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.5 --format '{{ json .SBOM }}'
 ```
 
-Check that the revision is a commit of the release's tag (`git rev-list -n 1 v0.1.4` in a
+Once the repository is public, the release also signs each image tag's manifest digest keylessly
+with Sigstore (`cosign`), as it signs `SHA256SUMS` of the binary archives, and the signature is
+stored in the registry next to the image ([OCI distribution
+specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md), referrers
+and tags). Verify it with the release's workflow identity, not with a key you have to find:
+
+```sh
+cosign verify ghcr.io/oliviadb/oliviadb:0.5 \
+  --certificate-identity-regexp '^https://github.com/OliviaDB/oliviadb/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+A keyless verification needs one identity flag (`--certificate-identity` for a fixed identity,
+`--certificate-identity-regexp` for a Go RE2 expression, as here, matched against the whole
+certificate identity of the tag's workflow run) and the OIDC issuer
+([cosign verify](https://github.com/sigstore/cosign/blob/main/doc/cosign_verify.md),
+checked December 2026).
+
+Images of releases before the repository was public have the attestations only, no signature.
+
+Check that the revision is a commit of the release's tag (`git rev-list -n 1 v0.5.0` in a
 clone), and, to rebuild it yourself, check that commit out and build with
 `--build-arg OLIVIADB_REVISION=<commit>` (above).
 
@@ -255,28 +327,28 @@ clone), and, to rebuild it yourself, check that commit out and build with
 2. Pull the new image and start a container with the same volume:
 
     ```sh
-    docker pull ghcr.io/oliviadb/oliviadb:0.1
+    docker pull ghcr.io/oliviadb/oliviadb:0.5
     docker stop oliviadb && docker rm oliviadb
     docker run -d --name oliviadb -p 8443:8443 -p 7655:7655 -p 5432:5432 \
-      -e OLIVIADB_NATIVE=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1
+      -e OLIVIADB_NATIVE=1 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5
     ```
 
 3. Check: `/readyz` answers, and `GET /v1/admin/check` reports `"result":"clean"`.
 
-A tag such as `0.4` moves to the newest 0.4 release; pin `0.4.0` to choose when you move.
+A tag such as `0.5` moves to the newest 0.5 release; pin `0.5.0` to choose when you move.
 When a release needs a step of its own (for example a recall index rebuilt after a change of
 embedder), the server refuses to start and names the command; run it with the container's
 binaries, with the server stopped: `docker run --rm --entrypoint oliviadb-server -v
-oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1 memory-index reindex --config
+oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5 memory-index reindex --config
 /data/server.json`.
 
 ## The image
 
 | | |
 |---|---|
-| Build | multi-stage: `rust:1.100-trixie` builds `oliviadb-server`, `oliviadb`, `oliviadb-sql-server` (`--locked`); the runtime stage is `debian:trixie-slim` |
-| User | `oliviadb`, uid 10001, no shell; `/data` is its home and the only writable place |
-| Health | `HEALTHCHECK` with `curl` on `https://127.0.0.1:8443/readyz` every 10 s |
+| Build | multi-stage: `rust:1.100-trixie` builds `oliviadb-server`, `oliviadb`, `oliviadb-sql-server` and the stdio MCP server `oliviadb-mcp` (`--locked`); the runtime stage is `debian:trixie-slim` |
+| User | `oliviadb`, uid and gid 10001, login shell `nologin`; `/data` is its home and the only writable place (with `--read-only`, plus `/tmp` as tmpfs) |
+| Health | `HEALTHCHECK` every 10 s: `oliviadb-server --health` on `https://127.0.0.1:8443/readyz` (and the SQL port when it is on); no `curl` in the image |
 | Init | `tini` (signals, zombies), then `docker/entrypoint.sh`, which starts `oliviadb-sql-server` and then `exec oliviadb-server` |
 | Labels | `org.opencontainers.image.source`, `.revision` (the commit), `.version`, `.licenses` (above, "Verify an image") |
 | Setuid, setgid | none: the bits are removed from every file at build time |
@@ -286,7 +358,7 @@ oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1 memory-index reindex --config
 
 * OliviaDB's binaries: the crates of `Cargo.lock`, checked by `tools/licenses.py` and listed in
   `THIRD_PARTY.md` (copied into the image with `LICENSE.md` under `/usr/share/doc/oliviadb`).
-* The base and the added packages (`ca-certificates`, `openssl`, `curl`, `tini`): Debian
+* The base and the added packages (`ca-certificates`, `openssl`, `tini`): Debian
   main only, so free software by Debian's guidelines; sources at sources.debian.org.
   `docker/packages.txt` lists every package the image may hold with the licences its
   copyright file names; `tools/docker-test.sh` fails when the image holds a package that
@@ -300,14 +372,27 @@ script that hold no data and load nothing else (content security policy `default
 session storage. It reads through the authenticated routes, so it sees exactly what the
 key's identity may see (agent PSB: tables, fields, rows, masks):
 
-* the catalog (`/v1/data/catalog`) and memory's entities;
+* the catalog (`/v1/data/catalog`) and memory's entities. On a server whose schema declares
+  native aggregates (an `.olv` file) the catalog lists the aggregates the key's profile reads
+  (a `get`, `list` or `range` grant) with their types (each with its current `layout` id), the
+  schema served as `schema: {name, version}` (a typed client compares them with the code it was
+  generated from), and the console browses them through
+  `/v1/aggregates` under that profile: the roots as a listing, a node with its fields, and the
+  child listings by the child types the catalog shows. **As of** is for the DL/I and agent data
+  only; for an aggregate the page says so. A server with no DL/I or agent data shows the aggregates
+  alone;
 * browsing by path (`/v1/path`): lists with paging, a segment with its fields decoded by
   the layout and its child types; **as of** a UTC time (the source time of the replica);
 * statistics (`GET /v1/admin/stats`) and the integrity check (`GET /v1/admin/check`, the
   same report as `oliviadb check`: in the core image over the server's own storage trees,
   in the enterprise image over the DL/I replica), admin profile only.
 
-Read-only: the page calls no route that writes.
+* the **Layouts** tab: every registered layout of the native aggregates and of the served DL/I
+  databases (`GET /v1/admin/layouts` and `/v1/admin/layouts/{id}`, admin profile).
+
+Read-only: the page calls no route that writes. Its files are the page, `app.js` and `app.css`
+(`GET` or `HEAD`, no key; any other path under `/console/` is 404), and every answer of the server
+carries `x-content-type-options: nosniff`.
 
 ## The demo bank
 
@@ -334,11 +419,16 @@ latest time and as of an earlier day; a closed account holds nothing.
   with the `postgres:16` image's `psql` over TLS (customer count; no account whose balance
   differs from the sum of its transactions), memory and data kept across a restart, the
   package list, the revision and source labels, no setuid or setgid file, all of it with the
-  container read-only, without capabilities and with no-new-privileges; a DL/I program in
+  container read-only, without capabilities and with no-new-privileges, which it confirms
+  from the container's `/proc/1/status` (no capability, `NoNewPrivs`, a seccomp filter); that
+  the image holds no `curl`, `wget`, compiler or `ssh`; `oliviadb-server --health`; a `SIGHUP`
+  that replaces an API key in a running container; a DL/I program in
   client mode through the server's socket on an HDAM database whose module
   `OLIVIADB_DLI_RANDOMIZERS` registers (refused without it, naming the module).
 * `oliviadb-server/tests/mcp_http.rs`: MCP over HTTP, the console's files, report refusals.
 
-Open: one identity configured by the entrypoint;
+Open: one identity configured by the entrypoint; the entrypoint is a shell script, so the image
+still holds a shell (a distroless final stage needs the
+entrypoint's work, the configuration and the first-start certificate, done by the binary);
 the console is checked by its HTTP behaviour and script syntax, not yet in a browser by
 a test.

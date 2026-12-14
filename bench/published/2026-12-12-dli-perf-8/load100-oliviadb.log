@@ -1,0 +1,23 @@
+start 1797088955 load 111.09 97.13 156.32
+loaded 100081873 segments into BANK2DB
+oliviadb load: 100081873 segments in 338.0 s (2000 chunks, at most 50181 segments and 8388820 table bytes held)
+      338.06 real       173.96 user         5.54 sys
+           599113728  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              489501  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+              196383  voluntary context switches
+              129086  involuntary context switches
+       3051112047043  instructions retired
+        591298682372  cycles elapsed
+           564692360  peak memory footprint
+end 1797089293 load 13.21 44.91 112.51
+7779812	/private/tmp/bank-scale/olv100
