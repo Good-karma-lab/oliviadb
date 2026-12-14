@@ -108,7 +108,7 @@
 .olv-diagram-svg .d-l { fill: none; stroke: #8C9183; stroke-width: 1.4; }
 .olv-diagram-svg .d-dash { stroke-dasharray: 5 4; }
 .olv-diagram-svg .d-ah { fill: #8C9183; }
-/* Charts (docs/assets/diagrams/performance.svg): two series, validated for colour-blind
+/* Charts (the performance chart): two series, validated for colour-blind
    separation and contrast in both schemes; gridlines recessive. */
 .olv-diagram-svg .d-c-o { fill: #7F8F3A; }
 .olv-diagram-svg .d-c-p { fill: #3D78C2; }
