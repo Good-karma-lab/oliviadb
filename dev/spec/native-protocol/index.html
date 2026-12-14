@@ -5032,7 +5032,7 @@ key for this (section 54.2.8). Here the stream id names the request.</p>
 </ul>
 <p><strong>Flow control</strong>: the server limits the requests in flight per connection (<code>max_streams</code>,
 default 1024, sent in READY). Clients should cap outstanding requests at that value. One
-more is answered with ERROR 429 (<code>P09</code>, <code>retryable: true</code>). Native REQUESTs that need a
+more is answered with ERROR 429 (<code>P09</code>, <code>retryable: true</code>). Native REQUEST frames that need a
 blocking worker, including change-stream polls, share the HTTP blocking pool
 (<code>server-limits.md</code> 8). If no worker is available within <code>blocking_wait_ms</code>, the server
 ends the request or poll with ERROR 503 (<code>busy</code>, <code>retryable: true</code>) without running that

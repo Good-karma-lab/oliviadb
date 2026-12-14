@@ -4751,7 +4751,10 @@ cat<span class="w"> </span>&gt;<span class="w"> </span>mem.env<span class="w"> <
 <span class="s">ENV</span>
 cat<span class="w"> </span>&gt;&gt;<span class="w"> </span>mem.env<span class="w"> </span><span class="s">&lt;&lt;'ENV'</span>
 <span class="s">post() {</span>
-<span class="s">  curl -fsS -H "Authorization: Token ${KEY:-$OLIVIADB_KEY}" \</span>
+<span class="s">  # KEY=... post ... must not outlive the call (dash, the sh of Debian and Ubuntu, keeps a</span>
+<span class="s">  # variable set in front of a function call; the next post would then run as that key)</span>
+<span class="s">  k=${KEY:-$OLIVIADB_KEY}; unset KEY</span>
+<span class="s">  curl -fsS -H "Authorization: Token $k" \</span>
 <span class="s">    -H 'Content-Type: application/json' "$OLIVIADB_URL$1" -d "$2"</span>
 <span class="s">}</span>
 <span class="s">field() {</span>
@@ -5134,7 +5137,10 @@ curl<span class="w"> </span>-fsS<span class="w"> </span>-X<span class="w"> </spa
 <span class="s1">'</span>
 
 <span class="c1"># 6. Verify Ann Lee is gone from recall and from Mem0.</span>
-<span class="nb">test</span><span class="w"> </span>-z<span class="w"> </span><span class="s2">"</span><span class="k">$(</span>post<span class="w"> </span>/v1/memory/recall<span class="w"> </span><span class="s1">'{"query": "Where does Ann Lee live?", "budget": 300}'</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>field<span class="w"> </span>text<span class="k">)</span><span class="s2">"</span>
+<span class="c1"># Recall returns the nearest items of the other people stored here (Bo Chen) whatever the</span>
+<span class="c1"># question, so check that nothing of Ann Lee comes back, not that nothing does.</span>
+<span class="nv">recalled</span><span class="o">=</span><span class="k">$(</span>post<span class="w"> </span>/v1/memory/recall<span class="w"> </span><span class="s1">'{"query": "Where does Ann Lee live?", "budget": 300}'</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>field<span class="w"> </span>text<span class="k">)</span>
+<span class="k">case</span><span class="w"> </span><span class="s2">"</span><span class="nv">$recalled</span><span class="s2">"</span><span class="w"> </span><span class="k">in</span><span class="w"> </span>*Ann*<span class="p">|</span>*Lyon*<span class="p">|</span>*Paris*<span class="o">)</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"Ann Lee is still recalled: </span><span class="nv">$recalled</span><span class="s2">"</span><span class="p">;</span><span class="w"> </span><span class="nb">exit</span><span class="w"> </span><span class="m">1</span><span class="p">;;</span><span class="w"> </span><span class="k">esac</span>
 <span class="nv">mem0_code</span><span class="o">=</span><span class="k">$(</span>curl<span class="w"> </span>-sS<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-w<span class="w"> </span><span class="s1">'%{http_code}'</span><span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Token </span><span class="nv">$OLIVIADB_KEY</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span><span class="s2">"</span><span class="nv">$OLIVIADB_URL</span><span class="s2">/v1/memories/</span><span class="nv">$MID</span><span class="s2">/"</span><span class="k">)</span>
 <span class="nb">test</span><span class="w"> </span><span class="s2">"</span><span class="nv">$mem0_code</span><span class="s2">"</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"404"</span>
