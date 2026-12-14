@@ -93,16 +93,16 @@ for db in PARTDB ORDDB; do
   oliviadb bulk convert --dbd lib/$db.dbd --from ndjson --to ims-unload --runtime ebcdic \
     --in $db.src.ndjson --out $db.unl > /dev/null
 done
-od -A d -t x1 PARTDB.unl | head -3
+od -A d -t x1 PARTDB.unl | head -3 | tr -s ' '
 # The sender's checksums, sent with the files.
 openssl dgst -sha256 -r PARTDB.unl ORDDB.unl > sent.sha256
 ```
 
 <!-- test: guide-mainframe/40-unload.out -->
 ```text
-0000000    48  44  42  55  4e  4c  30  31  00  06  50  41  52  54  44  42
-0000016    01  04  50  41  52  54  00  00  00  14  d7  f0  f0  f0  f0  f1
-0000032    c2  d6  d3  e3  40  40  40  40  40  40  40  40  40  40  02  05
+0000000 48 44 42 55 4e 4c 30 31 00 06 50 41 52 54 44 42
+0000016 01 04 50 41 52 54 00 00 00 14 d7 f0 f0 f0 f0 f1
+0000032 c2 d6 d3 e3 40 40 40 40 40 40 40 40 40 40 02 05
 ```
 
 The dump reads as the format above: `HDBUNL01`, the name length 6 and `PARTDB` in ASCII; then
