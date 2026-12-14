@@ -6,6 +6,10 @@
 //! "shadow"), for what the C ABI works out in the host: PCB counts and mask lengths, the
 //! lengths of areas given by address only, the AIB's PCB names. Nothing is stored locally.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use oliviadb_core::json::Json;
 use std::io::{Read, Write};
 use std::sync::Arc;

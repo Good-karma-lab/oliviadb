@@ -3,6 +3,10 @@
 //! handshake after the reload shows the new certificate, a pair that does not match is
 //! refused and the old certificate stays.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 

@@ -42,6 +42,7 @@ fn install_panic_hook() {
 #[cfg(unix)]
 static RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by SIGHUP too: the TLS reload thread reads the certificate and key files again.
+#[cfg(unix)]
 static TLS_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Signals that end or could end a process silently. The handlers only call `write` and

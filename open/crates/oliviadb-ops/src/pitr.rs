@@ -181,6 +181,7 @@ fn sync_dir(p: &Path) -> Result<()> {
     OsVfs.sync_dir(utf8(p)?).map_err(|e| path_error(p, e))
 }
 fn private_dir(p: &Path) -> Result<()> {
+    #[allow(unused_mut)] // only the Unix branch changes the mode
     let mut d = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut d, 0o700);

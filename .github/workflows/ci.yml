@@ -143,9 +143,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo publish --dry-run
         run: |
-          args=""
-          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do args="$args -p oliviadb-$c"; done
-          cargo publish --dry-run --locked $args
+          set --
+          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do set -- "$@" -p "oliviadb-$c"; done
+          cargo publish --dry-run --locked "$@"
 
   # The documentation's examples (tools/docs-snippets.py): the HTTP examples (with redis-cli on
   # the Redis facade) against a server built here, the SQL page's psql session, the DL/I examples in C and GnuCOBOL against liboliviadb_dli. The SDK and DL/I

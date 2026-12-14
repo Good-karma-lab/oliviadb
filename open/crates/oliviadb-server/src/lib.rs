@@ -16,6 +16,10 @@
 //! `retryable` member. TLS is 1.3 only; plain HTTP is accepted only on a loopback
 //! address (development).
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 /// A line on standard error that never panics: `eprintln!` panics when the write fails (a log
 /// pipe whose reader is gone gives `EPIPE`), and a panic in a request, the maintenance task or
 /// the main thread would end work silently. A failed log write is dropped.

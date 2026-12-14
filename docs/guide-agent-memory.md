@@ -105,7 +105,10 @@ export OLIVIADB_KEY=\$(cat $PWD/assistant.key)
 ENV
 cat >> mem.env <<'ENV'
 post() {
-  curl -fsS -H "Authorization: Token ${KEY:-$OLIVIADB_KEY}" \
+  # KEY=... post ... must not outlive the call (dash, the sh of Debian and Ubuntu, keeps a
+  # variable set in front of a function call; the next post would then run as that key)
+  k=${KEY:-$OLIVIADB_KEY}; unset KEY
+  curl -fsS -H "Authorization: Token $k" \
     -H 'Content-Type: application/json' "$OLIVIADB_URL$1" -d "$2"
 }
 field() {
@@ -449,7 +452,10 @@ print("erasure ok:", {k: r[k] for k in ("key_destroyed", "claims_deleted", "epis
 '
 
 # 6. Verify Ann Lee is gone from recall and from Mem0.
-test -z "$(post /v1/memory/recall '{"query": "Where does Ann Lee live?", "budget": 300}' | field text)"
+# Recall returns the nearest items of the other people stored here (Bo Chen) whatever the
+# question, so check that nothing of Ann Lee comes back, not that nothing does.
+recalled=$(post /v1/memory/recall '{"query": "Where does Ann Lee live?", "budget": 300}' | field text)
+case "$recalled" in *Ann*|*Lyon*|*Paris*) echo "Ann Lee is still recalled: $recalled"; exit 1;; esac
 mem0_code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Token $OLIVIADB_KEY" \
   "$OLIVIADB_URL/v1/memories/$MID/")
 test "$mem0_code" = "404"

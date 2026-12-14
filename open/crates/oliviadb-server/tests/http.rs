@@ -4,6 +4,10 @@
 //! server-sent watch events, the erasure confirmation, TLS 1.3, plain HTTP only on
 //! loopback.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use oliviadb_mcp::{Core, Identity, Profile, Server};
 use oliviadb_memory::crypto::b64url;
 use oliviadb_memory::{Config, Memory};

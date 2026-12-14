@@ -46,6 +46,10 @@
 //! a store written with another provider, model, number of dimensions or masking is refused
 //! at start, naming `oliviadb-server memory-index reindex`.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use oliviadb_memory::text::{Embedder, Reranker, TextMasker, apply_mask, unit};
 use serde_json::{Value, json};
 use std::io::{Read, Write};

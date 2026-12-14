@@ -9,6 +9,10 @@
 //! no (reports belong on the standby); a single node and a standby serve, and so does a
 //! primary whose standby is gone (after a failover) until a standby is back.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use crate::exec::{Limits, NodeInfo, Outcome, ResultSet, Session, code_of};
 use crate::sql::{self, Stmt};
 use crate::value::{SqlType, Val, param_binary};

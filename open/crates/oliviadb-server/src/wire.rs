@@ -9,6 +9,10 @@
 //!
 //! Byte order: every fixed-width integer is big-endian (spec section 2, "Byte order").
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use crate::auth::Caller;
 use crate::{App, Problem};
 use bytes::BufMut;

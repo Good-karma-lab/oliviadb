@@ -50,3 +50,11 @@ strin = "strin"
 flate = "flate"
 # candle's API name
 mmaped = "mmaped"
+# deliberately misspelled query parameters of the refusal tests (a misspelling must be
+# answered with 400, not ignored)
+limt = "limt"
+stauts = "stauts"
+# PSB name of a test (write-only access)
+WRONLY = "WRONLY"
+# inh: PostgreSQL's pg_inherits shorthand in the names of the psql fixtures
+inh = "inh"

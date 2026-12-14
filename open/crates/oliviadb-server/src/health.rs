@@ -8,6 +8,10 @@
 //! nothing that can be intercepted crosses a network; any other address is refused.
 //! Docker's HEALTHCHECK documentation: https://docs.docker.com/reference/dockerfile/#healthcheck
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;

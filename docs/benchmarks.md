@@ -2340,7 +2340,7 @@ few times smaller than the data) and from the earlier matrix.
   cold block read held a worker of the runtime (4 in a 4-CPU container) for the length of the read: 4 / (66 us CPU + about 340 us I/O) is 9,800 ops/s, the
   matrix's 8,616. Table reads now go through `block_in_place` on a multi-thread runtime (`oliviadb-server/tests/blocking_read.rs`: reads in flight on 2 workers,
   2 before and 8 after). Not re-measured at 100 M (needs the 100 M reload).
-* **batch-update.** One round trip per record for the adapter (rows fetched in batches, UPDATEs batched), two for OliviaDB (GHN, REPL): at 0.5 ms added
+* **batch-update.** One round trip per record for the adapter (rows fetched in batches, UPDATE statements batched), two for OliviaDB (GHN, REPL): at 0.5 ms added
   round trip 2,008 against 1,025 us, at 0 ms 377 against 187 us. `OLIVIADB_DLI_DEFER_REPL=1` (client option `defer_repl`) sends a REPL with the next hold call as one
   group: one trip per record. Off by default, because the REPL's status then arrives with the next call (docs/integration.md).
 * **Bulk load commits.** One durable commit per batch of 256 segments; on this host a sync is a full flush: 6.1 ms for 20 KB with the machine idle, tens of

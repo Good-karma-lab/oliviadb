@@ -29,6 +29,10 @@
 //! `docker stats` during a run (CPU, memory, bytes written). Results are appended as JSON
 //! lines to `--out` (default `bench-results.jsonl`).
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 mod dli;
 mod native;
 mod pgtext;

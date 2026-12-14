@@ -6,6 +6,10 @@
 //! close the connection (end of file), bounded far above the configured deadline, and
 //! checks that a well-behaved client is still served.
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::{Config, Memory};
 use oliviadb_server::auth::{ApiKey, AuthConfig, sha256};

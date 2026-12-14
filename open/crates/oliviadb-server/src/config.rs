@@ -56,7 +56,7 @@
 //! "handshake_timeout_ms", "header_timeout_ms", "body_timeout_ms", "idle_timeout_ms",
 //! "requests_per_second_per_address", "burst_per_address", "requests_per_second_per_caller",
 //! "burst_per_caller", "max_blocking", "blocking_wait_ms"}` of the HTTP listener (the two
-//! blocking settings also apply to native REQUESTs), each
+//! blocking settings also apply to native REQUEST frames), each
 //! optional, defaults in spec/server-limits.md 8 (1024 connections, 256 from one address, 0 for
 //! none; 10 s for the TLS handshake and for a request's head, 60 s for its body, 60 s without a
 //! request in flight; 1000 requests a second from one address with bursts of 2000, 500 of one
