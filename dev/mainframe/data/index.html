@@ -4579,14 +4579,14 @@ cat<span class="w"> </span>&gt;<span class="w"> </span>ORDDB.src.ndjson<span cla
 <span class="w">  </span>oliviadb<span class="w"> </span>bulk<span class="w"> </span>convert<span class="w"> </span>--dbd<span class="w"> </span>lib/<span class="nv">$db</span>.dbd<span class="w"> </span>--from<span class="w"> </span>ndjson<span class="w"> </span>--to<span class="w"> </span>ims-unload<span class="w"> </span>--runtime<span class="w"> </span>ebcdic<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--in<span class="w"> </span><span class="nv">$db</span>.src.ndjson<span class="w"> </span>--out<span class="w"> </span><span class="nv">$db</span>.unl<span class="w"> </span>&gt;<span class="w"> </span>/dev/null
 <span class="k">done</span>
-od<span class="w"> </span>-A<span class="w"> </span>d<span class="w"> </span>-t<span class="w"> </span>x1<span class="w"> </span>PARTDB.unl<span class="w"> </span><span class="p">|</span><span class="w"> </span>head<span class="w"> </span>-3
+od<span class="w"> </span>-A<span class="w"> </span>d<span class="w"> </span>-t<span class="w"> </span>x1<span class="w"> </span>PARTDB.unl<span class="w"> </span><span class="p">|</span><span class="w"> </span>head<span class="w"> </span>-3<span class="w"> </span><span class="p">|</span><span class="w"> </span>tr<span class="w"> </span>-s<span class="w"> </span><span class="s1">' '</span>
 <span class="c1"># The sender's checksums, sent with the files.</span>
 openssl<span class="w"> </span>dgst<span class="w"> </span>-sha256<span class="w"> </span>-r<span class="w"> </span>PARTDB.unl<span class="w"> </span>ORDDB.unl<span class="w"> </span>&gt;<span class="w"> </span>sent.sha256
 </code></pre></div>
 <!-- test: guide-mainframe/40-unload.out -->
-<div class="highlight"><pre><span></span><code>0000000    48  44  42  55  4e  4c  30  31  00  06  50  41  52  54  44  42
-0000016    01  04  50  41  52  54  00  00  00  14  d7  f0  f0  f0  f0  f1
-0000032    c2  d6  d3  e3  40  40  40  40  40  40  40  40  40  40  02  05
+<div class="highlight"><pre><span></span><code>0000000 48 44 42 55 4e 4c 30 31 00 06 50 41 52 54 44 42
+0000016 01 04 50 41 52 54 00 00 00 14 d7 f0 f0 f0 f0 f1
+0000032 c2 d6 d3 e3 40 40 40 40 40 40 40 40 40 40 02 05
 </code></pre></div>
 <p>The dump reads as the format above: <code>HDBUNL01</code>, the name length 6 and <code>PARTDB</code> in ASCII; then
 level 1, name length 4, <code>PART</code>, data length X'14' (20) and the segment in EBCDIC (<code>D7 F0 F0 F0
