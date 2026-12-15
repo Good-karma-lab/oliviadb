@@ -168,3 +168,34 @@ fn a_sum_that_does_not_fit_is_an_error_not_a_wrapped_number() {
     assert_eq!(agg(&t, "aggregate=sum:big&limit=1")["aggregate"]["value"], json!("90000000000000000000000000000000000000"));
     assert_eq!(agg(&t, "aggregate=max:big&limit=50")["aggregate"]["value"], json!("90000000000000000000000000000000000000"));
 }
+
+/// The published OpenAPI document (what `/v1/openapi.json` serves) accepts what the server answers
+/// to `GET /v1/aggregates/{path}`: a listing, a `count`, an `aggregate`, and a node (the tree read that cut a
+/// listing, with its `next` map, is checked in native_more.rs). The validator is a JSON Schema 2020-12 one, run on the
+/// response schema of the operation with the document's components, as a client generator would.
+/// Contract: spec/native-protocol.md 4.6 and 4.7.
+#[test]
+fn the_published_openapi_accepts_the_servers_read_answers() {
+    let t = setup("agg-openapi");
+    let doc = oliviadb_server::openapi::document();
+    let mut schema = doc["paths"]["/v1/aggregates/{path}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"].clone();
+    schema["components"] = doc["components"].clone();
+    let v = jsonschema::validator_for(&schema).unwrap();
+    let check = |what: &str, answer: &Value| {
+        let errs: Vec<String> = v.iter_errors(answer).map(|e| e.to_string()).collect();
+        assert!(errs.is_empty(), "{what}: {answer}: {errs:?}");
+    };
+    let listing = agg(&t, "limit=3");
+    assert!(listing["nodes"].is_array());
+    check("listing", &listing);
+    let count = agg(&t, "count=true&limit=50");
+    assert_eq!(count["count"], json!(9));
+    check("count", &count);
+    for op in ["sum:amount", "min:amount", "max:qty", "min:weight", "max:big"] {
+        let a = agg(&t, &format!("aggregate={op}&limit=4"));
+        assert!(a["aggregate"].is_object() && a["next"].is_string(), "{a}");
+        check(op, &a);
+    }
+    check("aggregate of no value", &agg(&t, "aggregate=sum:amount&limit=50&where={\"qty\":-1}"));
+    check("node", &t.ok("GET", "/v1/aggregates/Customer/C1", Value::Null));
+}

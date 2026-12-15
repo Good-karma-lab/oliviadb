@@ -243,9 +243,56 @@ impl App {
     pub(crate) fn audit_txn(&self, entry: Value) {
         if let Some(a) = &self.audit {
             let mut w = a.lock().unwrap();
-            let _ = writeln!(w, "{entry}");
-            let _ = w.flush();
+            self.audit_health.write(&mut **w, &entry);
         }
+    }
+}
+
+/// Whether the audit log can be written: the write errors counted, the last one told on
+/// standard error (at most one line in ten seconds), and under `audit_fail: "closed"` the
+/// refusal of requests while the last write failed.
+#[derive(Default)]
+pub struct AuditHealth {
+    errors: AtomicU64,
+    /// Whether the last write failed (cleared by the next one that succeeds).
+    failing: std::sync::atomic::AtomicBool,
+    closed: std::sync::atomic::AtomicBool,
+    last_log_ms: AtomicU64,
+    last_probe_ms: AtomicU64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+impl AuditHealth {
+    /// Write one line and flush it; a failure is counted and told (rate limited).
+    fn write(&self, w: &mut dyn std::io::Write, line: &dyn std::fmt::Display) -> bool {
+        match writeln!(w, "{line}").and_then(|()| w.flush()) {
+            Ok(()) => {
+                self.failing.store(false, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                let n = self.errors.fetch_add(1, Ordering::Relaxed) + 1;
+                self.failing.store(true, Ordering::Relaxed);
+                let now = now_ms();
+                let last = self.last_log_ms.load(Ordering::Relaxed);
+                if (last == 0 || now.saturating_sub(last) >= 10_000)
+                    && self.last_log_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    let mode =
+                        if self.closed.load(Ordering::Relaxed) { "requests are refused (audit_fail: closed)" } else { "requests go on (audit_fail: open)" };
+                    elog!("oliviadb-server: ERROR: the audit log cannot be written ({e}); {n} entries lost so far; {mode}");
+                }
+                false
+            }
+        }
+    }
+
+    /// The audit entries that could not be written since the start.
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
     }
 }
 
@@ -270,6 +317,8 @@ pub struct App {
     hot: Option<observability::Hot>,
     /// One JSON line per request (identity, route, status, trace).
     audit: Option<Arc<Mutex<Box<dyn std::io::Write + Send>>>>,
+    /// The audit log's write errors (`/v1/admin/stats`, `/metrics`) and `audit_fail`.
+    pub audit_health: Arc<AuditHealth>,
     /// Access profiles enforced on data calls.
     pub access: Option<Arc<AccessProfiles>>,
     /// How often watch streams look for changes.
@@ -376,6 +425,7 @@ impl App {
             observe: Default::default(),
             hot: None,
             audit: None,
+            audit_health: Default::default(),
             access: None,
             watch_interval: std::time::Duration::from_millis(250),
             native: None,
@@ -480,6 +530,39 @@ impl App {
         self
     }
 
+    /// `audit_fail: "closed"`: while the audit log cannot be written, requests are refused
+    /// with 503 (see [`App::audit_gate`]). Open (the default) counts and tells the failure and
+    /// serves on.
+    pub fn with_audit_fail_closed(self, closed: bool) -> App {
+        self.audit_health.closed.store(closed, Ordering::Relaxed);
+        self
+    }
+
+    /// Under `audit_fail: "closed"` and a failing audit log: the refusal (503, retryable).
+    /// While it fails, one request a second writes a probe line to the log, so the server
+    /// serves again as soon as the log can be written. Always Ok without an audit log or in
+    /// open mode.
+    pub fn audit_gate(&self) -> Result<(), Problem> {
+        let h = &self.audit_health;
+        if !h.closed.load(Ordering::Relaxed) || !h.failing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(a) = &self.audit {
+            let now = now_ms();
+            let last = h.last_probe_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 1000 && h.last_probe_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                let mut w = a.lock().unwrap();
+                if h.write(&mut **w, &json!({"ts_ms": now, "protocol": "audit", "method": "PROBE", "path": "audit", "status": 200})) {
+                    return Ok(());
+                }
+            }
+        }
+        let mut p =
+            Problem::new(503, "audit-unavailable", "the audit log cannot be written and this server is set to refuse requests then (audit_fail: closed)");
+        p.retryable = true;
+        Err(p)
+    }
+
     /// Enforce access profiles on data calls.
     pub fn with_profiles(mut self, p: AccessProfiles) -> App {
         self.access = Some(Arc::new(p));
@@ -509,11 +592,11 @@ impl App {
     /// error without one.
     pub fn observer(&self) -> Arc<dyn Fn(&Value) + Send + Sync> {
         let audit = self.audit.clone();
+        let health = self.audit_health.clone();
         Arc::new(move |v: &Value| match &audit {
             Some(a) => {
                 let mut w = a.lock().unwrap();
-                let _ = writeln!(w, "{v}");
-                let _ = w.flush();
+                health.write(&mut **w, v);
             }
             None => crate::elog!("{v}"),
         })
@@ -1016,6 +1099,15 @@ fn handle_other(
                     {
                         let c: serde_json::Map<String, Value> = oliviadb_core::srvcount::snapshot().into_iter().map(|(k, n)| (k, json!(n))).collect();
                         o.insert("dli_server".into(), Value::Object(c));
+                        o.insert(
+                            "audit".into(),
+                            json!({
+                                "configured": app.audit.is_some(),
+                                "write_errors": app.audit_health.errors(),
+                                "failing": app.audit_health.failing.load(Ordering::Relaxed),
+                                "fail_closed": app.audit_health.closed.load(Ordering::Relaxed),
+                            }),
+                        );
                     }
                     if name == "check"
                         && let Some(n) = &app.native
@@ -1099,8 +1191,7 @@ pub(crate) fn audit_line(app: &App, protocol: &str, caller: Option<&Caller>, met
             }
         }
         let mut w = a.lock().unwrap();
-        let _ = writeln!(w, "{line}");
-        let _ = w.flush();
+        app.audit_health.write(&mut **w, &line);
     }
 }
 
@@ -1128,8 +1219,6 @@ fn mcp_audit_extra_value(parsed: Option<&Value>) -> Value {
         None => json!({"mcp": []}),
     }
 }
-
-use std::io::Write as _;
 
 fn metrics_text(app: &App) -> String {
     use observability::Metric;
@@ -1177,6 +1266,10 @@ fn key_metrics(app: &App, t: &mut String) {
     let _ = writeln!(t, "# TYPE oliviadb_api_key_reloads_total counter");
     let _ = writeln!(t, "oliviadb_api_key_reloads_total{{result=\"ok\"}} {}", app.key_reloads.load(Relaxed));
     let _ = writeln!(t, "oliviadb_api_key_reloads_total{{result=\"refused\"}} {}", app.key_reload_failures.load(Relaxed));
+    if app.audit.is_some() {
+        let _ = writeln!(t, "# TYPE oliviadb_audit_write_errors_total counter");
+        let _ = writeln!(t, "oliviadb_audit_write_errors_total {}", app.audit_health.errors());
+    }
     if let Some(r) = app.auth.jwt.as_ref().and_then(|j| j.jwks_remote.as_ref()) {
         let s = r.status();
         let _ = writeln!(t, "# TYPE oliviadb_jwks_fetches_total counter");
@@ -1411,6 +1504,13 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
             return json_response(401, &p.json(), &challenges(app));
         }
     };
+    // audit_fail: "closed": no request is served while the audit log cannot be written (the
+    // operator's views of the server stay readable).
+    if !(method == "GET" && (path == "/metrics" || path == "/v1/admin/stats"))
+        && let Err(p) = app.audit_gate()
+    {
+        return problem(&p);
+    }
     // Requests per caller: an API key's id when it has one, else the identity.
     let who = match &caller.key_id {
         Some(k) => format!("key\0{k}"),

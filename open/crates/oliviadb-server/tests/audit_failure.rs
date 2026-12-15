@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An audit sink that fails: the failures are counted (`/v1/admin/stats`, `/metrics`), and under
+//! `audit_fail: "closed"` requests are refused (503) until the sink can be written again.
+
+use oliviadb_mcp::{Core, Identity, Profile};
+use oliviadb_memory::{Config, Memory};
+use oliviadb_server::auth::{ApiKey, AuthConfig, sha256};
+use oliviadb_server::{App, MemoryOnly};
+use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const TOKEN: &str = "fixture-not-a-secret";
+
+/// A sink that fails while `broken` is set (a full disk, a closed pipe), else keeps the lines.
+#[derive(Clone)]
+struct Sink {
+    broken: Arc<AtomicBool>,
+    lines: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+impl std::io::Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("No space left on device (injected)"));
+        }
+        self.lines.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.broken.load(Ordering::SeqCst) { Err(std::io::Error::other("injected")) } else { Ok(()) }
+    }
+}
+
+fn app(dir: &std::path::Path, sink: Sink, closed: bool) -> Arc<App> {
+    let mem = Arc::new(Memory::open(Config::new(dir, oliviadb_testkit::key("audit failure fixture"))).unwrap());
+    let identity =
+        Identity { tenant: "fixture".into(), principal: "fixture".into(), teams: vec![], profiles: vec![Profile::Read, Profile::Memory, Profile::Admin] };
+    let key = ApiKey { id: None, expires_ms: None, sha256: sha256(TOKEN.as_bytes()), identity, attrs: Default::default() };
+    let auth = AuthConfig { jwt: None, api_keys: vec![key] };
+    Arc::new(App::new(Core::new(mem), auth, Arc::new(MemoryOnly)).with_audit(Box::new(sink)).with_audit_fail_closed(closed))
+}
+
+/// A fresh directory, removed at the end.
+struct Dir(std::path::PathBuf);
+impl Dir {
+    fn new() -> Dir {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!("olv-audit-fail-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir(&d).unwrap();
+        Dir(d)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn get(at: std::net::SocketAddr, path: &str) -> (u16, String) {
+    let mut conn = tokio::net::TcpStream::connect(at).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\nauthorization: Token {TOKEN}\r\n\r\n");
+    conn.write_all(request.as_bytes()).await.unwrap();
+    let mut data = String::new();
+    conn.read_to_string(&mut data).await.unwrap();
+    let (head, body) = data.split_once("\r\n\r\n").unwrap();
+    (head.split_whitespace().nth(1).unwrap().parse().unwrap(), body.to_string())
+}
+
+async fn serve(app: &Arc<App>) -> std::net::SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve(app.clone(), l, None));
+    at
+}
+
+#[tokio::test]
+async fn open_mode_counts_the_failures_and_serves_on() {
+    let dir = Dir::new();
+    let sink = Sink { broken: Arc::new(AtomicBool::new(true)), lines: Default::default() };
+    let app = app(&dir.0, sink.clone(), false);
+    let at = serve(&app).await;
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200, "open mode serves with a broken audit log");
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    assert!(app.audit_health.errors() >= 2);
+    let (st, body) = get(at, "/v1/admin/stats").await;
+    assert_eq!(st, 200);
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    assert!(stats["audit"]["write_errors"].as_u64().unwrap() >= 2, "{stats}");
+    assert_eq!(stats["audit"]["failing"], true);
+    assert_eq!(stats["audit"]["fail_closed"], false);
+    let (_, metrics) = get(at, "/metrics").await;
+    assert!(metrics.contains("oliviadb_audit_write_errors_total"), "{metrics}");
+}
+
+#[tokio::test]
+async fn closed_mode_refuses_while_the_log_cannot_be_written_and_recovers() {
+    let dir = Dir::new();
+    let sink = Sink { broken: Arc::new(AtomicBool::new(false)), lines: Default::default() };
+    let app = app(&dir.0, sink.clone(), true);
+    let at = serve(&app).await;
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    sink.broken.store(true, Ordering::SeqCst);
+    // The request that meets the broken log is itself served (its line is lost and counted) ...
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    // ... the next ones are refused, 503 and retryable; the operator's views stay readable.
+    let (st, body) = get(at, "/v1/admin/check").await;
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("audit-unavailable"), "{body}");
+    let (st, body) = get(at, "/v1/admin/stats").await;
+    assert_eq!(st, 200);
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stats["audit"]["fail_closed"], true);
+    assert_eq!(stats["audit"]["failing"], true);
+    // The log is writable again: a probe line within a second lets requests through.
+    sink.broken.store(false, Ordering::SeqCst);
+    let mut ok = false;
+    for _ in 0..30 {
+        if get(at, "/v1/admin/check").await.0 == 200 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the server did not serve again after the log recovered");
+    assert!(String::from_utf8(sink.lines.lock().unwrap().clone()).unwrap().contains("\"PROBE\""));
+}

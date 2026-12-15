@@ -12,7 +12,7 @@ repository.workspace = true
 test-iterator-work = []
 
 [dependencies]
-oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0" }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.1" }
 
 [[bench]]
 name = "lsm_memory"

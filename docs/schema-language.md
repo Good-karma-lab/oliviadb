@@ -414,6 +414,8 @@ case only.
 
 ## Indexes
 
+Every kind of index, with when to use each, is on the [Indexes](indexes.md) page.
+
 <!-- test: schema-language/10-indexes.olv -->
 ```text
 schema shop version 1

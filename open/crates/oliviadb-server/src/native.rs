@@ -20,8 +20,9 @@
 //!   ([`oliviadb_schema::codec`]) and adds the defaults of fields a newer layout has.
 //! * An aggregate with `subject` seals every node's data under a key of its data subject
 //!   (the root key), held in the key store as agent memory's subject keys are; erasing
-//!   the subject destroys the key, so every copy of the data (history, logs, backups)
-//!   becomes unreadable.
+//!   the subject destroys the key, so the data in the store (history, logs) and in backups
+//!   made after the erasure can no longer be decrypted; a backup of the keys taken earlier
+//!   still holds the key until it is destroyed.
 //! * Writes are optimistic transactions ([`oliviadb_core::otx`]) ([`write`]).
 //! * The change stream (`GET /v1/changes?path=<aggregate path>`) reads the tree's change
 //!   journal and decodes each version by its writer's layout.

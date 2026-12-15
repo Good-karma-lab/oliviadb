@@ -343,8 +343,9 @@ JSON line. Reference: [The schema language](schema-language.md#profiles).
   asks what held then; `known_at` asks what memory knew then, as it knew it. A new value
   **supersedes** the old one, which is kept.
 * **Erasure of a person**: everything memory writes about a person is encrypted under that
-  person's key. Erasing destroys the key first, so every copy (log, tables, backups) becomes
-  unreadable, then deletes the records and index entries; `purge` compacts storage. Because it
+  person's key. Erasing destroys the key first, so every copy in the log and the tables, and in backups made after
+  the erasure, becomes unreadable (backups of the keys taken earlier still hold the key: expire them on
+  your retention schedule), then deletes the records and index entries; `purge` compacts storage. Because it
   cannot be undone, the first request answers `202` with a link; another administrator confirms
   it at `/v1/admin/confirmations/<nonce>`, and the requester repeats the request.
 * **State**: namespaced JSON documents with versions, optional TTL, compare-and-set,

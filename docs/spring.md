@@ -601,7 +601,7 @@ Reference, Service Connections](https://docs.spring.io/spring-boot/reference/tes
 class ShopTest {
     @Container
     @ServiceConnection
-    static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.0")
+    static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.1")
             .withSchema(Path.of("src/main/resources/shop.olv"))
             .withKey("app", Map.of());
 }

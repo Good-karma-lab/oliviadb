@@ -873,14 +873,14 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-observe",
 ]
 
 [[package]]
 name = "oliviadb-dli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-core",
  "oliviadb-observe",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-dli-serve"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "oliviadb-core",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-dli-view"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-core",
  "oliviadb-dli",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-fuzzing"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-core",
  "oliviadb-dli",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-mcp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-memory",
  "oliviadb-observe",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-memory"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-observe"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -969,14 +969,14 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-schema"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "oliviadb-core",
 ]
 
 [[package]]
 name = "oliviadb-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-sql"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "hmac",
  "oliviadb-core",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-testkit"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "sha2",
 ]

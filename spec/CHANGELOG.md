@@ -6,6 +6,16 @@ documents themselves; `COMPATIBILITY.md` maps them to releases.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Fixed
+
+- OpenAPI: the "erase a data subject" summary no longer says that every copy becomes unreadable: the key is destroyed, so the store and later backups cannot be decrypted, while an earlier backup of the keys still holds it. Refs OliviaDB/oliviadb#227
+- OpenAPI: the 200 answer of `GET /v1/aggregates/{path}` accepts the `count` and `aggregate` answers
+  (`{count, scanned, next, version[, aggregate]}`), and `NativeNode` has the `next` map of a cut tree. Refs OliviaDB/oliviadb#230.
+- `native-protocol.md`: a tree read is cut at 1000 nodes below the requested node (the node itself is not
+  counted), not 1000 nodes in all. Refs OliviaDB/oliviadb#231.
+
 ## [0.5.0] - 2026-12-14
 
 ### Breaking

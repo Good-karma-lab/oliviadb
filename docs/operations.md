@@ -169,7 +169,7 @@ tree memory/durable: 0 tables, 0 blocks, 25 entries, last version 11772914822656
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.0, format 2
+format: written by 0.5.1, format 2
 result: clean
 ```
 
@@ -942,6 +942,18 @@ request: the time (`ts_ms`), `protocol`, `tenant`, `principal`, `user` (from a J
 caller authenticated), `key` (the API key's `id`, when it has one), `method`, `path`, `status` and the caller's `traceparent`. Refused
 requests are logged too, with `null` identity when the credential did not authenticate:
 
+**When the log cannot be written.** A line that fails to write or flush (a full disk, a file that
+is gone, a closed pipe) is counted, never dropped silently: `audit.write_errors` and
+`audit.failing` in `GET /v1/admin/stats`, `oliviadb_audit_write_errors_total` in `/metrics`, and one
+`ERROR: the audit log cannot be written` line on standard error (at most one in ten seconds).
+`"audit_fail"` in the configuration says what the server does meanwhile: `"open"` (the default)
+serves on, so a full audit disk does not take the service down, and you alert on the counter;
+`"closed"` refuses every request (HTTP 503 `audit-unavailable`, retryable; an error frame on the native protocol) from the
+moment a write failed until the log can be written again, for deployments where an unaudited request is worse than none.
+`/metrics` and `GET /v1/admin/stats` stay readable. While closed, one request a second
+writes a probe line (`"protocol": "audit"`, `"method": "PROBE"`) to see whether the log works again. The request
+whose line failed was already served, and its line is lost. `"audit_fail": "closed"` needs `audit_log`.
+
 | `protocol` | What a line is |
 |---|---|
 | `http` | an HTTP request: `method` and `path` as sent |
@@ -1256,8 +1268,10 @@ filled with the layout's blank) or takes `data`, and loads the database like an 
 keys rebuilt from the data, secondary indexes and logical-relationship entries rebuilt,
 every segment recording its layout and variant.
 
-`oliviadb load` streams the extract in chunks (`--chunk N`, default 50,000 segments) so memory
-stays bounded. For databases without secondary indexes or logical relationships, it defaults
+`oliviadb load` streams the text extract in chunks (`--chunk N`, default 50,000 segments) so memory
+stays bounded. `--chunk` belongs to the text format: the readers of the other formats (`--format
+hd|hisam|shisam|dedb`, below) take the whole input file into memory, so `--chunk` with them is refused
+with an error, and the memory they need is the file's size and a few copies of it. For databases without secondary indexes or logical relationships, the text load defaults
 to `--sorted`, writing key-ordered tables straight into the bottom level in one manifest edit
 (refusing out-of-order input and leaving the database unchanged); pass `--unsorted` for
 ordinary batched commits. When WAL retention for point-in-time recovery (`oliviadb pitr begin`)

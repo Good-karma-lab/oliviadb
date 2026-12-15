@@ -2023,7 +2023,8 @@ impl Memory {
     }
 
     /// Erase a data subject (GDPR art. 17): find everything about it, destroy its key
-    /// (every sealed copy in logs, tables and backups becomes unreadable), delete its
+    /// (sealed copies in the store and in later backups can no longer be decrypted; a key backup
+    /// taken earlier still holds the key), delete its
     /// claims, aliases and mention entries, report what else needs review. Under legal
     /// hold the subject is restricted instead (hidden from agents) until the hold ends.
     pub fn erase_subject(&self, tenant: &str, entity: &str) -> Result<EraseReport> {
@@ -2054,7 +2055,7 @@ impl Memory {
         }
         // 1. Everything about the subject: mention index, claims, aliases.
         let nodes: Vec<u64> = idx.mentions.get(&(tenant.to_string(), eid.clone())).into_iter().flatten().copied().collect();
-        // 2. Destroy the key first: from here every sealed copy is unreadable.
+        // 2. Destroy the key first: from here sealed copies in the store cannot be decrypted.
         rep.key_destroyed = self.keys.destroy(&Self::subject_kek(tenant, &eid))?;
         // 3. Delete the subject's records and derived entries.
         let mut td = Txn::latest();

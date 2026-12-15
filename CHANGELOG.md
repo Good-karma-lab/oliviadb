@@ -7,6 +7,36 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Added
+
+- Docs: an Indexes page that shows every index kind with an example, its cost, the grant it needs and how a client uses it.
+
+### Fixed
+
+- Docs, code comments and the OpenAPI summary: erasing a data subject destroys its key, so the store and backups made after the erasure can no longer be decrypted; an earlier backup of the keys still holds the key until it is destroyed. Refs OliviaDB/oliviadb#227
+- The published OpenAPI response of `GET /v1/aggregates/{path}` accepts the `count` and `aggregate` answers, and
+  `NativeNode` has the `next` map of a cut tree; a test validates the server's real answers against it. Refs OliviaDB/oliviadb#230.
+- Docs: a tree read is cut at 1000 nodes below the requested node (the node itself is not counted). Refs OliviaDB/oliviadb#231.
+- Audit log write and flush errors are no longer discarded. They are counted
+  (`audit.write_errors` and `audit.failing` in `GET /v1/admin/stats`,
+  `oliviadb_audit_write_errors_total` in `/metrics`) and told on standard error (at most one line in ten
+  seconds). New configuration `"audit_fail": "open" | "closed"` (default `open`: serve on); `closed` refuses
+  requests (HTTP 503 `audit-unavailable`, an error frame on the native protocol) while the audit log cannot be
+  written and serves again once a probe line can be written. Refs OliviaDB/oliviadb#226.
+- Documentation: erasing a person makes their data in the store and in backups made after the erasure
+  unreadable; a backup of the keys taken earlier still holds the key, so expire such backups on your
+  retention schedule. `agent-memory.md`, `agent-memory-internals.md`, `features.md`, `network-api.md` and
+  `guide-bank.md` said every copy, backups included. Refs OliviaDB/oliviadb#227.
+- `oliviadb load --format hd|hisam|shisam|dedb --chunk N` accepted `--chunk` and ignored it; those readers take
+  the whole input file, so the combination is now refused with an error, and the operations guide says so. Refs OliviaDB/oliviadb#234.
+- `System::replace_records` and `System::check_records` (oliviadb-dli): replacing the contents of a database is one
+  commit batch after the whole input was checked, so a reload that is invalid or fails midway, or a power loss
+  during it, leaves the old contents; the old segments' secondary index and logical relationship entries go with
+  them. HSAM and SHSAM working copies are rebuilt this way. The batch holds old keys and new segments in memory at
+  once.
+
 ## [0.5.0] - 2026-12-14
 
 ### Breaking

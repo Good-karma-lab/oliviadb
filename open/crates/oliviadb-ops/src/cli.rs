@@ -651,6 +651,7 @@ fn extract(a: &Args, out: &mut dyn Write) -> Result<i32, String> {
 }
 
 fn load(a: &Args, out: &mut dyn Write, ingest: &oliviadb_dli::ingest::Ingest) -> Result<i32, String> {
+    check_chunk(a)?;
     let mut sys = open_system(&need(&a.store, "--store")?, &a.maps, &a.libs)?;
     let rt = if a.ascii { Runtime::ASCII_BE } else { Runtime::EBCDIC };
     match a.format.as_deref() {
@@ -678,6 +679,20 @@ fn load(a: &Args, out: &mut dyn Write, ingest: &oliviadb_dli::ingest::Ingest) ->
         stats.peak_bytes
     );
     Ok(0)
+}
+
+/// `--chunk` bounds the memory of the text format's reader. The readers of source system
+/// formats (`--format F`) take the whole file as one buffer (`LoadInput::data`), so they cannot
+/// honour it: refuse it rather than accept it and hold the whole file (docs/operations.md,
+/// "Loading").
+fn check_chunk(a: &Args) -> Result<(), String> {
+    match (a.format.as_deref(), a.chunk) {
+        (Some(f), Some(_)) if f != "text" => Err(format!(
+            "--chunk applies to --format text only: --format {f} reads the whole input file into memory (and takes no --chunk); \
+             split the input, or load a database that fits in memory"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// `oliviadb load --format F`: a source system's unload or data set, read by the build's reader
@@ -813,4 +828,31 @@ fn demo(a: &Args, out: &mut dyn Write) -> Result<i32, String> {
     let _ =
         writeln!(out, "demo bank in {}: {} customers, {units} units of work, {changes} segment changes (seed {})", dir.display(), spec.customers, spec.seed);
     Ok(0)
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Args {
+        parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn chunk_is_refused_with_the_whole_file_formats_and_kept_for_text() {
+        for f in ["dedb", "hisam", "shisam", "hd"] {
+            let e = check_chunk(&args(&["--format", f, "--chunk", "10"])).unwrap_err();
+            assert!(e.contains("--chunk applies to --format text only") && e.contains(f), "{e}");
+        }
+        assert!(check_chunk(&args(&["--format", "text", "--chunk", "10"])).is_ok());
+        assert!(check_chunk(&args(&["--chunk", "10"])).is_ok());
+        assert!(check_chunk(&args(&["--format", "dedb"])).is_ok());
+    }
+
+    #[test]
+    fn load_refuses_chunk_before_it_opens_anything() {
+        let a = args(&["--store", "/nonexistent-store", "--format", "dedb", "--chunk", "10", "--dbd", "X", "--in", "/nonexistent"]);
+        let e = load(&a, &mut Vec::new(), &oliviadb_dli::ingest::Ingest::default()).unwrap_err();
+        assert!(e.starts_with("--chunk applies to --format text only"), "{e}");
+    }
 }

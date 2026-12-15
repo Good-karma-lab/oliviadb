@@ -4,7 +4,8 @@ Use a vector index to find passages, product descriptions or other text stored i
 aggregate. For example, with a semantic model a search for “ice safety” can find a passage
 about checking the thickness of a frozen lake, even if it uses different words. This is
 for aggregate records, not [agent memory recall](agent-memory.md). Ordinary aggregate
-text search still uses BM25 and needs no vector index.
+text search still uses BM25 and needs no vector index. The other kinds of index are on the
+[Indexes](indexes.md) page.
 
 A vector index keeps one vector per declared text field per record. The server builds it in
 the background. Large eligible sets use approximate nearest-neighbor search (HNSW) by

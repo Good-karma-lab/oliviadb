@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `System::replace_records`: replacing the contents of a database is all or nothing.
+//! Input that is invalid, a failure in the middle of the load and a power loss at any
+//! point of the write leave the old contents byte for byte; a good reload replaces them,
+//! the secondary index entries of the old segments included.
+
+use oliviadb_core::Options;
+use oliviadb_core::sim::SimVfs;
+use oliviadb_core::vfs::Vfs;
+use oliviadb_dli::System;
+use oliviadb_dli::pcb::Runtime;
+use std::sync::Arc;
+
+const RT: Runtime = Runtime::ASCII_BE;
+
+const DBD: &str = "         DBD   NAME=BANKDB,ACCESS=(HIDAM,VSAM)
+         SEGM  NAME=CUST,PARENT=0,BYTES=16
+         FIELD NAME=(CNO,SEQ,U),BYTES=8,START=1,TYPE=C
+         SEGM  NAME=NOTE,PARENT=CUST,BYTES=12
+         FIELD NAME=NTEXT,BYTES=12,START=1,TYPE=C
+         DBDGEN
+         FINISH
+         END
+";
+
+fn open(vfs: &Arc<SimVfs>) -> System {
+    let v: Arc<dyn Vfs> = vfs.clone();
+    let mut sys = System::open(v, "rp", Options::tiny()).unwrap();
+    sys.define_dbd(DBD).unwrap();
+    sys
+}
+
+fn cust(i: u32) -> Vec<u8> {
+    format!("{:08}{:08}", i, i * 7).into_bytes()
+}
+
+fn note(i: u32) -> Vec<u8> {
+    format!("note {i:07}").into_bytes()
+}
+
+/// `n` customers (segment 0) with one note each (segment 1), starting at key `from`.
+fn recs(from: u32, n: u32) -> Vec<(usize, Vec<u8>)> {
+    (from..from + n).flat_map(|i| [(0, cust(i)), (1, note(i))]).collect()
+}
+
+fn contents(sys: &mut System) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let st = sys.store("BANKDB").unwrap();
+    let pre = st.prefix().to_vec();
+    let mut it = sys.db_at(st.db_ix).iter(u64::MAX);
+    it.seek(&pre).unwrap();
+    let mut out = vec![];
+    while it.valid() && it.key().starts_with(&pre) {
+        out.push((it.key().to_vec(), it.value().to_vec()));
+        it.next().unwrap();
+    }
+    out
+}
+
+fn replace(sys: &mut System, r: Vec<(usize, Vec<u8>)>) -> Result<u64, String> {
+    let st = sys.store("BANKDB").unwrap();
+    sys.replace_records(&st, r, RT, &[], |_, _| Ok(())).map(|x| x.0).map_err(|e| e.to_string())
+}
+
+fn loaded(vfs: &Arc<SimVfs>) -> System {
+    let mut sys = open(vfs);
+    assert_eq!(replace(&mut sys, recs(1, 20)).unwrap(), 40);
+    sys
+}
+
+#[test]
+fn a_good_reload_replaces_the_contents() {
+    let vfs = SimVfs::new(1);
+    let mut sys = loaded(&vfs);
+    let old = contents(&mut sys);
+    assert_eq!(replace(&mut sys, recs(100, 5)).unwrap(), 10);
+    let new = contents(&mut sys);
+    assert_eq!(new.len(), 10);
+    assert!(new.iter().all(|n| !old.iter().any(|o| o.0 == n.0)));
+}
+
+#[test]
+fn input_out_of_hierarchic_sequence_leaves_the_old_contents() {
+    let vfs = SimVfs::new(2);
+    let mut sys = loaded(&vfs);
+    let old = contents(&mut sys);
+    let e = replace(&mut sys, vec![(1, note(1))]).unwrap_err();
+    assert!(e.contains("out of hierarchic sequence"), "{e}");
+    assert_eq!(contents(&mut sys), old);
+}
+
+#[test]
+fn a_failure_after_many_good_segments_leaves_the_old_contents() {
+    let vfs = SimVfs::new(3);
+    let mut sys = loaded(&vfs);
+    let old = contents(&mut sys);
+    // Good for 30 segments, then a repeated root key.
+    let mut r = recs(200, 15);
+    r.push((0, cust(200)));
+    let e = replace(&mut sys, r).unwrap_err();
+    assert!(e.contains("key appears twice"), "{e}");
+    assert_eq!(contents(&mut sys), old);
+    // The same through the check alone, which writes nothing.
+    let st = sys.store("BANKDB").unwrap();
+    let mut r = recs(200, 15);
+    r.push((0, cust(200)));
+    assert!(sys.check_records(&st, r, RT, &[]).is_err());
+    assert_eq!(sys.check_records(&st, recs(200, 15), RT, &[]).unwrap(), 30);
+    assert_eq!(contents(&mut sys), old);
+}
+
+#[test]
+fn the_finish_step_failing_leaves_the_old_contents() {
+    let vfs = SimVfs::new(4);
+    let mut sys = loaded(&vfs);
+    let old = contents(&mut sys);
+    let st = sys.store("BANKDB").unwrap();
+    let e = sys.replace_records(&st, recs(300, 4), RT, &[], |_, keys| {
+        assert_eq!(keys.len(), 8);
+        Err(oliviadb_dli::system::Error::Invalid("injected".into()))
+    });
+    assert!(e.is_err());
+    assert_eq!(contents(&mut sys), old);
+}
+
+/// Power off after every possible number of file operations of the reload: after the
+/// crash the database is entirely the old one or entirely the new one.
+#[test]
+fn a_power_loss_at_any_point_of_the_reload_leaves_old_or_new() {
+    let mut old_seen = 0;
+    let mut new_seen = 0;
+    for ops in 0..60 {
+        let vfs = SimVfs::new(10 + ops);
+        let (old, new) = {
+            let mut sys = loaded(&vfs);
+            let old = contents(&mut sys);
+            let mut other = open(&SimVfs::new(99));
+            replace(&mut other, recs(100, 5)).unwrap();
+            (old, contents(&mut other))
+        };
+        let mut sys = open(&vfs);
+        vfs.power_off_after(Some(ops));
+        let _ = replace(&mut sys, recs(100, 5));
+        drop(sys);
+        vfs.crash();
+        let mut sys = open(&vfs);
+        let got = contents(&mut sys);
+        if got == old {
+            old_seen += 1;
+        } else if got == new {
+            new_seen += 1;
+        } else {
+            panic!("after a power loss at operation {ops} the database is neither the old nor the new contents ({} entries)", got.len());
+        }
+    }
+    assert!(old_seen > 0 && new_seen > 0, "old {old_seen}, new {new_seen}");
+}

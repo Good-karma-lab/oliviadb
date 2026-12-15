@@ -9,8 +9,9 @@
 //! ```
 //!
 //! Record bodies are sealed with XChaCha20-Poly1305 before they reach the write-ahead
-//! log. Destroying a KEK (deleting its file and syncing the directory) makes every copy
-//! of the records it protects unreadable: in the log, the tables and any backup.
+//! log. Destroying a KEK (deleting its file and syncing the directory) makes the records it protects
+//! undecryptable in the log, the tables and backups made after it. A backup of the keys
+//! taken earlier still holds the key until that backup is destroyed.
 //! A record about several subjects whose text cannot be split is sealed with its DEK
 //! split into XOR shares, one per subject KEK (and the thread KEK): destroying any of
 //! them destroys the record.

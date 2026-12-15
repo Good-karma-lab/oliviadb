@@ -23,7 +23,8 @@ the `memory` profile writes, a key with the `read` profile recalls.
   time, even though the fact was corrected since.
 * **Erasing one person.** Ann asks to be forgotten (GDPR article 17). One erasure, confirmed by
   a second administrator, makes everything about her unreadable: facts, episodes, index
-  entries, and the copies in logs and backups.
+  entries, and the copies in logs and in backups made after the erasure (backups of the keys taken
+  earlier still hold her key until you expire them).
 * **Agents limited by profiles.** A summarising agent may only read; a support agent may read
   and write; only administrators export or erase. Each API key or OAuth token carries its
   profiles.
@@ -109,8 +110,9 @@ link before it runs.</figcaption>
 </figure>
 
 Everything memory writes about a person is encrypted under that person's own key. Erasing the
-person destroys the key first, so every copy (in the log, in tables, in backups) becomes
-unreadable at once; then the records and their index entries are deleted, and with `purge` the
+person destroys the key first, so every copy in the log and in tables, and in backups made after
+the erasure, becomes unreadable at once (a backup of the keys taken earlier still holds the key:
+expire such backups on your retention schedule); then the records and their index entries are deleted, and with `purge` the
 storage is compacted so no live file still holds them. Because this cannot be undone, the first
 request only answers `202` with a confirmation link on the server (`public_url`
 `/v1/admin/confirmations/<nonce>`, valid 15 minutes). Another principal of the same tenant with
@@ -921,7 +923,7 @@ everyone of the tenant: to keep a record out of it, write it `private` or `team:
 | **Framework adapters** | an agent framework you already use keeps its memory and history in OliviaDB | the table below |
 | **The plain API** | any language, scripts, your own agent loop | HTTP routes below; the Python, TypeScript, Java and Rust clients ([Client libraries](sdks.md)) |
 
-| Framework | Package | What it stores in OliviaDB | Install (0.5.0) |
+| Framework | Package | What it stores in OliviaDB | Install (0.5.1) |
 |---|---|---|---|
 | LangGraph | `oliviadb-langgraph` (Python) | a checkpointer (`OliviaDBSaver`) and a store (`OliviaDBStore`: long-term memories with TTL, filters, ranked search) | PyPI |
 | LlamaIndex | `oliviadb-llamaindex` (Python) | a chat store (`OliviaDBChatStore`) and a memory block (`OliviaDBMemoryBlock`: flushed messages remembered, recalled for the latest one) | PyPI |

@@ -13,9 +13,9 @@ repository.workspace = true
 conformance-mutation = []
 
 [dependencies]
-oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.0" }
-oliviadb-core = { path = "../oliviadb-core", version = "=0.5.0" }
-oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.0" }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.1" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.1" }
+oliviadb-schema = { path = "../oliviadb-schema", version = "=0.5.1" }
 parking_lot = "0.13"
 
 [dev-dependencies]

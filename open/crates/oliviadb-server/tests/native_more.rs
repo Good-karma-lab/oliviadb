@@ -417,6 +417,16 @@ fn a_tree_read_with_at_most_each_children_per_listing() {
     let (_, plain) = q("/v1/aggregates/Doc/D1/Line?limit=2");
     assert_eq!(two["next"], json!({"Doc/D1/Acct": "b2", "Doc/D1/Line": plain["next"]}), "{two}");
     assert!(all.get("next").is_none(), "{all}");
+    // The published OpenAPI document accepts these answers, the `next` map of a cut tree among
+    // them (JSON Schema 2020-12 validator on the response schema of GET /v1/aggregates/{path}).
+    let doc = oliviadb_server::openapi::document();
+    let mut schema = doc["paths"]["/v1/aggregates/{path}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"].clone();
+    schema["components"] = doc["components"].clone();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for (what, answer) in [("tree", &all), ("tree cut by each", &two)] {
+        let errs: Vec<String> = validator.iter_errors(answer).map(|e| e.to_string()).collect();
+        assert!(errs.is_empty(), "{what}: {errs:?}");
+    }
     let (_, three) = q("/v1/aggregates/Doc/D1?tree=true&each=3");
     assert_eq!(three["next"], json!({"Doc/D1/Line": q("/v1/aggregates/Doc/D1/Line?limit=3").1["next"]}), "Acct has exactly 3: {three}");
     let (_, four) = q("/v1/aggregates/Doc/D1?tree=true&each=4");
@@ -432,7 +442,7 @@ fn a_tree_read_with_at_most_each_children_per_listing() {
 #[test]
 fn a_tree_over_the_node_limit_is_cut_with_a_continuation_not_refused() {
     // Issue 15: a tree of more than 1000 nodes (docs/network-api.md, "Reads") used to answer
-    // 422. It is cut: 1000 nodes, and every listing the limit stopped is named in `next` with
+    // 422. It is cut: 1000 nodes below the root (the root is not counted), and every listing the limit stopped is named in `next` with
     // the position to go on from (an empty text when the listing was not started), so a
     // client that lists each cut listing from there reaches every node once. The count
     // expected is the number inserted below.

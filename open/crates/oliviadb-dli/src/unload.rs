@@ -71,6 +71,8 @@ pub struct Loader {
     n: u64,
     keys: bool,
     out_keys: Vec<Vec<u8>>,
+    /// No commit before [`System::finish_load`]: everything buffered is one batch.
+    atomic: bool,
     /// Segments loaded with at least one non-plain ASCII key (`is_plain_ascii_key`),
     /// committed as `knonplain:` catalog markers when a sorted bulk load finishes.
     nonplain: std::collections::BTreeSet<usize>,
@@ -281,6 +283,96 @@ impl System {
         self.load_records_meta(store, recs, None, rt, Some(keys))
     }
 
+    /// Replace the contents of a database with `recs` (segments in hierarchic sequence) as
+    /// one atomic step; returns the number of segments and their full keys in record order.
+    ///
+    /// The whole input is checked first, with the database untouched: the hierarchic
+    /// sequence, parent types, keys (and duplicate keys), index entries. Then the old
+    /// segments and the secondary index and logical relationship entries they own, every
+    /// key under each prefix of `clear` (other namespaces the reload owns), and the new
+    /// segments and entries are written as ONE commit batch. `finish` runs on that batch
+    /// after the segments, with their keys, and adds what else belongs to the new
+    /// contents (for example subset pointers). Nothing is written when any step fails
+    /// (the error is returned and the database is as it was), and a crash before the
+    /// commit's log record is durable leaves the old contents, one after leaves the new:
+    /// the batch is applied all or nothing (`Db::commit`). The cost is memory: the batch
+    /// holds the old keys and the new segments at once, where [`System::load_records`]
+    /// commits every [`COMMIT_EVERY`] segments.
+    pub fn replace_records<F>(
+        &mut self,
+        store: &std::sync::Arc<crate::store::Store>,
+        recs: Vec<(usize, Vec<u8>)>,
+        rt: Runtime,
+        clear: &[Vec<u8>],
+        finish: F,
+    ) -> Result<(u64, Vec<Vec<u8>>)>
+    where
+        F: FnOnce(&mut Txn, &[Vec<u8>]) -> Result<()>,
+    {
+        let opts = LoadOptions { sorted: Some(false), ..LoadOptions::default() };
+        let mut ld = self.loader(store, rt, &opts)?;
+        ld.keys = true;
+        ld.atomic = true;
+        self.stage_clear(&mut ld, clear, rt)?;
+        self.load_chunk(&mut ld, recs, None)?;
+        let keys = std::mem::take(&mut ld.out_keys);
+        if let Mode::Txn(txn) = &mut ld.mode {
+            finish(txn, &keys)?;
+        }
+        Ok((self.finish_load(ld)?, keys))
+    }
+
+    /// Check what [`System::replace_records`] would load (hierarchic sequence, parent
+    /// types, keys, index entries) without writing anything.
+    pub fn check_records(&mut self, store: &std::sync::Arc<crate::store::Store>, recs: Vec<(usize, Vec<u8>)>, rt: Runtime, clear: &[Vec<u8>]) -> Result<u64> {
+        let opts = LoadOptions { sorted: Some(false), ..LoadOptions::default() };
+        let mut ld = self.loader(store, rt, &opts)?;
+        ld.atomic = true;
+        self.stage_clear(&mut ld, clear, rt)?;
+        self.load_chunk(&mut ld, recs, None)?;
+        Ok(ld.n)
+    }
+
+    /// Buffer, in the loader's batch, the deletion of everything a replace removes.
+    fn stage_clear(&mut self, ld: &mut Loader, clear: &[Vec<u8>], rt: Runtime) -> Result<()> {
+        let store = ld.store.clone();
+        let dx = store.db_ix;
+        let pre = store.prefix().to_vec();
+        let mut dels: Vec<Vec<u8>> = vec![];
+        let mut idx: Vec<crate::store::IndexWrite> = vec![];
+        {
+            let lpk = |d: &str, g: &str, ck: &[u8]| self.lp_key(d, g, ck);
+            let mut it = self.db_at(dx).iter(u64::MAX);
+            it.seek(&pre)?;
+            while it.valid() && it.key().starts_with(&pre) {
+                // The entries the old segment owns elsewhere go with it.
+                let data = store.data(it.value()).to_vec();
+                idx.extend(store.index_writes(it.key(), Some(&data), None, rt.charset, &lpk).map_err(Error::Invalid)?);
+                dels.push(it.key().to_vec());
+                it.next()?;
+            }
+            for p in clear {
+                it.seek(p)?;
+                while it.valid() && it.key().starts_with(p) {
+                    dels.push(it.key().to_vec());
+                    it.next()?;
+                }
+            }
+        }
+        if let Mode::Txn(txn) = &mut ld.mode {
+            for (k, v) in idx {
+                match v {
+                    Some(v) => txn.put(&k, &v),
+                    None => txn.delete(&k),
+                }
+            }
+            for k in dels {
+                txn.delete(&k);
+            }
+        }
+        Ok(())
+    }
+
     fn load_records_meta(
         &mut self,
         store: &std::sync::Arc<crate::store::Store>,
@@ -337,6 +429,7 @@ impl System {
             n: 0,
             keys: false,
             out_keys: vec![],
+            atomic: false,
             nonplain: std::collections::BTreeSet::new(),
             stats: LoadStats::default(),
         })
@@ -444,6 +537,7 @@ impl System {
             ld.stack.push(full);
             ld.n += 1;
             if let Mode::Txn(txn) = &mut ld.mode
+                && !ld.atomic
                 && ld.n.is_multiple_of(COMMIT_EVERY)
             {
                 txn.commit(self.db_mut(dx))?;
@@ -501,21 +595,9 @@ impl System {
     /// sequence. An empty or absent data set gives an empty database.
     pub(crate) fn load_sequential(&mut self, dbd: &str, ds: &str, rt: Runtime) -> Result<()> {
         let store = self.sequential_store(dbd, ds)?;
-        let pre = store.prefix().to_vec();
-        let dx = store.db_ix;
-        let mut t = Txn::latest();
-        {
-            let mut it = self.db_at(dx).iter(u64::MAX);
-            it.seek(&pre)?;
-            while it.valid() && it.key().starts_with(&pre) {
-                t.delete(it.key());
-                it.next()?;
-            }
-        }
-        t.commit(self.db_mut(dx))?;
         let recs: Vec<(usize, Vec<u8>)> =
             self.dataset(ds)?.into_iter().filter(|r| !r.is_empty() && r[0] > 0).map(|r| (r[0] as usize - 1, r[1..].to_vec())).collect();
-        self.load_records(&store, recs, rt)?;
+        self.replace_records(&store, recs, rt, &[], |_, _| Ok(()))?;
         Ok(())
     }
 

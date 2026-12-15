@@ -65,7 +65,8 @@ and cards, and a payment changes one account of one customer.
   transaction as the debit, then sent, then marked sent: a saga, each step safe to repeat,
   because the other bank is not in the database and no transaction can include it.
 * **Personal data** is marked `pii` and sealed per customer (`subject id`): erasing a customer
-  destroys its key, and every copy of its data becomes unreadable
+  destroys its key, and its data in the store and in backups made after the erasure becomes unreadable
+  (backups of the keys taken earlier still hold the key: expire them on your retention schedule)
   ([data subjects](network-api.md#native-aggregates)).
 
 **Check:** you can answer "where does the balance live, and what makes a retry safe?" (in the

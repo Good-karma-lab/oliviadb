@@ -518,8 +518,8 @@ hit     = str        ; LOOKUP: the path of the indexed node, when it is not this
 
 * **cuts**: the last frame's flags have bit 5 set when a tree read cut a listing, and then
   `cuts` follows the other fields of the last frame (after `tokens`). A listing is cut by
-  `each` (it has more than `each` children) or by the limit of a tree, 1000 nodes in all
- : the tree then stops there, and every listing it did not finish is
+  `each` (it has more than `each` children) or by the limit of a tree, 1000 nodes below the requested node (the node itself is not
+ counted, so 1001 nodes in all): the tree then stops there, and every listing it did not finish is
   cut, in the children it still had to show. Each entry is the canonical path of a cut
   listing (`Customer/C9/Note`) and the `next` that continues it, which is what the HTTP
   answer's `next` member of the tree node maps (the `next` a plain listing gives after the

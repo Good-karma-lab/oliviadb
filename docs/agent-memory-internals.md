@@ -80,7 +80,8 @@ memory at open.
 * **FORGET**: decay (above), retraction (status retracted with reason: kept, never
   recalled; of a claim by its author or an admin, of an episode likewise: `memory_retract`,
   `memory_episode_retract`), subject erasure: the subject's key is destroyed first (every sealed copy in
-  logs, tables and backups becomes unreadable, including episodes shared with others),
+  logs and tables, and in backups made after the erasure, becomes unreadable, including episodes
+  shared with others; a backup of the keys taken earlier still holds the key),
   then its claims, aliases, entity record and episodes are deleted and the derived
   indexes cleaned; claims about others whose only evidence was an erased episode are
   reported for review. Under legal hold erasure becomes restriction (hidden from agents,

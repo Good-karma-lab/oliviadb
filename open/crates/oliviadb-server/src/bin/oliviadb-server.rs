@@ -320,7 +320,9 @@ fn main() {
     app.mcp_origin = oliviadb_server::mcp::origin_from_public_url(&cfg.public_url);
     if let Some(p) = &cfg.audit_log {
         let f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
-        app = app.with_audit(Box::new(f));
+        app = app.with_audit(Box::new(f)).with_audit_fail_closed(cfg.audit_fail_closed);
+    } else if cfg.audit_fail_closed {
+        die("audit_fail: closed needs an audit_log".into());
     }
     if let Some(ap) = access {
         app = app.with_profiles(ap);

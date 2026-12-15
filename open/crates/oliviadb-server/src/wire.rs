@@ -926,7 +926,19 @@ where
             };
             buf.drain(..used);
             partial_since = None;
-            match c.on_frame(f, &|h| app.authenticate(Some(h)).map_err(|e| e.0), &|| peer.map_or(Duration::from_millis(100), |ip| app.backoff.failed(ip))) {
+            let act = c.on_frame(f, &|h| app.authenticate(Some(h)).map_err(|e| e.0), &|| peer.map_or(Duration::from_millis(100), |ip| app.backoff.failed(ip)));
+            // audit_fail: "closed": a request is refused while the audit log cannot be written.
+            let act = match act {
+                Act::Run(s, _) | Act::Dli(s, _, _) => match app.audit_gate() {
+                    Ok(()) => act,
+                    Err(p) => {
+                        done.lock().unwrap().push(s);
+                        Act::Send(frame(op::ERROR, s, &error_body(p.status, &p.json())))
+                    }
+                },
+                a => a,
+            };
+            match act {
                 Act::Send(b) => obx.push(&b),
                 Act::StreamLimit(b) => {
                     app.metrics.native.refused_streams.fetch_add(1, Ordering::Relaxed);

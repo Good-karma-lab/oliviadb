@@ -30,7 +30,7 @@ page, and the HTTP ones use the shelf of [HTTP examples](http-examples.md).
 ## Unbounded children and tree reads
 
 A tree read (`?tree=true`) returns a record with its subtree, at most
-**1000 nodes** in the whole subtree, not per listing; a bigger tree is cut at 1000 and its
+**1000 nodes** below the requested node (the node itself is not counted), not per listing; a bigger tree is cut at 1000 and its
 `next` member names each listing that was stopped, with the position to continue from. Children that grow with time (entries of
 an account, notes of a customer) pass that limit in production although every test passed.
 Design for it:
@@ -192,7 +192,7 @@ listing call itself (`include`) is not built yet.
 | What | Limit |
 |---|---|
 | a listing (`limit`) | 1 to 1000, default 100, and within the grant's `limit`: a request above the grant is refused (403) |
-| a tree read | 1000 nodes in all, a bigger tree is cut and its `next` names the cut listings; `each` 1 to 1000 |
+| a tree read | 1000 nodes below the requested node, a bigger tree is cut and its `next` names the cut listings; `each` 1 to 1000 |
 | a change-stream batch (`limit`) | 1 to 1000, default 100; a value outside is refused (422) |
 | a text search | at most 100 000 nodes of the aggregate; 501 beyond |
 

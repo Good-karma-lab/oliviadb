@@ -11,6 +11,7 @@
 //!                "profiles": ["read", "memory"], "teams": [], "attrs": {},
 //!                "expires": "2026-12-31T00:00:00Z"}],
 //!  "audit_log": "audit.jsonl",
+//!  "audit_fail": "open",
 //!  "schema": "bank.olv", "environment": "production", "cache_mb": 512}
 //! ```
 //!
@@ -185,6 +186,8 @@ pub struct Config {
     pub tls: Option<(PathBuf, PathBuf)>,
     pub auth: AuthConfig,
     pub audit_log: Option<PathBuf>,
+    /// `audit_fail`: `"open"` (default) or `"closed"`: refuse requests while the audit log cannot be written.
+    pub audit_fail_closed: bool,
     /// The schema whose profiles are enforced, and whether this is a staging server.
     pub schema: Option<PathBuf>,
     pub staging: bool,
@@ -658,6 +661,11 @@ impl Config {
             tls,
             auth: AuthConfig { jwt, api_keys },
             audit_log: s("audit_log").map(|p| rel(&p)),
+            audit_fail_closed: match s("audit_fail").as_deref() {
+                None | Some("open") => false,
+                Some("closed") => true,
+                Some(o) => return Err(format!("audit_fail {o:?}: open or closed")),
+            },
             schema: s("schema").map(|p| rel(&p)),
             staging: match s("environment").as_deref() {
                 None | Some("production") => false,

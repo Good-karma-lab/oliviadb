@@ -4,7 +4,8 @@ A DL/I database record is a root and its dependents. OliviaDB keeps every databa
 layout is clustered**: a root, its children, their children and so on are one contiguous range of keys, in hierarchic
 sequence. A **data set group** takes some segment types out of that range and stores them apart, in a group of their own.
 Nothing a program sees changes: the same calls give the same segments, positions, parentage, twin order, locks and
-status codes with groups and without. Only the blocks the engine reads and writes differ.
+status codes with groups and without. Only the blocks the engine reads and writes differ. The other kinds of index are on the
+[Indexes](indexes.md) page.
 
 ## Why there are two layouts
 

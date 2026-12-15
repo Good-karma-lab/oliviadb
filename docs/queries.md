@@ -5,7 +5,8 @@ A typed client can read a node by its key, list a type by a key range, look a re
 exact index key, and search text or vectors. This page covers what goes further: **a range or a
 prefix of an index**, **a filter over a page of a listing**, and **a count**. They keep the rule
 of the rest of OliviaDB: every call has a cheap, bounded plan, and what the caller's profile
-hides is never shown, not even by a count.
+hides is never shown, not even by a count. The kinds of index these calls read are on the
+[Indexes](indexes.md) page.
 
 ## What it is for
 

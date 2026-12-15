@@ -430,7 +430,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   it is read.
 * **Reads.** `GET` a node: `{"path", "type", "key", "fields", "layout", "version"}`;
   `?tree=true` adds its subtree (`children` by type, each listing the profile must grant;
-  1000 nodes in all, a tree over that is cut and its cut listings named in `next`); `&each=N` (1 to 1000) keeps the first N children of every listing in
+  1000 nodes below the requested node (the node itself is not counted), a tree over that is cut and its cut listings named in `next`); `&each=N` (1 to 1000) keeps the first N children of every listing in
   the subtree, in key order (a customer with its accounts and each account's newest 100
   transactions is one request: `?tree=true&each=100`). A listing that `each` cut is not left
   to a guess: the node carries `"next": {"<listing path>": "<next>"}`, one member per cut
@@ -457,7 +457,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   section 6; `open/crates/oliviadb-server/tests/wire.rs`), and the typed clients of the
   other repositories expose it as the listing's page (`Page<Note>` with `next`, continued with
   `after` and the tree's version as `as_of`). A tree over 1000 nodes is cut, not refused: the answer holds
-  1000 nodes, and `next` names every listing the limit stopped, with the position to continue from
+  1000 nodes below the requested node, and `next` names every listing the limit stopped, with the position to continue from
   (an empty text for a listing it stopped before its first child: list it with no `after`; an empty
   `after` is no `after`). A DL/I tree read (`GET /v1/dli/...?tree=true`) is still refused (422) above 1000 segments. `GET` a listing: `{"nodes", "next", "version"}` in key order
   (descending key parts reversed), `limit` (1 to 1000, default 100, within the grant's
@@ -626,8 +626,9 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   principal with the admin profile confirms at `POST /v1/admin/confirmations/{nonce}` (as for
   `memory_erase_subject`), and the same request with `request_state` then deletes the record, its index and reference entries in one
   transaction (no reference stops an erasure; referrers keep a reference to nothing),
-  then destroys the key: every copy of the record's data, in history, logs and backups,
-  is unreadable from then on. Reads as of an earlier version find nothing; the change
+  then destroys the key: every copy of the record's data, in history and logs and in backups made after
+  the erasure, is unreadable from then on (a backup of the keys taken earlier still holds the key:
+  expire such backups on your retention schedule). Reads as of an earlier version find nothing; the change
   stream reports the record's nodes as deleted with `"erased": true` and no fields.
   Index entries hold their parts in clear: the erasure deletes them, their earlier
   versions go with the history window.

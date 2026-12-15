@@ -11,8 +11,9 @@
 //!   version and change-stream positions before it are refused (410).
 //! * Erasure (`POST /v1/admin/aggregates/erase` with `{"aggregate", "subject"}`): the
 //!   record's nodes, index and reference entries are deleted in one transaction (no
-//!   reference stops it), then the subject's key is destroyed, so every copy of the
-//!   record's data in history, logs and backups is unreadable.
+//!   reference stops it), then the subject's key is destroyed, so the record's data in
+//!   history and logs, and in backups made after the erasure, can no longer be decrypted (a
+//!   backup of the keys taken earlier still holds the key until it is destroyed).
 
 use super::index::{applied_key, ix_prefix};
 use super::keys::{Kvs, Snap, Src, Step, internal, inv};
