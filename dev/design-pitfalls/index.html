@@ -1789,6 +1789,8 @@
       
         
       
+        
+      
     
     
     
@@ -1961,6 +1963,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -4548,7 +4578,7 @@ check` and `oliviadb schema plan` and show their warn lines.
 </div>
 <h2 id="unbounded-children-and-tree-reads">Unbounded children and tree reads<a class="headerlink" href="#unbounded-children-and-tree-reads" title="Permanent link">&para;</a></h2>
 <p>A tree read (<code>?tree=true</code>) returns a record with its subtree, at most
-<strong>1000 nodes</strong> in the whole subtree, not per listing; a bigger tree is cut at 1000 and its
+<strong>1000 nodes</strong> below the requested node (the node itself is not counted), not per listing; a bigger tree is cut at 1000 and its
 <code>next</code> member names each listing that was stopped, with the position to continue from. Children that grow with time (entries of
 an account, notes of a customer) pass that limit in production although every test passed.
 Design for it:</p>
@@ -4695,7 +4725,7 @@ getMany / include). Show the request count before and after.
 </tr>
 <tr>
 <td>a tree read</td>
-<td>1000 nodes in all, a bigger tree is cut and its <code>next</code> names the cut listings; <code>each</code> 1 to 1000</td>
+<td>1000 nodes below the requested node, a bigger tree is cut and its <code>next</code> names the cut listings; <code>each</code> 1 to 1000</td>
 </tr>
 <tr>
 <td>a change-stream batch (<code>limit</code>)</td>

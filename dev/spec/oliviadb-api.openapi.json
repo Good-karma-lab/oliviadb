@@ -24,6 +24,13 @@
             "description": "the writer's layout id (sha256:...)",
             "type": "string"
           },
+          "next": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "?tree=true, only when a listing was cut (by each, or by the 1000 nodes below the requested node): the canonical path of every cut listing and the key to pass as after= to continue it (empty text: list it from its start)",
+            "type": "object"
+          },
           "path": {
             "description": "Agg/key/Type/key..., key parts separated by commas, each percent-encoded",
             "type": "string"
@@ -1516,7 +1523,7 @@
             "apiKey": []
           }
         ],
-        "summary": "Native aggregates: erase a data subject (the aggregate's subject = the root key): the record is deleted and its key destroyed, so every copy of its data becomes unreadable. Needs the confirmation of another principal with the admin profile (202, then repeat with request_state)"
+        "summary": "Native aggregates: erase a data subject (the aggregate's subject = the root key): the record is deleted and its key destroyed, so its data in the store and in backups made after the erasure can no longer be decrypted (a backup of the keys taken earlier still holds the key until it is destroyed). Needs the confirmation of another principal with the admin profile (202, then repeat with request_state)"
       }
     },
     "/v1/admin/bulk/export": {
@@ -3730,6 +3737,66 @@
                       },
                       "required": [
                         "nodes"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "description": "count=true or aggregate=OP:FIELD on a listing",
+                      "properties": {
+                        "aggregate": {
+                          "properties": {
+                            "field": {
+                              "type": "string"
+                            },
+                            "op": {
+                              "enum": [
+                                "sum",
+                                "min",
+                                "max"
+                              ],
+                              "type": "string"
+                            },
+                            "value": {
+                              "description": "the aggregate as the field is shown (decimals, dates and big integers as strings); null when no node had a value"
+                            },
+                            "values": {
+                              "description": "how many of the examined nodes have a value of the field",
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "op",
+                            "field",
+                            "value",
+                            "values"
+                          ],
+                          "type": "object"
+                        },
+                        "count": {
+                          "type": "integer"
+                        },
+                        "next": {
+                          "description": "the key to pass as after= for the next page",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "scanned": {
+                          "type": "integer"
+                        },
+                        "version": {
+                          "type": [
+                            "integer",
+                            "string"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "count",
+                        "scanned",
+                        "next",
+                        "version"
                       ],
                       "type": "object"
                     }

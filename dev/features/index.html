@@ -1887,6 +1887,8 @@
       
         
       
+        
+      
     
     
     
@@ -2059,6 +2061,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -5341,8 +5371,9 @@ another region's customer are not there.
   asks what held then; <code>known_at</code> asks what memory knew then, as it knew it. A new value
   <strong>supersedes</strong> the old one, which is kept.</li>
 <li><strong>Erasure of a person</strong>: everything memory writes about a person is encrypted under that
-  person's key. Erasing destroys the key first, so every copy (log, tables, backups) becomes
-  unreadable, then deletes the records and index entries; <code>purge</code> compacts storage. Because it
+  person's key. Erasing destroys the key first, so every copy in the log and the tables, and in backups made after
+  the erasure, becomes unreadable (backups of the keys taken earlier still hold the key: expire them on
+  your retention schedule), then deletes the records and index entries; <code>purge</code> compacts storage. Because it
   cannot be undone, the first request answers <code>202</code> with a link; another administrator confirms
   it at <code>/v1/admin/confirmations/&lt;nonce&gt;</code>, and the requester repeats the request.</li>
 <li><strong>State</strong>: namespaced JSON documents with versions, optional TTL, compare-and-set,

@@ -1635,6 +1635,8 @@
       
         
       
+        
+      
     
     
     
@@ -1807,6 +1809,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -5091,7 +5121,8 @@ the <code>memory</code> profile writes, a key with the <code>read</code> profile
   time, even though the fact was corrected since.</li>
 <li><strong>Erasing one person.</strong> Ann asks to be forgotten (GDPR article 17). One erasure, confirmed by
   a second administrator, makes everything about her unreadable: facts, episodes, index
-  entries, and the copies in logs and backups.</li>
+  entries, and the copies in logs and in backups made after the erasure (backups of the keys taken
+  earlier still hold her key until you expire them).</li>
 <li><strong>Agents limited by profiles.</strong> A summarising agent may only read; a support agent may read
   and write; only administrators export or erase. Each API key or OAuth token carries its
   profiles.</li>
@@ -5284,8 +5315,9 @@ principal wrote itself, never another principal's records (see <a href="../mcp/"
 link before it runs.</figcaption>
 </figure>
 <p>Everything memory writes about a person is encrypted under that person's own key. Erasing the
-person destroys the key first, so every copy (in the log, in tables, in backups) becomes
-unreadable at once; then the records and their index entries are deleted, and with <code>purge</code> the
+person destroys the key first, so every copy in the log and in tables, and in backups made after
+the erasure, becomes unreadable at once (a backup of the keys taken earlier still holds the key:
+expire such backups on your retention schedule); then the records and their index entries are deleted, and with <code>purge</code> the
 storage is compacted so no live file still holds them. Because this cannot be undone, the first
 request only answers <code>202</code> with a confirmation link on the server (<code>public_url</code>
 <code>/v1/admin/confirmations/&lt;nonce&gt;</code>, valid 15 minutes). Another principal of the same tenant with
@@ -6208,7 +6240,7 @@ everyone of the tenant: to keep a record out of it, write it <code>private</code
 <th>Framework</th>
 <th>Package</th>
 <th>What it stores in OliviaDB</th>
-<th>Install (0.5.0)</th>
+<th>Install (0.5.1)</th>
 </tr>
 </thead>
 <tbody>

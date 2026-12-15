@@ -1635,6 +1635,8 @@
       
         
       
+        
+      
     
     
     
@@ -1807,6 +1809,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -4542,7 +4572,8 @@
 aggregate. For example, with a semantic model a search for “ice safety” can find a passage
 about checking the thickness of a frozen lake, even if it uses different words. This is
 for aggregate records, not <a href="../agent-memory/">agent memory recall</a>. Ordinary aggregate
-text search still uses BM25 and needs no vector index.</p>
+text search still uses BM25 and needs no vector index. The other kinds of index are on the
+<a href="../indexes/">Indexes</a> page.</p>
 <p>A vector index keeps one vector per declared text field per record. The server builds it in
 the background. Large eligible sets use approximate nearest-neighbor search (HNSW) by
 default; small or restricted sets use an exact scan. A write does not wait for the model

@@ -1637,6 +1637,8 @@
       
         
       
+        
+      
     
     
     
@@ -1812,6 +1814,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -5331,7 +5361,7 @@ callers' access profiles (<code>spec/schema.md</code> 6). Code: <code>open/crate
   it is read.</li>
 <li><strong>Reads.</strong> <code>GET</code> a node: <code>{"path", "type", "key", "fields", "layout", "version"}</code>;
   <code>?tree=true</code> adds its subtree (<code>children</code> by type, each listing the profile must grant;
-  1000 nodes in all, a tree over that is cut and its cut listings named in <code>next</code>); <code>&amp;each=N</code> (1 to 1000) keeps the first N children of every listing in
+  1000 nodes below the requested node (the node itself is not counted), a tree over that is cut and its cut listings named in <code>next</code>); <code>&amp;each=N</code> (1 to 1000) keeps the first N children of every listing in
   the subtree, in key order (a customer with its accounts and each account's newest 100
   transactions is one request: <code>?tree=true&amp;each=100</code>). A listing that <code>each</code> cut is not left
   to a guess: the node carries <code>"next": {"&lt;listing path&gt;": "&lt;next&gt;"}</code>, one member per cut
@@ -5357,7 +5387,7 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   section 6; <code>open/crates/oliviadb-server/tests/wire.rs</code>), and the typed clients of the
   other repositories expose it as the listing's page (<code>Page&lt;Note&gt;</code> with <code>next</code>, continued with
   <code>after</code> and the tree's version as <code>as_of</code>). A tree over 1000 nodes is cut, not refused: the answer holds
-  1000 nodes, and <code>next</code> names every listing the limit stopped, with the position to continue from
+  1000 nodes below the requested node, and <code>next</code> names every listing the limit stopped, with the position to continue from
   (an empty text for a listing it stopped before its first child: list it with no <code>after</code>; an empty
   <code>after</code> is no <code>after</code>). A DL/I tree read (<code>GET /v1/dli/...?tree=true</code>) is still refused (422) above 1000 segments. <code>GET</code> a listing: <code>{"nodes", "next", "version"}</code> in key order
   (descending key parts reversed), <code>limit</code> (1 to 1000, default 100, within the grant's
@@ -5526,8 +5556,9 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   principal with the admin profile confirms at <code>POST /v1/admin/confirmations/{nonce}</code> (as for
   <code>memory_erase_subject</code>), and the same request with <code>request_state</code> then deletes the record, its index and reference entries in one
   transaction (no reference stops an erasure; referrers keep a reference to nothing),
-  then destroys the key: every copy of the record's data, in history, logs and backups,
-  is unreadable from then on. Reads as of an earlier version find nothing; the change
+  then destroys the key: every copy of the record's data, in history and logs and in backups made after
+  the erasure, is unreadable from then on (a backup of the keys taken earlier still holds the key:
+  expire such backups on your retention schedule). Reads as of an earlier version find nothing; the change
   stream reports the record's nodes as deleted with <code>"erased": true</code> and no fields.
   Index entries hold their parts in clear: the erasure deletes them, their earlier
   versions go with the history window.

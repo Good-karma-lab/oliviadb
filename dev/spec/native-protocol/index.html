@@ -1635,6 +1635,8 @@
       
         
       
+        
+      
     
     
     
@@ -1807,6 +1809,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -5524,8 +5554,8 @@ hit     = str        ; LOOKUP: the path of the indexed node, when it is not this
 <ul>
 <li><strong>cuts</strong>: the last frame's flags have bit 5 set when a tree read cut a listing, and then
   <code>cuts</code> follows the other fields of the last frame (after <code>tokens</code>). A listing is cut by
-  <code>each</code> (it has more than <code>each</code> children) or by the limit of a tree, 1000 nodes in all
- : the tree then stops there, and every listing it did not finish is
+  <code>each</code> (it has more than <code>each</code> children) or by the limit of a tree, 1000 nodes below the requested node (the node itself is not
+ counted, so 1001 nodes in all): the tree then stops there, and every listing it did not finish is
   cut, in the children it still had to show. Each entry is the canonical path of a cut
   listing (<code>Customer/C9/Note</code>) and the <code>next</code> that continues it, which is what the HTTP
   answer's <code>next</code> member of the tree node maps (the <code>next</code> a plain listing gives after the

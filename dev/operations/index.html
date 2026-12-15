@@ -1635,6 +1635,8 @@
       
         
       
+        
+      
     
     
     
@@ -1807,6 +1809,34 @@
     
   
     Queries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Indexes
   
 
     
@@ -5257,7 +5287,7 @@ counts), every key against the master key, and the format mark. Exit 0 clean, 2 
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.0, format 2
+format: written by 0.5.1, format 2
 result: clean
 </code></pre></div>
 <p>It opens each tree as the server would at its start (a directory left by a crash replays its
@@ -6187,6 +6217,17 @@ yet; protect it as you protect the backups, and keep it out of the backups of th
 request: the time (<code>ts_ms</code>), <code>protocol</code>, <code>tenant</code>, <code>principal</code>, <code>user</code> (from a JWT), <code>auth</code> (how the
 caller authenticated), <code>key</code> (the API key's <code>id</code>, when it has one), <code>method</code>, <code>path</code>, <code>status</code> and the caller's <code>traceparent</code>. Refused
 requests are logged too, with <code>null</code> identity when the credential did not authenticate:</p>
+<p><strong>When the log cannot be written.</strong> A line that fails to write or flush (a full disk, a file that
+is gone, a closed pipe) is counted, never dropped silently: <code>audit.write_errors</code> and
+<code>audit.failing</code> in <code>GET /v1/admin/stats</code>, <code>oliviadb_audit_write_errors_total</code> in <code>/metrics</code>, and one
+<code>ERROR: the audit log cannot be written</code> line on standard error (at most one in ten seconds).
+<code>"audit_fail"</code> in the configuration says what the server does meanwhile: <code>"open"</code> (the default)
+serves on, so a full audit disk does not take the service down, and you alert on the counter;
+<code>"closed"</code> refuses every request (HTTP 503 <code>audit-unavailable</code>, retryable; an error frame on the native protocol) from the
+moment a write failed until the log can be written again, for deployments where an unaudited request is worse than none.
+<code>/metrics</code> and <code>GET /v1/admin/stats</code> stay readable. While closed, one request a second
+writes a probe line (<code>"protocol": "audit"</code>, <code>"method": "PROBE"</code>) to see whether the log works again. The request
+whose line failed was already served, and its line is lost. <code>"audit_fail": "closed"</code> needs <code>audit_log</code>.</p>
 <table>
 <thead>
 <tr>
@@ -6578,8 +6619,10 @@ blanks, packed and zoned decimal and binary from the numbers; bytes outside ever
 filled with the layout's blank) or takes <code>data</code>, and loads the database like an unload:
 keys rebuilt from the data, secondary indexes and logical-relationship entries rebuilt,
 every segment recording its layout and variant.</p>
-<p><code>oliviadb load</code> streams the extract in chunks (<code>--chunk N</code>, default 50,000 segments) so memory
-stays bounded. For databases without secondary indexes or logical relationships, it defaults
+<p><code>oliviadb load</code> streams the text extract in chunks (<code>--chunk N</code>, default 50,000 segments) so memory
+stays bounded. <code>--chunk</code> belongs to the text format: the readers of the other formats (<code>--format
+hd|hisam|shisam|dedb</code>, below) take the whole input file into memory, so <code>--chunk</code> with them is refused
+with an error, and the memory they need is the file's size and a few copies of it. For databases without secondary indexes or logical relationships, the text load defaults
 to <code>--sorted</code>, writing key-ordered tables straight into the bottom level in one manifest edit
 (refusing out-of-order input and leaving the database unchanged); pass <code>--unsorted</code> for
 ordinary batched commits. When WAL retention for point-in-time recovery (<code>oliviadb pitr begin</code>)
