@@ -5287,7 +5287,7 @@ counts), every key against the master key, and the format mark. Exit 0 clean, 2 
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.1, format 2
+format: written by 0.5.2, format 2
 result: clean
 </code></pre></div>
 <p>It opens each tree as the server would at its start (a directory left by a crash replays its
@@ -6427,6 +6427,8 @@ oliviadb profile check FILE [--profile NAME]
 oliviadb layouts list|show ID|copybook ID --store DIR [--map DBD=DIR]... --lib DIR... [--online] [--at VERSION] [--json] [--out FILE]
 oliviadb layouts copybook --from FILE|- [--out FILE]
 </code></pre></div>
+<p><code>oliviadb --version</code> (or <code>-V</code>) prints <code>oliviadb X.Y.Z</code> and exits 0; <code>oliviadb-server --version</code>
+(or <code>-V</code>) prints <code>oliviadb-server X.Y.Z</code> the same way.</p>
 <p><code>oliviadb --help</code> (or <code>-h</code>) prints the complete usage with exit code 0; <code>oliviadb COMMAND
 --help</code> (for example <code>oliviadb schema client --help</code>) prints the lines of that command.</p>
 <p><code>--store</code> is a DL/I system's directory, <code>--map</code> a database kept in a store of its own (as
