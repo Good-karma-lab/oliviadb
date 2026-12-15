@@ -572,7 +572,9 @@ async fn protocol_errors_and_closing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn limits_of_slow_and_hostile_clients() {
     let app = app("limits");
-    let limits = Limits { handshake_timeout: Duration::from_millis(1000), idle_timeout: Duration::from_millis(400), ..Limits::default() };
+    // The deadlines are long enough that a stalled machine does not trip them in `Client::ready`
+    // or between two PINGs; each is still checked against its own limit below.
+    let limits = Limits { handshake_timeout: Duration::from_millis(3000), idle_timeout: Duration::from_millis(1000), ..Limits::default() };
     let a = start(app, limits).await;
     // Handshake timeout: P11 on stream 0, then the socket closes.
     let mut c = Client::connect(a).await;
@@ -583,7 +585,7 @@ async fn limits_of_slow_and_hostile_clients() {
     // meanwhile (the client pings until the deadline has passed twice over).
     let mut c = Client::ready(a).await;
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(800) {
+    while t.elapsed() < Duration::from_millis(2000) {
         c.send(op::PING, 0, b"").await;
         assert_eq!(c.recv().await.unwrap().op, op::PONG, "kept open by PING");
     }

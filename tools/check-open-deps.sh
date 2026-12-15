@@ -14,6 +14,12 @@ m = json.load(open(path))
 os.unlink(path)
 open_dir = os.path.join(root, "open") + os.sep
 bad = []
+# crates.io names that belong to the client libraries (OliviaDB/oliviadb-rust): an open crate named so would be
+# published over the client's crate.
+CLIENT_NAMES = {"oliviadb", "oliviadb-dli", "oliviadb-derive"}
+for p in m["packages"]:
+    if p["manifest_path"].startswith(open_dir) and p["name"] in CLIENT_NAMES:
+        bad.append(f"{p['name']} (a crates.io name of the Rust client, oliviadb-rust; the engine crate is oliviadb-engine-dli)")
 for p in m["packages"]:
     if not p["manifest_path"].startswith(open_dir):
         continue

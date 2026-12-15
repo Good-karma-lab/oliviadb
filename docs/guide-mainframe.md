@@ -73,7 +73,7 @@ What you need for the rehearsal:
   `OLIVIADB_HOME` pointing at the unpacked directory and that directory on `PATH`:
 
     ```sh
-    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.1-x86_64-unknown-linux-gnu
+    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.2-x86_64-unknown-linux-gnu
     export PATH=$OLIVIADB_HOME:$PATH
     ```
 

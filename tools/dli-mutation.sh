@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Mutation score of the core DL/I test crates (docs/conformance-mutation.md).
 #
-# Builds the DL/I crates once with `--features oliviadb-dli/conformance-mutation`, verifies
+# Builds the DL/I crates once with `--features oliviadb-engine-dli/conformance-mutation`, verifies
 # that the unmutated baseline passes, then runs each planted fault in
 # tools/dli-mutation-ratchet.txt with OLIVIADB_DLI_MUTATION=<id>. Exits non-zero if the
 # baseline fails or if any previously caught fault (or class) becomes missed.
@@ -28,18 +28,18 @@ python3 -I "$ROOT/tools/mutation_ratchet.py" "$ROOT/open/crates/oliviadb-dli/src
 
 # Build the C shared library first with the opt-in feature so C ABI tests load the mutated
 # library, then compile all core DL/I test binaries in one invocation.
-cargo build --release --locked -p oliviadb-dli-lib -p oliviadb-dli --features oliviadb-dli/conformance-mutation
+cargo build --release --locked -p oliviadb-dli-lib -p oliviadb-engine-dli --features oliviadb-engine-dli/conformance-mutation
 
 MANIFEST_JSON=$(mktemp)
 trap 'rm -f "$MANIFEST_JSON"' EXIT
 cargo test --release --locked \
-  -p oliviadb-dli \
+  -p oliviadb-engine-dli \
   -p oliviadb-dli-ffi \
   -p oliviadb-dli-jni \
   -p oliviadb-dli-lib \
   -p oliviadb-dli-serve \
   -p oliviadb-dli-view \
-  --features oliviadb-dli/conformance-mutation \
+  --features oliviadb-engine-dli/conformance-mutation \
   --no-run --message-format=json > "$MANIFEST_JSON"
 
 python3 - "$ROOT" "$RATCHET" "$MANIFEST_JSON" "$BLESS" <<'PY'
@@ -88,7 +88,7 @@ for line in manifest_path.read_text(encoding="utf-8").splitlines():
     if not exe:
         continue
     pkg_id = msg.get("package_id", "")
-    # Cargo package_id is e.g. "path+file:///.../open/crates/oliviadb-dli#0.4.0"
+    # Cargo package_id is e.g. "path+file:///.../open/crates/oliviadb-dli#oliviadb-engine-dli@0.5.1": pkg is the directory
     path_part = pkg_id.split("#", 1)[0]
     pkg = path_part.rsplit("/", 1)[-1]
     tgt = msg["target"]["name"]

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `oliviadb-server --config FILE`: the network API (agent memory) over HTTPS.
+//! `oliviadb-server --version` (or `-V`): the version, `oliviadb-server X.Y.Z`.
 //! `oliviadb-server --hash-key KEY`: the digest to put in `api_keys[].sha256`.
 //! `oliviadb-server --config FILE --ephemeral`, with `"dir": ":memory:"` in the file: a server for
 //! tests on a temporary store with no syncs, empty at every start (`oliviadb_server::config`).
@@ -230,6 +231,10 @@ fn main() {
     install_signal_handlers();
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("oliviadb-server {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("memory-index") {
         memory_index(&args[2..]);
         return;

@@ -8,12 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.1", features = ["otlp"] }
-oliviadb-dli-view = { path = "../oliviadb-dli-view", version = "=0.5.1" }
-oliviadb-core = { path = "../oliviadb-core", version = "=0.5.1" }
-oliviadb-dli = { path = "../oliviadb-dli", version = "=0.5.1" }
-oliviadb-dli-serve = { path = "../oliviadb-dli-serve", version = "=0.5.1" }
-oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.1" }
+oliviadb-observe = { path = "../oliviadb-observe", version = "=0.5.2", features = ["otlp"] }
+oliviadb-dli-view = { path = "../oliviadb-dli-view", version = "=0.5.2" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.2" }
+oliviadb-engine-dli = { path = "../oliviadb-dli", version = "=0.5.2" }
+oliviadb-dli-serve = { path = "../oliviadb-dli-serve", version = "=0.5.2" }
+oliviadb-memory = { path = "../oliviadb-memory", version = "=0.5.2" }
 serde_json = "1.0.128"
 sha2 = "0.11.1"
 hmac = "0.13.0"

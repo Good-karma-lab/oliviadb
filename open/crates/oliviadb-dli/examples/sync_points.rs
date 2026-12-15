@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sync points per second with N programs in process, each inserting one root and taking a
 //! sync point in a loop, with group commit on or off (`oliviadb_dli::gsync`), on the real
-//! file system: `cargo run --release -p oliviadb-dli --example sync_points -- DIR PROGRAMS
+//! file system: `cargo run --release -p oliviadb-engine-dli --example sync_points -- DIR PROGRAMS
 //! SECONDS on|off`.
 
 use oliviadb_core::Options;

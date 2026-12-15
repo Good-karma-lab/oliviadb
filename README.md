@@ -85,7 +85,7 @@ Mem0-compatible routes.
 | `spec/` | open formats: path keys, storage files, the network API (OpenAPI) | Apache-2.0 |
 | (other repositories) | clients of the network API and framework adapters: `oliviadb-java` (also the DL/I API for Java), `oliviadb-python`, `oliviadb-js`, `oliviadb-rust`; specifications: `oliviadb-spec` | Apache-2.0 |
 | `open/crates/oliviadb-server` | network API: agent memory over HTTPS (REST/JSON, SSE), OAuth 2.1 tokens or API keys | Apache-2.0 |
-| `open/crates/oliviadb-dli` | DL/I (full function): DBDGEN/PSBGEN import, calls, PCB, SSA, status codes, randomizers; extension points for Fast Path and HALDB | Apache-2.0 |
+| `open/crates/oliviadb-dli` (package `oliviadb-engine-dli`) | DL/I (full function): DBDGEN/PSBGEN import, calls, PCB, SSA, status codes, randomizers; extension points for Fast Path and HALDB | Apache-2.0 |
 | `open/crates/oliviadb-dli-ffi`, `open/crates/oliviadb-dli-lib`, `open/crates/oliviadb-dli-jni` | `liboliviadb_dli` (built by `oliviadb-dli-lib`): CBLTDLI, PLITDLI, AIBTDLI, CEETDLI, ASMTDLI with a C ABI; its JNI binding | Apache-2.0 |
 | `open/crates/oliviadb-dli-view` | DL/I data views: agent PSBs, catalog, copybook layouts, replica reads | Apache-2.0 |
 | `open/crates/oliviadb-dli-serve` | the DL/I engine of a server: programs of many clients on one DL/I system, waits, deadlocks, units of work | Apache-2.0 |
@@ -108,14 +108,14 @@ cargo run --release -p oliviadb-sim -- --seeds 2000   # longer simulator run
 ### DL/I rules
 
 Every comment that states a DL/I rule cites the public manual and section that give it;
-`python3 tools/dli-citations.py` (run by `cargo test -p oliviadb-dli`) fails on one that does not,
+`python3 tools/dli-citations.py` (run by `cargo test -p oliviadb-engine-dli`) fails on one that does not,
 unless `tools/dli-citations-allow.txt` lists it as having no manual source yet (OliviaDB's
 own choice where the manuals are silent).
 
 ### Benchmarks
 
 ```sh
-cargo bench -p oliviadb-dli --bench dli               # DL/I call latency, synthetic bank database
+cargo bench -p oliviadb-engine-dli --bench dli               # DL/I call latency, synthetic bank database
 OLIVIADB_RANGES=4000 cargo bench -p oliviadb-core --bench lsm_memory   # many LSM trees on one node
 ```
 

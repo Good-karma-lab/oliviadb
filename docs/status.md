@@ -294,7 +294,7 @@ Layer-1 cursors (watches, as-of reads) are source times, valid on every copy.
 
 ### Benchmarks
 
-Apple M3 Max (14 cores), 36 GiB, internal SSD, macOS 27.2; `cargo bench -p oliviadb-dli --bench
+Apple M3 Max (14 cores), 36 GiB, internal SSD, macOS 27.2; `cargo bench -p oliviadb-engine-dli --bench
 dli`; in process (the affine local call, no shared-memory hop), EBCDIC runtime, every call
 timed individually; synthetic bank database of 50 000 customers × 3 accounts × 10
 transactions = 1.7 M segments (larger than the cache), 64 MiB node cache. Phase 0 rerun on

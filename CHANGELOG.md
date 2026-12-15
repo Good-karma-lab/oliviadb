@@ -7,6 +7,17 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Changed
+
+- The DL/I engine crate is published to crates.io as `oliviadb-engine-dli` (it was `oliviadb-dli`, a name the Rust DL/I client already holds there). Its library name stays `oliviadb_dli`, so no source changes; the directory is unchanged. The release workflow, the CI `crates-package` job, RELEASING.md and `tools/check-open-deps.sh` (which now refuses an open crate with a client crate's name) follow.
+
+### Fixed
+
+- `oliviadb --version` and `-V` (and the same for `oliviadb-server`) print the version and exit 0 instead of the
+  usage text and an error. Refs OliviaDB/oliviadb#238.
+
 ## [0.5.1] - 2026-12-15
 
 ### Added

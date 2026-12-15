@@ -3,7 +3,7 @@
 //! shared-memory hop), EBCDIC runtime, a synthetic bank database on the local file
 //! system. Every call is timed individually; p50, p99 and p99.9 are reported.
 //!
-//! `cargo bench -p oliviadb-dli --bench dli` (env `OLIVIADB_BENCH_CUSTOMERS`, default 50000:
+//! `cargo bench -p oliviadb-engine-dli --bench dli` (env `OLIVIADB_BENCH_CUSTOMERS`, default 50000:
 //! 50000 customers, 3 accounts each, 10 transactions per account = 2.0 M segments).
 
 use oliviadb_core::Options;

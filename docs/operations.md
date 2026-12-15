@@ -169,7 +169,7 @@ tree memory/durable: 0 tables, 0 blocks, 25 entries, last version 11772914822656
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.1, format 2
+format: written by 0.5.2, format 2
 result: clean
 ```
 
@@ -1125,6 +1125,9 @@ oliviadb profile check FILE [--profile NAME]
 oliviadb layouts list|show ID|copybook ID --store DIR [--map DBD=DIR]... --lib DIR... [--online] [--at VERSION] [--json] [--out FILE]
 oliviadb layouts copybook --from FILE|- [--out FILE]
 ```
+
+`oliviadb --version` (or `-V`) prints `oliviadb X.Y.Z` and exits 0; `oliviadb-server --version`
+(or `-V`) prints `oliviadb-server X.Y.Z` the same way.
 
 `oliviadb --help` (or `-h`) prints the complete usage with exit code 0; `oliviadb COMMAND
 --help` (for example `oliviadb schema client --help`) prints the lines of that command.

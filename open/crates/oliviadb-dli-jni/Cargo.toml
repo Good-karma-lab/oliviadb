@@ -18,7 +18,7 @@ jni = { version = "0.22.4", default-features = false }
 
 [dev-dependencies]
 oliviadb-testkit = { path = "../oliviadb-testkit" }
-oliviadb-dli = { path = "../oliviadb-dli" }
+oliviadb-engine-dli = { path = "../oliviadb-dli" }
 oliviadb-core = { path = "../oliviadb-core" }
 oliviadb-mcp = { path = "../oliviadb-mcp" }
 oliviadb-memory = { path = "../oliviadb-memory" }

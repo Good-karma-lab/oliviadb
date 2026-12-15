@@ -194,7 +194,7 @@ jobs:
           # Dependencies first: observe, core; memory, schema, shm, backfill, models (the
           # optional dependency of mcp and server); mcp, dli; dli-serve, dli-view; ops, sql;
           # server; embedded.
-          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do
+          for c in observe core memory schema shm backfill models mcp engine-dli dli-serve dli-view ops sql server embedded; do
             cargo publish --locked -p "oliviadb-$c"
           done
 

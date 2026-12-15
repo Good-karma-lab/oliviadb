@@ -7,10 +7,12 @@ the published docs (docs.olivia-db.com), never from a checkout or a local build.
 each release, once every registry has the version.
 
 ```sh
-tools/release-smoke/smoke.sh 0.5.1 /tmp/oliviadb-smoke            # every step
-tools/release-smoke/smoke.sh 0.5.1 /tmp/oliviadb-smoke image clients
-OLIVIADB_DOCS=https://docs.olivia-db.com/0.5.1 tools/release-smoke/smoke.sh 0.5.1 /tmp/s getstarted
+tools/release-smoke/smoke.sh 0.5.2 /tmp/oliviadb-smoke            # every step
+tools/release-smoke/smoke.sh 0.5.2 /tmp/oliviadb-smoke image clients
+OLIVIADB_DOCS=https://docs.olivia-db.com/0.5.2 tools/release-smoke/smoke.sh 0.5.2 /tmp/s getstarted
 ```
+
+A run is isolated: its `CARGO_HOME`, npm, pip and uv caches and Maven repository are in one temp directory of its own (under `TMPDIR`), removed on exit; its containers and volumes have unique names, use ports Docker picks, and are removed by the id this run started, never by a fixed name.
 
 Each check prints `ok` or `FAIL` with its log; the exit status is 1 when any failed.
 
@@ -23,8 +25,8 @@ same ones.
 ## Before the release: `--local`
 
 ```sh
-tools/release-smoke/local-stage.sh 0.5.1 /tmp/stage --core . --java ../hdb-java --python ../hdb-python --js ../hdb-js --rust ../hdb-rust
-OLIVIADB_SITE_DIR=../oliviadb-site-v1/public tools/release-smoke/smoke.sh --local /tmp/stage 0.5.1 /tmp/oliviadb-smoke
+tools/release-smoke/local-stage.sh 0.5.2 /tmp/stage --core . --java ../hdb-java --python ../hdb-python --js ../hdb-js --rust ../hdb-rust
+OLIVIADB_SITE_DIR=../oliviadb-site-v1/public tools/release-smoke/smoke.sh --local /tmp/stage 0.5.2 /tmp/oliviadb-smoke
 ```
 
 `local-stage.sh` builds what the release jobs publish, from checkouts that are already at the
@@ -54,6 +56,7 @@ mode after publishing is the real check.
 | Step | What it does |
 |---|---|
 | `release` | The GitHub Release archive for this host: `SHA256SUMS`, its keyless signature (`cosign verify-blob`, as `docs/run.md` says) and the build provenance (`gh attestation verify`); runs `oliviadb`, `oliviadb-server`, `oliviadb-sql-server`, `oliviadb-lsp` (an LSP session over stdio, `programs/lsp_check.py`) and `oliviadb-mcp` (an MCP session over stdio: initialize, tools/list, a remember and a recall, `programs/mcp_check.py`); on macOS, that `liboliviadb_dli.dylib` is relocatable |
+| `packages` | Every package the docs name resolves at `VERSION`: each Maven module the Java release workflow deploys (`.pom` and `.jar` on repo1.maven.org, `com.olivia-db`), each non-private npm workspace, each PyPI project the Python workflow publishes, each crate of `cargo publish -p`. The lists are read from the client repositories' manifests and release workflows (`packages.py`; clones in `OLIVIADB_REPOS`, default `~/Work/hdb-repos`, at `OLIVIADB_REPOS_REF`, default `origin/main`), not kept here. Missing ones are retried every `OLIVIADB_SMOKE_WAIT_INTERVAL` seconds (60) for `OLIVIADB_SMOKE_WAIT_MIN` minutes (60: Central syncs late), then reported with their exact coordinates. `KNOWN_MISSING` in `packages.py` lists, per version, what is expected missing (0.5.1: `oliviadb-otel`, OliviaDB/oliviadb#237). Skipped with `--local` |
 | `image` | `ghcr.io/oliviadb/oliviadb` and `docker.io/oliviadb/oliviadb`: both list linux/amd64 and linux/arm64; each started as the docs start it (schema `bank.olv`, native protocol), healthy, TLS with the generated certificate, a wrong key refused (401). The Docker Hub container stays up for the next steps |
 | `clients` | The clients from crates.io, PyPI, npm (type-checked with `tsc --strict`) and Maven Central against that server: insert, 409 on an existing node, a tree read, a listing in pages, a lookup on the unique index, an update, a transaction (and one that fails as a whole), 403 for a call the profile does not grant, 404, agent memory |
 | `dli` | `programs/c/dli_smoke.c` against the archive's `liboliviadb_dli` and `oliviadb_dli.h`: ISRT, GU, GN, GHU, REPL, DLET in process, and through `oliviadb-server` (`OLIVIADB_DLI_SERVER`, C ABI 14), a wrong key refused; a call site's layout (`programs/c/layout_smoke.c`, C ABI 16, when the release's header has `oliviadb_call_layout`): its number, the same number again, -1 with a message for a segment PARTDB lacks, then an ISRT; in process and through the server, each store's registry read back with `oliviadb layouts list` (a layout of PART whose source is the copybook PARTREC); group sync and independent reads (`programs/c/group_smoke.c`, C ABI 18 and 19, client mode only, when the header has `oliviadb_call_reads`): ISRTs closed by a commit point (`committed` 1), a duplicate key committing nothing (II), two GUs and two GNs through the two PCBs of `PARTPSB2` in one request with each PCB's own position, and the refused requests (a PCB twice, a get hold, one member); the DL/I quickstart's Python, Rust and Java examples on `oliviadb-dli` from PyPI, crates.io and Maven Central, against the output the page prints |

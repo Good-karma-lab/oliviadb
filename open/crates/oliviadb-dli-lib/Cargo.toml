@@ -11,7 +11,7 @@ publish = false
 [lib]
 name = "oliviadb_dli"
 crate-type = ["cdylib", "staticlib"]
-# The C library re-exports oliviadb-dli, whose rustdoc has the same crate name and is the one
+# The C library re-exports oliviadb-engine-dli, whose rustdoc has the same crate name and is the one
 # documented (cargo doc --workspace refuses two outputs of one name).
 doc = false
 
@@ -20,7 +20,7 @@ oliviadb-dli-ffi = { path = "../oliviadb-dli-ffi" }
 
 [dev-dependencies]
 oliviadb-testkit = { path = "../oliviadb-testkit" }
-oliviadb-dli = { path = "../oliviadb-dli" }
+oliviadb-engine-dli = { path = "../oliviadb-dli" }
 oliviadb-core = { path = "../oliviadb-core" }
 oliviadb-ops = { path = "../oliviadb-ops" }
 oliviadb-mcp = { path = "../oliviadb-mcp" }

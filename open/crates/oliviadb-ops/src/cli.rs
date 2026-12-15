@@ -317,6 +317,11 @@ pub fn run_with(argv: &[String], out: &mut dyn Write, ingest: &oliviadb_dli::ing
         let _ = writeln!(out, "{USAGE}");
         return 3;
     };
+    // `oliviadb --version` and `-V` (the first argument only: a later `-V` belongs to its command).
+    if matches!(cmd.as_str(), "--version" | "-V") {
+        let _ = writeln!(out, "oliviadb {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     if matches!(cmd.as_str(), "--help" | "-h" | "help") || argv[1..].iter().any(|a| a == "--help" || a == "-h") {
         let _ = writeln!(out, "{}", if matches!(cmd.as_str(), "--help" | "-h" | "help") { USAGE.to_string() } else { usage_for(argv) });
         return 0;

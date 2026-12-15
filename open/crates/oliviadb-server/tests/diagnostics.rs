@@ -54,23 +54,36 @@ mod signals {
         got.starts_with("HTTP/1.1 200")
     }
 
-    /// The server on a plain loopback port, ready when /healthz answers.
-    fn start(d: &Path, stderr: Stdio, extra: &str) -> (Child, u16) {
-        let port = free_port();
+    /// The server on a plain loopback port, ready when /healthz answers. `free_port` only
+    /// names a port that was free a moment ago: another test's client socket or server can take
+    /// it before this server binds it, and the server then ends with "Address already in use".
+    /// That is the test's race, not the product's, so a server that ends before it is ready is
+    /// started again on a new port (up to 10 times; a server that never starts still fails).
+    fn start(d: &Path, stderr: impl Fn() -> Stdio, extra: &str) -> (Child, u16) {
         let sha: String = oliviadb_server::auth::sha256(b"k").iter().map(|b| format!("{b:02x}")).collect();
-        let cfg = format!(
-            r#"{{"listen": "127.0.0.1:{port}", "dir": "data",{extra}
+        for attempt in 1.. {
+            let port = free_port();
+            let cfg = format!(
+                r#"{{"listen": "127.0.0.1:{port}", "dir": "data",{extra}
  "api_keys": [{{"sha256": "{sha}", "tenant": "acme", "principal": "agent-a", "profiles": ["read", "memory"]}}]}}"#
-        );
-        std::fs::write(d.join("config.json"), cfg).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_oliviadb-server")).arg("--config").arg("config.json").current_dir(d).stderr(stderr).spawn().unwrap();
-        let t0 = Instant::now();
-        while !healthy(port) {
-            assert!(child.try_wait().unwrap().is_none(), "the server ended before it was ready");
-            assert!(t0.elapsed() < Duration::from_secs(60), "the server did not start");
-            std::thread::sleep(Duration::from_millis(20));
+            );
+            std::fs::write(d.join("config.json"), cfg).unwrap();
+            let mut child =
+                Command::new(env!("CARGO_BIN_EXE_oliviadb-server")).arg("--config").arg("config.json").current_dir(d).stderr(stderr()).spawn().unwrap();
+            let t0 = Instant::now();
+            loop {
+                if healthy(port) {
+                    return (child, port);
+                }
+                if let Some(st) = child.try_wait().unwrap() {
+                    assert!(attempt < 10, "the server ended before it was ready ({st}, port {port}, attempt {attempt})");
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(60), "the server did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        (child, port)
+        unreachable!()
     }
 
     fn signal(child: &Child, sig: libc::c_int) {
@@ -92,7 +105,7 @@ mod signals {
     fn sigterm_is_logged_before_exit() {
         let d = dir("term");
         let log = d.join("server.log");
-        let (mut child, _) = start(&d, Stdio::from(std::fs::File::create(&log).unwrap()), "");
+        let (mut child, _) = start(&d, || Stdio::from(std::fs::File::create(&log).unwrap()), "");
         signal(&child, libc::SIGTERM);
         let st = wait(&mut child);
         let text = std::fs::read_to_string(&log).unwrap();
@@ -110,7 +123,7 @@ mod signals {
     #[test]
     fn sighup_sigpipe_and_a_closed_log_pipe_do_not_end_the_server() {
         let d = dir("hup");
-        let (mut child, port) = start(&d, Stdio::piped(), "");
+        let (mut child, port) = start(&d, Stdio::piped, "");
         // The reader of the log goes away: every later write to standard error is EPIPE.
         drop(child.stderr.take());
         for sig in [libc::SIGHUP, libc::SIGPIPE, libc::SIGHUP] {
@@ -147,7 +160,7 @@ mod signals {
     fn sighup_is_logged_and_reloads_the_api_keys() {
         let d = dir("huplog");
         let log = d.join("server.log");
-        let (mut child, port) = start(&d, Stdio::from(std::fs::File::create(&log).unwrap()), "");
+        let (mut child, port) = start(&d, || Stdio::from(std::fs::File::create(&log).unwrap()), "");
         let wait_for = |what: &str| {
             let t0 = Instant::now();
             while !std::fs::read_to_string(&log).unwrap().contains(what) {
@@ -191,7 +204,7 @@ mod signals {
         let d = dir("elog");
         std::fs::write(d.join("jwks.json"), r#"{"keys": []}"#).unwrap();
         let extra = r#" "jwt": {"issuer": "https://login.example", "audience": "https://api.example", "jwks_file": "jwks.json"},"#;
-        let (mut child, port) = start(&d, Stdio::piped(), extra);
+        let (mut child, port) = start(&d, Stdio::piped, extra);
         drop(child.stderr.take());
         std::fs::write(d.join("jwks.json"), "not json").unwrap();
         // A well-formed token (header {"alg":"EdDSA"}, payload {}) so that the keys are read.

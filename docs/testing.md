@@ -30,7 +30,7 @@ ephemeral server also runs without Docker: see [An ephemeral server](#an-ephemer
 
 ## What you need
 
-Docker (or a compatible daemon) and an image of the server, `ghcr.io/oliviadb/oliviadb:0.5.1`
+Docker (or a compatible daemon) and an image of the server, `ghcr.io/oliviadb/oliviadb:0.5.2`
 or one you built ([Docker](docker.md)). The libraries below run the image's `oliviadb-server`
 with a configuration of their own, so the image's start variables (`OLIVIADB_*`) do not apply.
 
@@ -48,7 +48,7 @@ a client of each protocol per principal, `restartWith(schema)`, `cli(...)` and `
 
 ```java
 @Container
-static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.1")
+static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2")
         .withSchema(Path.of("src/main/resources/ledger.olv"))
         .withKey("teller", Map.of())                       // principal, attributes
         .withKey("support", Map.of("branch", "B1"));
@@ -94,7 +94,7 @@ from oliviadb.testing import OliviaDbContainer
 class LedgerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.1", schema="ledger.olv",
+        cls.db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", schema="ledger.olv",
                                    keys={"teller": {}, "support": {"branch": "B1"}}).start()
 
     @classmethod
@@ -122,7 +122,7 @@ with session.http() as http, session.connect() as native: ...
 ```ts
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.1", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", { schema: "ledger.olv" });
 db.addKey("teller");
 db.addKey("support", { attrs: { branch: "B1" } });
 await db.start();
@@ -152,7 +152,7 @@ oliviadb = { version = "0.4", features = ["testing"] }
 ```rust
 use oliviadb::testing::OliviaDbContainer;
 
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.1").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv");
 db.add_key("teller")?;
 db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
 db.start()?;                       // keys are configuration: give them before start
@@ -277,7 +277,7 @@ assertEquals(0, db.cli("schema", "check", "/data/schema.olv").getExitCode());
   calls the server's handlers directly: the answers, refusals (grants, masks, the codec's 422s) and
   versions are the HTTP routes' own, with no socket and no container. It is for tests of a Rust
   service against its own schema, published to crates.io as `oliviadb-embedded` with the crates it
-  is built from. It is the supported Rust entry point; the crates it is built from are internal,
+  is built from (the DL/I engine among them is `oliviadb-engine-dli`; `oliviadb-dli` on crates.io is the DL/I client). It is the supported Rust entry point; the crates it is built from are internal,
   carry no stability guarantee and are pinned to its exact version. It links the server's handlers, so the first build of a test binary compiles the
   server.
 

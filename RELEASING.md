@@ -23,12 +23,15 @@ A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs `.github/workflows/r
      scope on the `oliviadb` namespace). Without the variable the Docker Hub steps are skipped.
 
 4. **Crates** (`crates`): the crates `oliviadb-embedded` is built from (`oliviadb-observe`, `-core`, `-memory`,
-   `-schema`, `-shm`, `-backfill`, `-models`, `-mcp`, `-dli`, `-dli-serve`, `-dli-view`, `-ops`, `-sql`,
+   `-schema`, `-shm`, `-backfill`, `-models`, `-mcp`, `-engine-dli`, `-dli-serve`, `-dli-view`, `-ops`, `-sql`,
    `-server`) and then `oliviadb-embedded`, to crates.io in that order, by trusted publishing, only when the
    repository variable `OLIVIADB_CRATES_PUBLISH` is `true`. The owner configures trusted publishing on
    crates.io for each crate first (a crate has to exist before that: the first version of each is published
    by hand with `cargo publish -p NAME`, in the order above). CI's `crates-package` job runs `cargo publish
    --dry-run` on the same set on every change, so a dependency that would not resolve is found before the tag.
+   The DL/I engine crate is `oliviadb-engine-dli` (directory `open/crates/oliviadb-dli`, library name `oliviadb_dli`): the
+   crates.io name `oliviadb-dli` is the Rust DL/I client's (repository `OliviaDB/oliviadb-rust`) and must never be published from here;
+   `tools/check-open-deps.sh` fails on an open crate with that name.
 
 The arm64 runner (`ubuntu-24.04-arm`) is available to public repositories; the release
 workflow is meant to run once the repository is public.

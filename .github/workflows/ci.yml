@@ -144,7 +144,7 @@ jobs:
       - name: cargo publish --dry-run
         run: |
           set --
-          for c in observe core memory schema shm backfill models mcp dli dli-serve dli-view ops sql server embedded; do set -- "$@" -p "oliviadb-$c"; done
+          for c in observe core memory schema shm backfill models mcp engine-dli dli-serve dli-view ops sql server embedded; do set -- "$@" -p "oliviadb-$c"; done
           cargo publish --dry-run --locked "$@"
 
   # The documentation's examples (tools/docs-snippets.py): the HTTP examples (with redis-cli on
