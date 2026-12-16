@@ -5600,7 +5600,7 @@ it (filters, joins, aggregates, results).</p>
   <code>uint8</code> <code>smallint</code>; <code>int32</code>, <code>uint16</code> <code>integer</code>; <code>int64</code>, <code>uint32</code> <code>bigint</code>; <code>uint64</code>
   <code>numeric(20,0)</code>; <code>date</code> <code>date</code> (compared with text as a date, see <a href="#sql">SQL</a>); <code>timestamp</code> <code>timestamp with time zone</code> (shown in UTC,
   <code>2026-03-01 10:00:00+00</code>); <code>bool</code> <code>boolean</code>; <code>float64</code> <code>double precision</code> (written as
-  PostgreSQL 16 writes it: <code>1.2e-05</code>, <code>1e+15</code>); <code>bytes(n)</code> <code>bytea</code>; <code>enum</code> (the code the schema stores for the member, <code>open = "O"</code> shows <code>O</code>; a condition compares with the code),
+  PostgreSQL 16 writes it: <code>1.2e-05</code>, <code>1e+15</code>); <code>bytes(n)</code> <code>bytea</code>; <code>enum</code> (the code the schema stores for the member, <code>open = "O"</code> shows <code>O</code>; a condition compares with the code, a member's name in <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>IN</code> and <code>BETWEEN</code> against the column is taken for its code, and a text that is neither a code nor a name is refused with <code>22P02</code> instead of matching nothing; other places an enum column is used (a function, a <code>CASE</code>) compare the stored code as it is),
   <code>text</code>, <code>ref</code> <code>text</code>. A masked field is <code>text</code>. Variant fields are columns of the type's
   table, NULL in rows of another case.</li>
 <li><strong>Rights</strong>, as on the network API: the user reads as its tenant's principal under the
@@ -5613,8 +5613,11 @@ it (filters, joins, aggregates, results).</p>
   call of the profile's quota (<code>53400</code> past it), and its consistency rule decides whether an
   older version may be read (<code>42501</code> without <code>as_of allowed</code>).</li>
 <li><strong>Versions</strong>: the network API's versions. <code>AS OF VERSION n</code> reads version <code>n</code> (refused with
-  <code>22023</code> when not reached or older than the history kept); <code>AS OF TIMESTAMP 'UTC'</code> the newest
-  version at or before that time (versions carry their commit time in milliseconds); <code>AS OF
+  <code>22023</code> when its time is still to come, or older than the history kept; a version whose time
+  has passed with no commit since is answered by the newest state); <code>AS OF TIMESTAMP 'UTC'</code> the
+  newest version at or before that time (versions carry their commit time in milliseconds; a
+  time that has passed with no commit since gives the newest state, a time still to come is
+  <code>22023</code>); <code>AS OF
   SOURCE</code> is refused (<code>0A000</code>): it names a replicated source system's time.</li>
 <li><strong>Where it runs</strong>: on the network server, a single node. Statements read under the store's
   read lock one table read at a time; <code>scan_rows</code> and <code>timeout_ms</code> bound them as below.</li>
@@ -5672,7 +5675,12 @@ transactions are refused with <code>25006</code>; with <a href="#writes-as-dli-c
   aliases, positions), <code>LIMIT</code>/<code>OFFSET</code>/<code>FETCH FIRST</code>, <code>AS OF</code>;</li>
 <li>expressions: arithmetic in exact decimals, <code>||</code>, comparisons, <code>AND OR NOT</code>, <code>IS NULL</code>,
   <code>IN (list)</code>, <code>IN (SELECT ...)</code>, <code>EXISTS</code>, scalar subqueries (correlated), <code>LIKE</code>/<code>ILIKE</code>,
-  <code>~</code> and <code>!~</code> regular expressions (literals, <code>.</code>, classes, groups, <code>* + ?</code>, anchors),
+  <code>~</code> and <code>!~</code> regular expressions (literals, <code>.</code>, bracket classes with ranges and <code>^</code>, groups, <code>|</code>, <code>* + ?</code>,
+  anchors, <code>\d</code>, and <code>\</code> before a punctuation character). PostgreSQL syntax outside that list is refused, never read
+  as something else: back-references (<code>\1</code>), <code>[[:digit:]]</code>-style classes, <code>\y \m \A \Z</code>, <code>\t \x41 \w \s</code> and
+  other escapes, a backslash inside <code>[...]</code>, <code>(?...)</code> and <code>{m,n}</code> answer SQLSTATE 0A000; a backslash before a
+  letter PostgreSQL has no escape for answers 2201B (PostgreSQL manual, 9.7.3 "POSIX Regular Expressions").
+  <code>SIMILAR TO</code> is not supported (42601),
   <code>BETWEEN</code>, <code>CASE</code>, casts, <code>row_number() OVER (PARTITION BY ... ORDER BY ...)</code>;</li>
 <li>functions: <code>count sum min max avg string_agg bool_and bool_or</code>, <code>upper lower trim
   length substr concat coalesce nullif abs round</code>, <code>version() current_database()
@@ -5742,7 +5750,7 @@ A table has no other index.</p>
 </tr>
 <tr>
 <td>pgJDBC 42.7.15</td>
-<td>statements, prepared statements with server-side preparation and binary transfer, <code>ResultSetMetaData</code>, <code>DatabaseMetaData.getSchemas</code>, <code>getTables</code>, <code>getColumns</code>, <code>getPrimaryKeys</code>, <code>getImportedKeys</code>, <code>getIndexInfo</code></td>
+<td>statements, prepared statements with server-side preparation and binary transfer, <code>ResultSetMetaData</code>, <code>DatabaseMetaData.getSchemas</code>, <code>getTables</code>, <code>getColumns</code>, <code>getPrimaryKeys</code>, <code>getImportedKeys</code>, <code>getIndexInfo</code>, <code>getTypeInfo</code>, <code>getBestRowIdentifier</code> (the primary key columns, so a grid can be edited)</td>
 <td>x</td>
 </tr>
 <tr>

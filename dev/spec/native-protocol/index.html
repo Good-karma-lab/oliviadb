@@ -5377,12 +5377,21 @@ answer has <code>next</code>, an opaque text to pass as <code>after</code>; the 
 request never silently stops short: a range is read to its end by following <code>next</code>. A
 <code>next</code> is bound to the range it came from (422 for an <code>after</code> outside it).</p>
 <p><strong><code>count=true</code></strong> answers one JSON object <code>{"index", "count", "scanned", "next", "version"}</code>
-instead of the results: <code>limit</code> is the number of entries examined (1 to 1000, default 100), <code>count</code>
-those among them the caller may see, <code>scanned</code> how many were examined, <code>next</code> as above (null at
-the end of the range). The count of a longer range is the sum over its pages, which a
+instead of the results: <code>limit</code> is the number of hits to count (1 to 1000, default 100), a hit
+being an entry the caller may see; <code>count</code> is how many were found, and <code>scanned</code> equals <code>count</code>:
+the number of entries examined, and where a hidden entry lay, are not told, as they would show
+entries the profile hides. The server still examines at most 10 000 entries for one request,
+skipping hidden ones. <code>next</code> is as above (null at the end of the range): it is present when <code>limit</code>
+hits were found or the 10 000 were spent, and a <code>next</code> that follows an entry the caller was not
+shown is opaque or sealed for the caller and the index (valid until the server restarts), so it
+does not carry the indexed values. The count of a longer range is the sum over its pages, which a
 client reads at one <code>as_of</code> version. A count is a JSON answer on the native protocol too (the
 request is the same, the answer is JSON, not ROWS). The caller needs the <code>lookup</code> grant, as for the
 results.</p>
+<p>A lookup over an index with a field the caller's profile does not show as stored (masked, left out
+by <code>except</code> or <code>fields</code>, or with no <code>get</code> grant) is refused with 403, as <code>where</code> and <code>check</code> refuse
+such a field, because the value asked for would be confirmed by a hit. This holds for results and
+for <code>count=true</code> alike.</p>
 <h3 id="46-filters-and-counts-over-a-listing">4.6 Filters and counts over a listing<a class="headerlink" href="#46-filters-and-counts-over-a-listing" title="Permanent link">&para;</a></h3>
 <p>A listing (<code>GET /v1/aggregates/{path}</code> ending with a type) takes two more parameters.</p>
 <p><strong><code>where</code></strong> is a JSON object, percent-encoded as a query parameter: each member is a field of
@@ -5673,11 +5682,16 @@ other path is refused with the HTTP route's status for mixed streams (422), and 
 are read over HTTP. A CHANGE body is one record of the change stream:</p>
 <div class="highlight"><pre><span></span><code>change  = cflags:u8  position:str  version:u64  op:u8  id:16 bytes  parent:str  [before]  [after]
 cflags  : bit 0 before present, bit 1 after present, bit 2 erased (the data subject's key is
-          destroyed; then neither is present)
+          destroyed; then neither is present, and the node's identity follows `parent`:
+          path:str  type:str  node_key:str, the HTTP record's `path`, `type` and `node_key`
+          (the key's JSON object as text); the record has no `layout`)
 op      : 1 insert, 2 replace, 3 delete
 before, after = node      ; at depth 0, its own component, the fields as written: the
                           ; descriptor's defaults do not apply to change records
 </code></pre></div>
+<p>An erased record is delivered like any other (<code>op</code> is 3, delete) and a consumer that resumes
+from a position before the erasure gets past it; it has no <code>before</code> or <code>after</code>, as the HTTP
+record <code>"erased": true</code> has none.</p>
 <p><code>id</code> is the record's <code>key</code> of the HTTP stream (its 16 bytes, which the HTTP record shows in
 hexadecimal). <code>parent</code> is the canonical path of the node's parent. The collection, type, key
 and layout come from the descriptor and the component. The descriptors are sent on the

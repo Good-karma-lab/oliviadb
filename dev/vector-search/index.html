@@ -4634,7 +4634,7 @@ profile catalog for service "catalog" {
 <p><code>using lexical</code> needs no model files; it finds shared words and word fragments, not
 paraphrases. For semantic search, configure a <a href="../models/">model</a> and omit <code>using lexical</code>
 (or name the configured model). If the selected model changes, the index is rebuilt.</p>
-<p>Using the <code>catalog</code> profile, insert <code>Library/Guide</code> with no fields and insert
+<p>Using the <code>catalog</code> profile, insert <code>Library/Guide</code> with an empty <code>fields</code> object (<code>{"fields": {}}</code>; a body without <code>fields</code> is refused with <code>fields missing</code>) and insert
 <code>Library/Guide/Passage/1</code> with these fields:</p>
 <div class="highlight"><pre><span></span><code><span class="p">{</span><span class="nt">"title"</span><span class="p">:</span><span class="s2">"Ice safety"</span><span class="p">,</span><span class="nt">"body"</span><span class="p">:</span><span class="s2">"Check the thickness of the ice before crossing a frozen lake."</span><span class="p">,</span><span class="nt">"topic"</span><span class="p">:</span><span class="s2">"outdoors"</span><span class="p">}</span>
 </code></pre></div>

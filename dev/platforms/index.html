@@ -4435,10 +4435,10 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <h1 id="platforms-and-languages">Platforms and languages<a class="headerlink" href="#platforms-and-languages" title="Permanent link">&para;</a></h1>
-<p>What OliviaDB 0.1 runs on and what it is used from. "Built" means the release builds it for
+<p>What OliviaDB runs on and what it is used from. "Built" means the release builds it for
 that platform; "tested" that CI runs the test suites there.</p>
 <h2 id="at-a-glance">At a glance<a class="headerlink" href="#at-a-glance" title="Permanent link">&para;</a></h2>
-<p>What runs where in 0.1. <strong>Tested</strong>: CI runs the test suites there; <strong>built</strong>: the release
+<p>What runs where. <strong>Tested</strong>: CI runs the test suites there; <strong>built</strong>: the release
 builds it there and it is not tested by CI; <strong>–</strong>: not provided.</p>
 <table>
 <thead>
@@ -4574,7 +4574,10 @@ for each.
   Developer ID signature with the hardened runtime and are notarised by Apple, so Gatekeeper
   lets them run after a download from a browser (it checks the notarisation online at the
   first start: a bare command-line binary cannot carry a stapled ticket). Earlier releases
-  were signed ad hoc only; see <a href="https://github.com/OliviaDB/oliviadb/issues/139">OliviaDB/oliviadb#139</a>.</li>
+  were signed ad hoc only; see <a href="https://github.com/OliviaDB/oliviadb/issues/139">OliviaDB/oliviadb#139</a>.
+  The release workflow fails when the signing secrets are missing in this repository, so an
+  archive of a release is never unsigned by accident; a build in a private repository or a fork
+  may stay unsigned, and then says so (<code>UNSIGNED.txt</code> in the archive).</li>
 <li><strong>Container image</strong> <code>ghcr.io/oliviadb/oliviadb</code> (also <code>docker.io/oliviadb/oliviadb</code>):
   <code>linux/amd64</code> and <code>linux/arm64</code>, Debian trixie slim, non-root (<a href="../docker/">the container image</a>).</li>
 <li><strong>Windows</strong>: the workspace compiles (CI cross-compiles every crate and test for
@@ -4660,7 +4663,7 @@ API. Typed models and queries are generated for all four languages
 <tbody>
 <tr>
 <td>Library</td>
-<td><code>liboliviadb_dli</code> (shared and static) with <code>oliviadb_dli.h</code>, C ABI version 16, in the Linux glibc and macOS release archives (<a href="../integration/">embedding the DL/I layer</a>)</td>
+<td><code>liboliviadb_dli</code> (shared and static) with <code>oliviadb_dli.h</code>, C ABI version 19, in the Linux glibc and macOS release archives (<a href="../integration/">embedding the DL/I layer</a>)</td>
 </tr>
 <tr>
 <td>Entry points</td>

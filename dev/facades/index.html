@@ -4911,7 +4911,7 @@ strings (or inline), replies in RESP2, or RESP3 after <code>HELLO 3</code>.</p>
   server serves at that moment; <code>EXEC</code> sends, before the writes, an <code>unchanged</code> operation
   per watched key (<code>/v1/txn</code>: the node's stored value now equals its value at that
   version; 412 otherwise), so the check and the writes commit together. A node absent at
-  <code>WATCH</code> and still absent is unchanged. A write that stored the same bytes again is not a
+  <code>WATCH</code> and still absent is unchanged; so is one the profile's <code>rows</code> hide. A write that stored the same bytes again is not a
   change (sealed data of a data subject is stored with a new nonce, so for it every write
   is). A watched key older than the history kept fails <code>EXEC</code> with an error (410).</li>
 <li><strong>Errors</strong> carry Redis's prefixes where one fits: <code>NOAUTH</code>, <code>WRONGPASS</code>, <code>NOPERM</code> (the
@@ -4926,7 +4926,9 @@ strings (or inline), replies in RESP2, or RESP3 after <code>HELLO 3</code>.</p>
 <li><code>{"op": "delete", "path", "if_exists": true}</code>: a missing node deletes nothing (no 404).</li>
 <li><code>{"op": "unchanged", "path", "since": &lt;version&gt;}</code>: a precondition (needs <code>get</code>); 412
   <code>precondition-failed</code> when the node's stored value differs from its value at <code>since</code>,
-  410 when <code>since</code> is older than the history kept.</li>
+  410 when <code>since</code> is older than the history kept. The node is judged as the caller sees it: a record
+  the profile's <code>rows</code> hide is as a record that is not there (it is unchanged, whatever was
+  written to it), so the answer tells nothing of a record outside the caller's rows.</li>
 </ul>
 <h3 id="tests">Tests<a class="headerlink" href="#tests" title="Permanent link">&para;</a></h3>
 <p><code>open/crates/oliviadb-server/tests/resp.rs</code>: RESP2 and RESP3 replies byte for byte, auth,

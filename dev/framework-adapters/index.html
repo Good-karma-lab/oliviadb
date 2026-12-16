@@ -4543,8 +4543,12 @@ business records, see the separate <a href="../spring/">Spring Boot integration<
 <td>A chat over 256 K characters of JSON is split by messages into pieces next to the chat document, replaced as a whole. One message over 1 MiB is refused with the server's 413.</td>
 </tr>
 <tr>
+<td>LangChain4j (<code>OliviaDbChatMemoryStore</code>)</td>
+<td>The whole chat is one document, written by every <code>updateMessages</code> call: a chat whose messages together pass 1 MiB (about 1,200 messages of 1,000 characters) is refused with 413 and is not split.</td>
+</tr>
+<tr>
 <td>Other adapters</td>
-<td>One document per value, message or item: a single item over 1 MiB is refused with 413 (the Python client raises <code>OliviaDbError</code> with status 413, not <code>OutcomeUnknownError</code>, also for a body of several MiB).</td>
+<td>One document per value, message or item (the Spring AI repository, one per message): a single item over 1 MiB is refused with 413 (the Python client raises <code>OliviaDbError</code> with status 413, not <code>OutcomeUnknownError</code>, also for a body of several MiB).</td>
 </tr>
 </tbody>
 </table>

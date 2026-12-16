@@ -4890,8 +4890,11 @@ curl<span class="w"> </span>-fsS<span class="w"> </span>-w<span class="w"> </spa
 <li><code>/healthz</code> needs no key: it answers as soon as the server is up.</li>
 <li>In <code>/v1/aggregates/Shelf/first</code>, <code>Shelf</code> is the aggregate type of the schema and <code>first</code> the
   record's key. A child is addressed below its parent: <code>Shelf/first/Book/9780000000017</code>.</li>
-<li><code>POST</code> creates the record (201; 409 when it exists), <code>GET</code> reads it, <code>PATCH</code> changes fields, <code>PUT</code> writes the whole node (an insert when it does not exist, 201; an
-  update when it does, 200; each under its own grant, as <code>put</code> in <code>POST /v1/txn</code>),
+<li><code>POST</code> creates the record (201; 409 when it exists), <code>GET</code> reads it, <code>PATCH</code> changes fields, <code>PUT</code> is an insert when the node does not exist (201; every required field must be in the body) and an
+  update when it does (200; each under its own grant, as <code>put</code> in <code>POST /v1/txn</code>). The update <strong>merges</strong>, as <code>PATCH</code>
+  does: fields the body leaves out keep their values (an optional field is cleared by sending <code>null</code>, not by leaving
+  it out), and only the fields in the body are checked against the <code>update</code> grant. The same body can therefore be 422
+  (a required field missing) when the node does not exist and 200 when it does,
   <code>DELETE</code> removes it with everything below it.</li>
 <li>The answer names the record (<code>path</code>, <code>key</code>), its <code>fields</code>, the <code>layout</code> the fields were
   decoded with, and the <code>version</code> it was read at (a transaction time; pass it as <code>?as_of=</code> to
@@ -5009,6 +5012,18 @@ under agent PSBs. Contract: <a href="../spec/oliviadb-api.openapi.json"><code>sp
 (OpenAPI 3.1, Apache-2.0), generated from the MCP tool catalogue, so request bodies are exactly
 the MCP tools' arguments and responses their structured results (a test fails when the file is
 stale).</p>
+<p><strong>Generated clients.</strong> The document passes <code>openapi-generator validate</code> and generates clients
+(Go, TypeScript, Python and Java were tried with openapi-generator 7) without errors. The <code>{path}</code>
+of <code>/v1/aggregates/{path}</code> has slashes (<code>Customer/B0001/Account/1</code>); a generated client
+percent-encodes the whole value (<code>Customer%2FB0001%2FAccount%2F1</code>), and the server accepts that,
+as well as the plain form (a key part that has a slash of its own is encoded first, <code>a%2Fb</code>, and
+then with the whole value, as <code>a%252Fb</code>). <code>POST /v1/txn</code> has typed operations (<code>TxnOp</code>, one schema
+per <code>op</code>, discriminated by <code>op</code>) and results (<code>TxnResult</code>: <code>op</code>, <code>path</code>, <code>deleted</code>, <code>values</code> of an
+<code>add</code>, <code>value</code> of a <code>read</code>). Versions are decimal strings in answers (an integer up to 2^53 - 1
+would be a number: no real version is that small, they are the commit time in milliseconds
+shifted left by 16 bits). The document is the same for every database: it carries no domain
+types; a client that wants them is generated from the schema (<code>oliviadb generate</code>, <a href="../typed-clients/">typed
+clients</a>).</p>
 <h3 id="one-implementation-two-transports">One implementation, two transports<a class="headerlink" href="#one-implementation-two-transports" title="Permanent link">&para;</a></h3>
 <p>Each request is authenticated, becomes a session of the caller's identity over the
 process's shared core (<code>oliviadb_mcp::Core</code>: memory, the handle sealing key, watches, packs,
@@ -5191,8 +5206,8 @@ The clients take every node's URL (<code>OliviaDbClient(["https://a:8443", "http
 <p>Errors: <code>application/problem+json</code> (RFC 9457) with <code>retryable</code>; 401 unauthenticated, 403
 tool not granted or confirmation missing, 404 not found or not visible (the same), 409
 version conflict, 412 not yet visible, 413 body over 1 MiB, 422 invalid, 429 over the
-quota or the request rate (<code>rate-limited</code>: by default 1 000 requests a second from one
-address and 500 of one caller, <code>http_limits</code> in <code>spec/server-limits.md</code> 8), 503 unavailable
+quota or the request rate (<code>rate-limited</code>: by default 20 000 requests a second from one
+address and 10 000 of one caller, <code>retry-after-ms</code> gives the exact wait, <code>http_limits</code> in <code>spec/server-limits.md</code> 8), 503 unavailable
 (or <code>busy</code>: more requests in work than <code>http_limits.max_blocking</code>), 504 outcome unknown. Data responses carry <code>Cache-Control: private,
 no-store</code>.</p>
 <p>A problem names what <code>detail</code> says in words also as members of the document (RFC 9457,
@@ -5394,7 +5409,7 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   limit), <code>after</code> (the <code>next</code> of the previous page, or the key of any node of the listing), <code>prefix</code> (the first key parts), <code>to</code>
   (through these first key parts: the listing ends before the first node whose first key
   parts sort after them in listing order, so <code>after</code> and <code>to</code> together read a key range, a
-  week of transactions for instance). <code>?as_of=&lt;version&gt;</code> reads as of a version when the profile says <code>as_of allowed</code>.
+  week of transactions for instance). <code>?as_of=&lt;version&gt;</code> reads as of a version when the profile says <code>as_of allowed</code>. A version is the commit time in milliseconds since 1970 shifted left by 16 bits, with a counter in the low bits (<code>(ms &lt;&lt; 16) | 0xFFFF</code> is the newest version at or before the millisecond <code>ms</code>): a version whose time has passed with no commit since is answered with the newest state (the state at that time), and only a version of a time still to come is 412 <code>not-yet-visible</code>; a version older than the history kept is 410.
   <strong><code>next</code> is the text of the last key shown</strong>, in the form the path uses for that level
   (key parts separated by commas, percent-encoded; <code>~&lt;ordinal&gt;</code> for an ordered twin, such as
   <code>~04</code>; <code>&lt;key&gt;~&lt;ordinal&gt;</code> for a twin with a key), and <code>null</code> when the listing ended. It is a
@@ -5440,7 +5455,7 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   second) from the change journal. <code>GET /v1/lookup/&lt;index&gt;?key=&lt;parts&gt;</code> (a <code>lookup
   &lt;index&gt; -&gt; &lt;aggregate&gt;</code> grant; <code>key</code> the first parts, separated by commas) gives the
   nodes, each with its record and the record's root as the caller's <code>get</code> grant shows it
-  (records rows hide are left out); for an asynchronous index also <code>applied_through</code> (the
+  (records rows hide are left out); a page is 100 hits by default (<code>limit</code>, 1 to 1000), and a page that does not end the index has a <code>next</code> to send back as <code>after</code>: a client that wants every hit follows it until there is none (the typed clients' <code>lookup</code> of an index that is not unique does, the Rust one since 0.5.4); for an asynchronous index also <code>applied_through</code> (the
   version applied) and <code>pending</code> (newer changes not applied yet).
 * <strong>Listing indexes.</strong> <code>listing index [include (fields)]</code> on a type (<code>spec/schema.md</code> 4.8)
   keeps an entry per node of the type, its key the node's path, in the children's key
@@ -5505,8 +5520,11 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   to one account with <code>check</code> on its status are all accepted,
   <code>open/crates/oliviadb-server/tests/native_check.rs</code>). Each field of <code>where</code> is a value
   (equal) or one comparison, <code>{"balance": {"ge": "0.00"}}</code> with <code>eq</code>, <code>ne</code>, <code>gt</code>, <code>ge</code>, <code>lt</code>
-  or <code>le</code>: numbers by value (a decimal at the field's scale at most), strings, dates and
-  timestamps by their text in the form the node shows them, a boolean, an enum member,
+  or <code>le</code>: numbers by value (a decimal at the field's scale at most), strings by their text, dates
+  as days (<code>YYYY-MM-DD</code>) and timestamps as instants (RFC 3339 date-time: any fraction of up to
+  nine digits, <code>Z</code> or an offset, so <code>2026-12-15T16:03:06+01:00</code> is <code>15:03:06Z</code>; a bound
+  <code>...05Z</code> is before a stored <code>...05.311754Z</code>), and a value that is not a date or a timestamp
+  is 422 (also in the <code>where</code> of a listing), a boolean, an enum member,
   bytes and a reference only with <code>eq</code> and <code>ne</code> (422 otherwise). All fields of one <code>where</code>
   must hold. A transaction of <code>check</code> operations alone writes nothing: it answers <code>"version": 0</code>. A check reads the node as the transaction sees it, after the operations before
   it, needs the <code>get</code> grant, refuses a field the profile masks or does not show (403: the
@@ -5559,7 +5577,7 @@ GET /v1/aggregates/Customer/K1/Note?limit=2&amp;after=~03
   then destroys the key: every copy of the record's data, in history and logs and in backups made after
   the erasure, is unreadable from then on (a backup of the keys taken earlier still holds the key:
   expire such backups on your retention schedule). Reads as of an earlier version find nothing; the change
-  stream reports the record's nodes as deleted with <code>"erased": true</code> and no fields.
+  stream reports the record's nodes as deleted with <code>"erased": true</code> and no fields, with the node's <code>path</code>, <code>type</code> and <code>node_key</code> (over the native protocol too: the frame has no node to carry them, so they follow <code>parent</code>, spec <code>native-protocol.md</code> 6.2): a consumer that resumes from a position before the erasure reads this record, takes the position and goes on.
   Index entries hold their parts in clear: the erasure deletes them, their earlier
   versions go with the history window.
 * <strong>History.</strong> Versions are kept for the longest <code>history</code> of the served aggregates, at

@@ -4608,9 +4608,9 @@ database without data takes the new layout.</p>
 its stored key.</p>
 <ol>
 <li>Stop the programs that use the database.</li>
-<li>Unload it with the old definition (<code>oliviadb ims export</code>).</li>
+<li>Unload it with the old definition (<code>oliviadb extract --store DIR --lib DIR --dbd NAME --out FILE</code>, <a href="../operations/#text-extract-and-load-oliviadb-extract-oliviadb-load">text extract and load</a>).</li>
 <li>Define the database with the new groups (change the DBD or the <code>group</code> lines) in a new, empty directory or store.</li>
-<li>Reload with <code>oliviadb ims import</code> (or the bulk load).</li>
+<li>Reload with <code>oliviadb load</code> (<code>--in FILE</code>), or the bulk load.</li>
 <li>Check it (<code>oliviadb check</code>) and compare the segment counts.</li>
 </ol>
 <p>The reload writes each group in key order; allow for the time of a load. The default layout is unchanged for every

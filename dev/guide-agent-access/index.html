@@ -4824,11 +4824,15 @@ different branches (<code>NORTH</code> and <code>SOUTH</code>).</p>
 </tr>
 <tr>
 <td><code>jwt.tenant_claim</code></td>
-<td>JWT claim holding the tenant name (default <code>"oliviadb_tenant"</code>).</td>
+<td>JWT claim holding the tenant name (default <code>"oliviadb_tenant"</code>). A tenant or principal (the token's <code>sub</code>, <code>client_id</code>, <code>azp</code> or <code>act.sub</code>) that is empty or holds the control bytes 0 or 1 is refused (401), as is an <code>api_keys</code> entry with such a <code>tenant</code> or <code>principal</code> at start and at reload: storage keys use those bytes as separators.</td>
 </tr>
 <tr>
 <td><code>jwt.teams_claim</code></td>
 <td>JWT claim holding the principal's teams list (default <code>"groups"</code>).</td>
+</tr>
+<tr>
+<td><code>jwt.memory_view_teams</code></td>
+<td>The teams an operator with the <code>memory_audit</code> profile may state when viewing the memory of a principal that has no API key (it comes with a token). Default none: no team can be stated for such a principal.</td>
 </tr>
 <tr>
 <td><code>jwt.attr_claims</code></td>

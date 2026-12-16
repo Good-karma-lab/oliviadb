@@ -40,10 +40,7 @@
           },
           "version": {
             "description": "the version read",
-            "type": [
-              "integer",
-              "string"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -157,6 +154,214 @@
         ],
         "type": "object"
       },
+      "TxnOp": {
+        "description": "one operation of a transaction, by `op`",
+        "discriminator": {
+          "mapping": {
+            "check": "#/components/schemas/TxnOpCheck",
+            "delete": "#/components/schemas/TxnOpDelete",
+            "insert": "#/components/schemas/TxnOpWrite",
+            "put": "#/components/schemas/TxnOpWrite",
+            "read": "#/components/schemas/TxnOpRead",
+            "unchanged": "#/components/schemas/TxnOpUnchanged",
+            "update": "#/components/schemas/TxnOpWrite"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TxnOpWrite"
+          },
+          {
+            "$ref": "#/components/schemas/TxnOpDelete"
+          },
+          {
+            "$ref": "#/components/schemas/TxnOpUnchanged"
+          },
+          {
+            "$ref": "#/components/schemas/TxnOpCheck"
+          },
+          {
+            "$ref": "#/components/schemas/TxnOpRead"
+          }
+        ]
+      },
+      "TxnOpCheck": {
+        "description": "precondition on field values: 412 when one does not hold (422 for a value that is not valid for the field's type)",
+        "properties": {
+          "op": {
+            "enum": [
+              "check"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation",
+            "type": "string"
+          },
+          "where": {
+            "description": "field: value, or field: {eq|ne|gt|ge|lt|le: value}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "op",
+          "path",
+          "where"
+        ],
+        "type": "object"
+      },
+      "TxnOpDelete": {
+        "properties": {
+          "if_exists": {
+            "description": "a missing node is not an error",
+            "type": "boolean"
+          },
+          "op": {
+            "enum": [
+              "delete"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "path"
+        ],
+        "type": "object"
+      },
+      "TxnOpRead": {
+        "description": "read a node inside the transaction",
+        "properties": {
+          "op": {
+            "enum": [
+              "read"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "path"
+        ],
+        "type": "object"
+      },
+      "TxnOpUnchanged": {
+        "description": "precondition: 412 when the node changed since the version",
+        "properties": {
+          "op": {
+            "enum": [
+              "unchanged"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation",
+            "type": "string"
+          },
+          "since": {
+            "description": "a version: a decimal string (the server answers one; a request may also send it as a number)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "path",
+          "since"
+        ],
+        "type": "object"
+      },
+      "TxnOpWrite": {
+        "description": "insert, update or put the node the path names",
+        "properties": {
+          "add": {
+            "description": "update: numbers added to the current values of integer, decimal and float64 fields, in the transaction",
+            "type": "object"
+          },
+          "as": {
+            "description": "with add: a name for the new value of a field, usable as `$name` in the path of a later operation",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          },
+          "fields": {
+            "description": "the fields to write (update: to change; null clears an optional field)",
+            "type": "object"
+          },
+          "op": {
+            "enum": [
+              "insert",
+              "update",
+              "put"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation",
+            "type": "string"
+          },
+          "position": {
+            "description": "insert: where the node goes among its siblings, when the type orders them by position"
+          }
+        },
+        "required": [
+          "op",
+          "path"
+        ],
+        "type": "object"
+      },
+      "TxnResult": {
+        "properties": {
+          "deleted": {
+            "description": "delete: how many nodes went (0 when it was missing)",
+            "type": "integer"
+          },
+          "op": {
+            "enum": [
+              "insert",
+              "update",
+              "put",
+              "delete",
+              "unchanged",
+              "check",
+              "read"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "value": {
+            "description": "read: the node as GET shows it, null when it does not exist",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "values": {
+            "description": "update with add: the new values of the fields added to (those the caller may read), by field name",
+            "type": "object"
+          }
+        },
+        "required": [
+          "op",
+          "path"
+        ],
+        "type": "object"
+      },
       "data_recall_request": {
         "properties": {
           "budget": {
@@ -194,9 +399,13 @@
           },
           "expected_version": {
             "description": "compare-and-set: the version of this attribute (in the scope you write to) you read, or 0 for none; the write fails with a conflict naming the current one. Every write returns it as version, memory_recall facts and memory_browse show it",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "value": {
@@ -245,9 +454,13 @@
         "properties": {
           "episode_id": {
             "description": "the id of the episode to retract (from memory_remember, memory_search, memory_read or memory_list_episodes)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "reason": {
@@ -320,16 +533,24 @@
           },
           "since": {
             "description": "from this time: ms since epoch, 2026-05-08 or 2026-05-08T14:30:00Z (facts: the time they hold from; episodes: when they happened)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "until": {
             "description": "up to this time (same forms)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -406,9 +627,13 @@
           },
           "since": {
             "description": "from this time: ms since epoch, 2026-05-08 or 2026-05-08T14:30:00Z (facts: the time they hold from; episodes: when they happened)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "status": {
@@ -425,9 +650,13 @@
           },
           "until": {
             "description": "up to this time (same forms)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -456,9 +685,13 @@
           },
           "since": {
             "description": "from this time: ms since epoch, 2026-05-08 or 2026-05-08T14:30:00Z (facts: the time they hold from; episodes: when they happened)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "status": {
@@ -473,9 +706,13 @@
           },
           "until": {
             "description": "up to this time (same forms)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -486,9 +723,13 @@
         "properties": {
           "known_at": {
             "description": "read memory as it was known at this transaction time",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "max_rows": {
@@ -503,9 +744,13 @@
           },
           "valid_at": {
             "description": "facts that held at this moment (default now)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -523,9 +768,13 @@
           },
           "around": {
             "description": "episode id to centre on (an episode of this thread)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "before": {
@@ -553,9 +802,13 @@
           },
           "known_at": {
             "description": "what memory knew at this transaction time (a number or its decimal string)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "limit": {
@@ -566,9 +819,13 @@
           },
           "since": {
             "description": "without around: from this time (ms or 2026-05-08T14:30:00Z)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "thread": {
@@ -577,9 +834,13 @@
           },
           "until": {
             "description": "only episodes up to this time (ms since epoch, 2026-05-08 or 2026-05-08T14:30:00Z)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -608,9 +869,13 @@
           },
           "known_at": {
             "description": "transaction time: what memory knew then (a number or its decimal string)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "min_score": {
@@ -619,9 +884,13 @@
           },
           "min_ts": {
             "description": "a wts from an earlier write (a number or its decimal string)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "only_matches": {
@@ -638,9 +907,13 @@
           },
           "valid_at": {
             "description": "ms since epoch: what held then",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -724,9 +997,13 @@
         "properties": {
           "fact_id": {
             "description": "the id of the fact to retract (a fact's id is in its facts entry of recall, path and the assert result)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "reason": {
@@ -756,9 +1033,13 @@
           },
           "known_at": {
             "description": "what memory knew at this transaction time",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "limit": {
@@ -769,9 +1050,13 @@
           },
           "min_ts": {
             "description": "a wts from an earlier write: fail unless it is visible (read your writes)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "query": {
@@ -780,9 +1065,13 @@
           },
           "since": {
             "description": "from this time: ms since epoch or 2026-05-08 or 2026-05-08T14:30:00Z",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "thread": {
@@ -791,16 +1080,24 @@
           },
           "until": {
             "description": "up to this time (same forms)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "valid_at": {
             "description": "facts that held at this moment (default now)",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           }
         },
@@ -975,9 +1272,13 @@
         "properties": {
           "expected_version": {
             "description": "compare-and-set: the version you read from state_get (0: only if the key is absent); the write fails if it changed",
-            "type": [
-              "integer",
-              "string"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
             ]
           },
           "index": {
@@ -1372,10 +1673,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -3434,7 +3732,7 @@
         "operationId": "aggregate_delete",
         "parameters": [
           {
-            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)",
+            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole",
             "in": "path",
             "name": "path",
             "required": true,
@@ -3456,10 +3754,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -3605,7 +3900,7 @@
         "operationId": "aggregate_read",
         "parameters": [
           {
-            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)",
+            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole",
             "in": "path",
             "name": "path",
             "required": true,
@@ -3729,10 +4024,7 @@
                           "type": "array"
                         },
                         "version": {
-                          "type": [
-                            "integer",
-                            "string"
-                          ]
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -3786,10 +4078,7 @@
                           "type": "integer"
                         },
                         "version": {
-                          "type": [
-                            "integer",
-                            "string"
-                          ]
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -3943,7 +4232,7 @@
         "operationId": "aggregate_update",
         "parameters": [
           {
-            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)",
+            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole",
             "in": "path",
             "name": "path",
             "required": true,
@@ -3975,10 +4264,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -4124,7 +4410,7 @@
         "operationId": "aggregate_insert",
         "parameters": [
           {
-            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)",
+            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole",
             "in": "path",
             "name": "path",
             "required": true,
@@ -4156,10 +4442,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -4305,7 +4588,7 @@
         "operationId": "aggregate_put",
         "parameters": [
           {
-            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)",
+            "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole",
             "in": "path",
             "name": "path",
             "required": true,
@@ -4341,10 +4624,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -4369,10 +4649,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -4525,10 +4802,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "as_of": {
-                    "type": [
-                      "integer",
-                      "string"
-                    ]
+                    "type": "string"
                   },
                   "each": {
                     "maximum": 1000,
@@ -4590,10 +4864,7 @@
                       "type": "array"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -4865,9 +5136,13 @@
                                 "type": "string"
                               },
                               "id": {
-                                "type": [
-                                  "integer",
-                                  "string"
+                                "oneOf": [
+                                  {
+                                    "type": "integer"
+                                  },
+                                  {
+                                    "type": "string"
+                                  }
                                 ]
                               },
                               "key": {
@@ -4901,10 +5176,7 @@
                               "valid_from": {},
                               "valid_to": {},
                               "version": {
-                                "type": [
-                                  "integer",
-                                  "string"
-                                ]
+                                "type": "string"
                               }
                             },
                             "required": [
@@ -5234,10 +5506,7 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -5577,7 +5846,7 @@
             }
           },
           {
-            "description": "at most this many results (with count: entries examined)",
+            "description": "at most this many results (with count: hits, entries the caller may see)",
             "in": "query",
             "name": "limit",
             "required": false,
@@ -5622,7 +5891,7 @@
             }
           },
           {
-            "description": "true: answer {count, next, scanned, version} for at most limit entries examined instead of the results",
+            "description": "true: answer {count, next, scanned, version} for at most limit hits (entries the caller may see; scanned equals count) instead of the results",
             "in": "query",
             "name": "count",
             "required": false,
@@ -5639,9 +5908,13 @@
                   "properties": {
                     "applied_through": {
                       "description": "asynchronous index: the version applied through",
-                      "type": [
-                        "integer",
-                        "string"
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
                       ]
                     },
                     "async": {
@@ -5672,10 +5945,7 @@
                       "type": "array"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -7204,7 +7474,7 @@
     },
     "/v1/memory/feedback": {
       "post": {
-        "description": "Tell memory which refs of a pack the answer used (or pass the answer text) and the outcome.",
+        "description": "Tell memory which refs of a pack the answer used (or pass the answer text) and the outcome. Feedback is kept per principal: an item is credited once per principal per hour, and what you report changes the ranking for you only.",
         "operationId": "memory_feedback",
         "requestBody": {
           "content": {
@@ -7568,18 +7838,26 @@
                             "type": "string"
                           },
                           "at_ms": {
-                            "type": [
-                              "integer",
-                              "string"
+                            "oneOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "string"
+                              }
                             ]
                           },
                           "chars": {
                             "type": "integer"
                           },
                           "id": {
-                            "type": [
-                              "integer",
-                              "string"
+                            "oneOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "string"
+                              }
                             ]
                           },
                           "principal": {
@@ -8105,9 +8383,13 @@
                             "type": "string"
                           },
                           "at_ms": {
-                            "type": [
-                              "integer",
-                              "string"
+                            "oneOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "string"
+                              }
                             ]
                           },
                           "attr": {
@@ -8123,9 +8405,13 @@
                             "type": "array"
                           },
                           "id": {
-                            "type": [
-                              "integer",
-                              "string"
+                            "oneOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "string"
+                              }
                             ]
                           },
                           "kind": {
@@ -8357,9 +8643,13 @@
                             "type": "string"
                           },
                           "base_version": {
-                            "type": [
-                              "integer",
-                              "string"
+                            "oneOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "string"
+                              }
                             ]
                           },
                           "created_ms": {
@@ -8550,9 +8840,13 @@
               "schema": {
                 "properties": {
                   "expires_in": {
-                    "type": [
-                      "integer",
-                      "string"
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "string"
+                      }
                     ]
                   },
                   "ops": {
@@ -8608,9 +8902,13 @@
                       "type": "string"
                     },
                     "base_version": {
-                      "type": [
-                        "integer",
-                        "string"
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
                       ]
                     },
                     "created_ms": {
@@ -8813,9 +9111,13 @@
                       "type": "string"
                     },
                     "base_version": {
-                      "type": [
-                        "integer",
-                        "string"
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
                       ]
                     },
                     "created_ms": {
@@ -9571,10 +9873,7 @@
                       "type": "integer"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "type": "string"
                     }
                   },
                   "type": "object"
@@ -10955,7 +11254,7 @@
     },
     "/v1/swarm/claim": {
       "post": {
-        "description": "Claim a task for a lease so that one agent of the swarm works on it. Answers claimed true with the claim's epoch when you hold it (a claim you already hold is renewed, same epoch), and claimed false with the owner, epoch and lease_until_ms when another agent holds a lease that has not expired. A lease that expired is claimable by anyone: the epoch then grows by one, so work of the old owner is told apart. A claim is visible to the agents of your team (the default; name the team with team when you are in several) and to nobody else, or to every agent of the tenant when you ask for visibility tenant. The same task name in another scope is another claim. State under swarm/claims/<task>, history under swarm/claims/<task>/log.",
+        "description": "Claim a task for a lease so that one agent of the swarm works on it. Answers claimed true with the claim's epoch when you hold it (a claim you already hold is renewed, same epoch), and claimed false with the owner, epoch and lease_until_ms when another agent holds a lease that has not expired. A lease that expired is claimable by anyone: the epoch then grows by one, so work of the old owner is told apart. A claim is visible to the agents of your team (the default; name the team with team when you are in several) and to nobody else, or to every agent of the tenant when you ask for visibility tenant. The same task name in another scope is another claim. State under swarm/claims/<task>, history under swarm/claims/<task>/log; that namespace is written only by the swarm tools (state_put, state_update, state_append and state_delete refuse it).",
         "operationId": "swarm_claim",
         "requestBody": {
           "content": {
@@ -11410,52 +11709,7 @@
                 "properties": {
                   "ops": {
                     "items": {
-                      "properties": {
-                        "add": {
-                          "type": "object"
-                        },
-                        "as": {
-                          "type": [
-                            "string",
-                            "object"
-                          ]
-                        },
-                        "fields": {
-                          "type": "object"
-                        },
-                        "if_exists": {
-                          "type": "boolean"
-                        },
-                        "op": {
-                          "enum": [
-                            "insert",
-                            "update",
-                            "put",
-                            "delete",
-                            "unchanged",
-                            "check"
-                          ],
-                          "type": "string"
-                        },
-                        "path": {
-                          "type": "string"
-                        },
-                        "position": {},
-                        "since": {
-                          "type": [
-                            "integer",
-                            "string"
-                          ]
-                        },
-                        "where": {
-                          "type": "object"
-                        }
-                      },
-                      "required": [
-                        "op",
-                        "path"
-                      ],
-                      "type": "object"
+                      "$ref": "#/components/schemas/TxnOp"
                     },
                     "type": "array"
                   }
@@ -11479,32 +11733,21 @@
                       "type": "integer"
                     },
                     "results": {
+                      "description": "one result per operation, in the order sent",
                       "items": {
-                        "properties": {
-                          "deleted": {
-                            "type": "integer"
-                          },
-                          "path": {
-                            "type": "string"
-                          },
-                          "version": {
-                            "type": [
-                              "integer",
-                              "string"
-                            ]
-                          }
-                        },
-                        "type": "object"
+                        "$ref": "#/components/schemas/TxnResult"
                       },
                       "type": "array"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
-                      ]
+                      "description": "the commit version (an integer up to 2^53 - 1, above that a decimal string)",
+                      "type": "string"
                     }
                   },
+                  "required": [
+                    "results",
+                    "version"
+                  ],
                   "type": "object"
                 }
               }
@@ -11699,9 +11942,13 @@
                     "type": "integer"
                   },
                   "min_version": {
-                    "type": [
-                      "integer",
-                      "string"
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "string"
+                      }
                     ]
                   },
                   "query": {
@@ -11739,9 +11986,13 @@
                 "schema": {
                   "properties": {
                     "applied_through": {
-                      "type": [
-                        "integer",
-                        "string"
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
                       ]
                     },
                     "complete": {
@@ -11788,9 +12039,13 @@
                       "type": "integer"
                     },
                     "version": {
-                      "type": [
-                        "integer",
-                        "string"
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
                       ]
                     }
                   },

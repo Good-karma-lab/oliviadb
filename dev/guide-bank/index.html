@@ -4839,7 +4839,7 @@ aggregate Customer {
     2 balance:  decimal(18,2)
     3 status:   enum { open = "O", closed = "C" }
 
-    child Entry [posted: timestamp desc, seq: int32] {
+    child Entry [posted: timestamp desc, seq: int32] unique {
       1 amount: decimal(18,2)
       2 ref:    string(32)                   // payment or transfer id: one entry per ref
       3 memo:   text

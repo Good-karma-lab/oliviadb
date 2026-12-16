@@ -4473,7 +4473,7 @@ and how the names and types of a schema become names and types of each language.
 <tr>
 <td>model: fields and, for tree reads, child collections</td>
 <td><code>struct Customer { id, name, .., accounts: Vec&lt;Account&gt;, cards: Vec&lt;Card&gt;, notes: Vec&lt;Note&gt; }</code></td>
-<td><code>record Customer(String id, String name, .., List&lt;Account&gt; accounts, .., Path path)</code> (the last component is the node's own path, section 4)</td>
+<td><code>record Customer(String id, String name, .., Children&lt;Account&gt; accounts, .., Path path)</code> (the last component is the node's own path, section 4)</td>
 <td><code>interface Customer { id: string; name: string; ..; accounts?: Account[] }</code></td>
 <td><code>@dataclass(frozen=True) class Customer: id: str; name: str; ..; accounts: list[Account]</code></td>
 </tr>
@@ -4488,7 +4488,7 @@ and how the names and types of a schema become names and types of each language.
 <td>node path (one node)</td>
 <td><code>CustomerPath</code></td>
 <td><code>CustomerPath</code></td>
-<td><code>CustomerRef</code></td>
+<td><code>CustomerPath</code></td>
 <td><code>CustomerPath</code></td>
 </tr>
 <tr>
@@ -4543,8 +4543,10 @@ case's fields with it, as the network API requires.</p>
 TypeScript <code>T | null</code>, Python <code>T | None</code>. The server sends <code>null</code> for an absent field; a member
 that is missing from the answer reads as absent too. A field that an older layout lacks and that
 is optional now reads as absent. <code>New&lt;T&gt;</code> takes the optional field as the "maybe" type and
-leaves an absent one out (Java's <code>newNode(..)</code> builder leaves an optional field not set absent,
-where it sets a required one to its type's default). A patch tells three things apart for an
+leaves an absent one out (Java's <code>newNode(..)</code> builder leaves an optional field not set absent;
+a required field not set is an error: <code>build()</code> throws <code>IllegalStateException</code> naming each such
+field, and the builder fills no default, no <code>""</code>, <code>0</code>, epoch or first enum member, as the Rust,
+TypeScript and Python types do not offer a <code>New</code> without it). A patch tells three things apart for an
 optional field: leave (not named), set (a value) and <strong>clear</strong>: Rust <code>AccountPatch::new().clear_nick()</code>,
 Java <code>Account.Patch.clearNick()</code>, TypeScript <code>{ set: { nick: null } }</code>, Python
 <code>Account.Patch(nick=None)</code> (the patch's fields default to the sentinel <code>UNSET</code>, so <code>None</code> is a
@@ -4754,7 +4756,7 @@ does not let the operation change (it does not compile, or for Python is absent)
 the transaction is one <code>POST /v1/txn</code>. Reads inside the closure (<code>t.get</code>) are sent at once
 and record the version they read; <code>t.update_checked(node, f)</code> reads the node, applies <code>f</code>
 to the model, and sends the difference with <code>unchanged since</code> that version (412 when another
-writer changed it; the SDK retries the closure, by default three times, only on 412).</p>
+writer changed it; the SDK retries the closure, by default three times, only on 412; in Python <code>with db.txn() as t:</code> runs its block once and raises the 412, and <code>db.run_txn(f)</code> is the form that retries).</p>
 <p>A precondition on a value: <code>t.check(node, where)</code> (<code>where</code>: field and value, or field and one
 of <code>eq</code>, <code>ne</code>, <code>gt</code>, <code>ge</code>, <code>lt</code>, <code>le</code> with a value, built from the node's generated field
 names) is sent as <code>{"op": "check", "path", "where"}</code>. It is refused (412, <code>precondition-failed</code>,
@@ -4763,8 +4765,7 @@ the node was changed. The SDK's retry of the closure on 412 is for <code>unchang
 the members <code>field</code> and <code>op</code> is the answer of a <code>check</code>, not a race, and is raised to the caller.
 A field the profile masks or hides is not offered by the generated <code>where</code>; sending it is 403.</p>
 <p>A number taken inside the transaction: <code>t.update(node, patch)</code> with an <code>add</code> returns, besides
-the operation, a <strong>bound value</strong> for each added field (<code>t.update(account, patch.add_next_seq(1))
-.bind("next_seq")</code>, spelled alike in the four languages as the SDK's naming allows), which can
+the operation, a <strong>bound value</strong> for each added field (Rust <code>t.update_as(account, patch.add_next_seq(1), "s", "next_seq")?</code>, Python <code>t.update_as(account, patch, "s", "next_seq")</code>, TypeScript <code>t.updateAs(account, patch, "s", "nextSeq")</code>: a name for the value and the field's name as a string, so a wrong field is refused when the transaction runs; Java <code>t.updateAs(account, p -&gt; p.addNextSeq(1), Ledger.Added.NEXT_SEQ)</code>: a typed field handle, so a field that cannot be bound does not compile), which can
 be a key part of a later node path of the same closure (<code>account.child(Entry.key(seq))</code>). The
 SDK sends <code>"as"</code> on the update and <code>$name</code> as that path segment (<code>POST /v1/txn</code>); the answer of
 the update holds the new values (<code>values</code>). No read is made, so no <code>unchanged</code> precondition and
@@ -4779,7 +4780,7 @@ value is a number, a key part of an integer or decimal type.</p>
   <code>native-protocol.md</code> 5). The same read therefore gives equal models over both, and the
   layout check is one. Rust's <code>get(..).rows()</code> gives the rows themselves, undecoded.</li>
 <li><strong>Java runtime interface 2.</strong> Generated Java code names the release of the generator and the
-  runtime interface number it was written for (<code>ModelType.requireRuntime("0.5.2", 2)</code>, checked
+  runtime interface number it was written for (<code>ModelType.requireRuntime("0.5.4", 2)</code>, checked
   when the generated class loads); a runtime of another interface number refuses it, naming both,
   so code generated by an older <code>oliviadb</code> is regenerated, never half-working. Number 2 is the
   shape of this section: descriptors built by <code>ModelType.of(..)</code> and <code>FieldType</code> (the ten-argument
@@ -4836,7 +4837,7 @@ card through an index, and an untyped read.</p>
 <span class="kd">let</span><span class="w"> </span><span class="n">any</span><span class="p">:</span><span class="w"> </span><span class="nc">oliviadb</span><span class="p">::</span><span class="n">Node</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">db</span><span class="p">.</span><span class="n">get_untyped</span><span class="p">(</span><span class="n">oliviadb</span><span class="p">::</span><span class="n">Path</span><span class="p">::</span><span class="n">root</span><span class="p">(</span><span class="s">"Customer"</span><span class="p">).</span><span class="n">key</span><span class="p">([</span><span class="s">"42"</span><span class="p">])).</span><span class="n">send</span><span class="p">()</span><span class="o">?</span><span class="p">;</span>
 </code></pre></div>
 <h3 id="java">Java<a class="headerlink" href="#java" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">db</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">BankHttpDb</span><span class="p">(</span><span class="n">OliviaDbClient</span><span class="p">.</span><span class="na">builder</span><span class="p">(</span><span class="n">uri</span><span class="p">).</span><span class="na">apiKey</span><span class="p">(</span><span class="n">key</span><span class="p">).</span><span class="na">build</span><span class="p">());</span><span class="w">   </span><span class="c1">// BankNativeDb(NativePool.tcp(..)) for the native protocol</span>
+<div class="highlight"><pre><span></span><code><span class="kd">var</span><span class="w"> </span><span class="n">db</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">BankDb</span><span class="p">(</span><span class="n">OliviaDbClient</span><span class="p">.</span><span class="na">builder</span><span class="p">(</span><span class="n">uri</span><span class="p">).</span><span class="na">apiKey</span><span class="p">(</span><span class="n">key</span><span class="p">).</span><span class="na">build</span><span class="p">());</span><span class="w">   </span><span class="c1">// BankHttpDb and BankNativeDb are generated only for a profile that grants a watch (section 2)</span>
 <span class="c1">// 1</span>
 <span class="n">Customer</span><span class="w"> </span><span class="n">c</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">db</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">Customer</span><span class="p">.</span><span class="na">key</span><span class="p">(</span><span class="s">"42"</span><span class="p">)).</span><span class="na">tree</span><span class="p">().</span><span class="na">send</span><span class="p">();</span>
 <span class="n">c</span><span class="p">.</span><span class="na">accounts</span><span class="p">().</span><span class="na">forEach</span><span class="p">(</span><span class="n">a</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="n">a</span><span class="p">.</span><span class="na">number</span><span class="p">()</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="s">" "</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">a</span><span class="p">.</span><span class="na">balance</span><span class="p">()));</span>

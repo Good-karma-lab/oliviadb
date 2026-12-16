@@ -4982,7 +4982,7 @@ aggregate Owner {
 <tbody>
 <tr>
 <td><code>string(n)</code></td>
-<td>text of at most <code>n</code> bytes in UTF-8, stored in a fixed width of <code>n</code> bytes</td>
+<td>text of at most <code>n</code> bytes in UTF-8, stored in a fixed width of <code>n</code> bytes. A longer value is 422 (<code>field</code>, <code>limit</code>), for a field and for a key part of a new node; a key written before the check stays readable and can be updated or deleted</td>
 </tr>
 <tr>
 <td><code>string(n, COLLATION)</code></td>
@@ -5084,8 +5084,12 @@ root's: fields, further children, variants, references.</p>
 <li>The key is in square brackets, parts separated by commas, each <code>NAME: TYPE</code> with an optional
   <code>desc</code>. A child's key orders and identifies it among the children of one parent: two
   accounts of different customers may have the same number.</li>
-<li><strong><code>unique</code></strong>: no two children of one parent have the same key. Without it a keyed child
-  allows <strong>duplicates</strong> (<code>duplicate</code> says so explicitly).</li>
+<li><strong><code>unique</code></strong>: no two children of one parent have the same key; a second insert of a key is</li>
+<li>Without <code>unique</code> a keyed child allows <strong>duplicates</strong> (<code>duplicate</code> says so explicitly): a
+  repeated key makes a twin whose path carries an ordinal (<code>Entry/R1~02</code>), a retried insert is
+  written twice, and the key alone cannot be read back. Write <code>unique</code> for a key that names one
+  node (a ledger entry, an order line); <code>oliviadb schema check</code> and <code>oliviadb profile check</code>
+  warn of a keyed child that says neither.</li>
 <li><strong><code>ordered</code></strong>, with no key: the children keep the order they were inserted in (IMS: no
   sequence field).</li>
 <li>A keyed child cannot be <code>ordered</code>, and <code>unique</code> or <code>duplicate</code> need a key.</li>

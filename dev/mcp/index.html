@@ -4990,8 +4990,9 @@ every release archive beside <code>oliviadb-server</code> (built without the <a 
 <code>--models</code> there answers that the build has no <code>models</code> feature), and in the container image
 (with them, at <code>/usr/local/bin/oliviadb-mcp</code>; the weights are mounted as for the server).
 From source: <code>cargo build --release -p oliviadb-mcp</code> (add <code>--features models</code> for <code>--models</code>).</p>
-<div class="highlight"><pre><span></span><code>oliviadb-mcp --dir DIR --tenant T --principal P [--teams a,b] [--profiles read,memory,admin] [--models] [--no-rerank]
+<div class="highlight"><pre><span></span><code>oliviadb-mcp --dir DIR --tenant T --principal P [--teams a,b] [--profiles read,memory,admin,memory_audit] [--models] [--no-rerank]
 </code></pre></div>
+<p><code>oliviadb-mcp --help</code> prints this usage and <code>--version</code> the version. A missing <code>--dir</code>, <code>--tenant</code> or <code>--principal</code>, or a <code>--profiles</code> name that is none of the four, is a usage error (exit 2) that names it.</p>
 <table>
 <thead>
 <tr>
@@ -5271,7 +5272,7 @@ completion offers only catalogue names (path types), never values.</p>
   the episode text (case-insensitive substring; the entity may instead be listed in <code>entities</code>);
   a rejection says which one is missing and the episode is kept.</li>
 <li><strong>Numbers.</strong> Trust and scores are single precision and print as such (<code>0.6</code>).</li>
-<li><strong>State.</strong> <code>state_update</code> creates the objects on the way of an <code>inc</code> or <code>set</code> path unless
+<li><strong>State.</strong> The <code>path</code> of a <code>state_update</code> operation (<code>inc</code>, <code>set</code>, <code>remove</code>) is a JSON pointer (RFC 6901): empty for the whole document, else it starts with <code>/</code> (<code>/owner</code>). A path without the slash (<code>owner</code>) is refused with 422; it used to replace the whole document. <code>state_update</code> creates the objects on the way of an <code>inc</code> or <code>set</code> path unless
   <code>create_parents</code> is false (then a missing parent is an error, as in JSON Patch). <code>state_delete</code>
   with <code>prefix</code> answers <code>deleted</code> (documents that were visible) and <code>expired_removed</code> (expired
   documents removed with them; an expired document reads as not found until it is deleted).</li>
@@ -5685,7 +5686,10 @@ delete the watch and list my watches.
   filtered (row predicates, attribute visibility) and masked (values, personal-data
   class) by the same policy.</li>
 <li>Untrusted episode text flagged by the injection guard is withheld from recall and from
-  path reads, shown only through <code>memory_expand</code> with a warning. A pack lists such items
+  path reads, shown only through <code>memory_expand</code> with a warning. Facts get the same guard: one
+  whose value, entity or attribute the guard flags, or that was written with a flagged episode,
+  is a withheld item of a pack (no entity, attribute or value in the text), a hit with
+  <code>"untrusted": true</code> and no value in <code>memory_search</code>, and a withheld value in fact listings. A pack lists such items
   last, with <code>"withheld": true</code>, and the answer of the <code>memory_remember</code> that wrote the text has
   <code>"flagged": true</code> and says so in its text, so its author knows. The guard is one of the
   built-in <a href="../models/">models</a> and is <strong>off by default</strong>: without it nothing is ever flagged, so

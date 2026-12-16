@@ -1837,6 +1837,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wildcards-patterns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wildcards: patterns
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#compile-time-split-of-watch-and-stream" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4469,6 +4480,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#wildcards-patterns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wildcards: patterns
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#compile-time-split-of-watch-and-stream" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4693,7 +4715,13 @@ is; <code>tsc --strict</code> checks it with your code.</p>
 timestamps and dates are the language's own (Python <code>datetime</code>, Java <code>Instant</code> and
 <code>LocalDate</code>, TypeScript <code>Instant</code> and <code>PlainDate</code> of the client). A tree read fills the child
 lists (<code>accounts</code>, <code>entries</code>) and sets <code>is_tree</code> (<code>isTree</code>); a node read leaves them empty (an empty
-list, in every language: check <code>is_tree</code> before you take an empty list for data).</p>
+list, in every language: check <code>is_tree</code> before you take an empty list for data). A tree read that
+was <strong>cut</strong> (by <code>each</code>, or by the 1000 nodes of a tree) leaves <code>is_tree</code> false in Rust, TypeScript and
+Python too: its lists hold only what was read, and an empty one is not "no children". The cut
+listings and where each goes on are <code>get_cuts</code> / <code>getCuts</code> / <code>send_cuts</code> (the <code>next</code> of the answer,
+the empty text for a listing the limit stopped before its first child); read them with <code>list</code> and
+<code>after</code>. Over HTTP and over the native protocol the same nodes are kept: a tree is read in key order,
+which is the order of the child types as the schema declares them, not the order of their names.</p>
 <p>A masked value is shown as a string. A masked number, decimal or date (<code>****</code>) is a decode error
 naming the field in every language; a masked text field is text like any other (the answer has no
 marker for it, for example <code>********lace</code>), so no client can tell it: generate the code with the
@@ -5105,7 +5133,7 @@ java<span class="w"> </span>-Djavax.net.ssl.trustStore<span class="o">=</span>ol
 <li><strong>Reads</strong> take typed paths: <code>get(path)</code> (a node; with <code>tree</code> its subtree; with <code>as_of</code> at a
   version), <code>list(collection)</code> (a page; <code>after</code>, <code>to</code>, <code>prefix</code>, <code>limit</code>; give a page's <code>next</code>
   back as <code>after</code> for the next one), <code>lookup(Index.name(parts))</code> (a <code>unique</code> index gives the
-  record's root or none, another index a list of hits), <code>search</code> where the profile grants it.</li>
+  record's root or none, another index every hit: pages of the server are followed with <code>next</code> until there is none, so 150 hits are 150, not the first 100; Rust 0.5.4. Where a client's <code>lookup</code> still returns only the first page, use its page call (<code>after</code>, <code>limit</code>) and give <code>next</code> back), <code>search</code> where the profile grants it.</li>
 <li><strong>Cut trees.</strong> A tree read stops at 1000 nodes, and <code>each(n)</code> keeps <code>n</code> children of every
   listing; the listings either cut are named with the position to go on from. Java:
   <code>Children.page(account.entries())</code> (a <code>Page</code> whose <code>next()</code> goes to <code>afterNext</code>). Rust:
@@ -5161,10 +5189,13 @@ java<span class="w"> </span>-Djavax.net.ssl.trustStore<span class="o">=</span>ol
   adds to numbers: <code>add</code> changes a value relative to the stored one, in the transaction, without
   a read first), <code>delete(path)</code> where granted. In Java, name a new node's fields with
   <code>Account.newNode("A-3").currency("EUR").build()</code> rather than positional arguments.
-  Pass the key parts in schema order and choose each variant case explicitly. Omitted
-  scalar fields get their schema type defaults (for an account, <code>0.00</code> and the first status
-  member). The builder supplies these fields in the insert; it does not depend on the
-  server accepting omitted fields. The positional <code>New</code> constructor still works.</li>
+  Pass the key parts in schema order and choose each variant case explicitly. <code>build()</code> throws
+  <code>IllegalStateException("missing required fields balance, status")</code> for every required field
+  that was not set: no builder field has an initial value, and the builder never fills one with its type's default (<code>""</code>, <code>0</code>, the epoch,
+  the first enum member, which is often a real state such as <code>open</code>), as the other languages do
+  not compile an insert that leaves one out. An <code>optional</code> field not set is absent, and the
+  component of <code>New</code> that holds it is <code>@Nullable</code>. The positional <code>New</code> constructor takes every
+  field.</li>
 <li><strong>Models in a web handler.</strong> A Python model is a frozen dataclass and a TypeScript model a plain
   object with <code>bigint</code> and <code>Decimal</code> fields, which a JSON encoder does not know. FastAPI (and
   anything that calls <code>json.dumps</code>) needs nothing more than the helper: <code>json.dumps(model,
@@ -5179,7 +5210,9 @@ java<span class="w"> </span>-Djavax.net.ssl.trustStore<span class="o">=</span>ol
   <code>insert</code> and an <code>update</code> that may change every field of the new node (an update of a node that
   exists sends them all), on a keyed type with unique keys; otherwise it does not compile (in Python it
   is absent). As with every write, one that was sent and got no answer is never sent again by the
-  client (<code>OutcomeUnknown</code>): read the node, then decide. In Java <code>db.put(path, coll, node)</code> takes a
+  client (<code>OutcomeUnknown</code>): read the node, then decide. A put of a node that exists writes the whole
+  node, so an optional field given as <code>None</code> (<code>null</code>, or <code>undefined</code> or left out in TypeScript) is
+  <strong>cleared</strong>, as an insert leaves it absent; the clients send it as <code>null</code>. In Java <code>db.put(path, coll, node)</code> takes a
   collection that implements <code>CanPut</code> (generated on the same condition, so a <code>put</code> the profile does not
   grant does not compile); <code>written.op()</code> says <code>insert</code> or <code>update</code>.</li>
 <li><strong><code>txn</code></strong> collects operations and sends them as one transaction, all or none, over any
@@ -5458,6 +5491,20 @@ traceparent from the current OpenTelemetry span and log the status and duration 
 call, then show that a slow request appears under my span.
 </code></pre></div>
 </div>
+<h2 id="wildcards-patterns">Wildcards: patterns<a class="headerlink" href="#wildcards-patterns" title="Permanent link">&para;</a></h2>
+<p>A watch names the nodes it follows by a path with <code>*</code> for the key of one or more levels
+(<code>watch Customer/*/Account/*/Posting</code>). The generated code has a <strong>pattern</strong> type for every node
+type, for that and nothing else: <code>Customer.any()</code> is every customer, <code>Customer.any().accounts()</code>
+every account list, <code>.any()</code> on a list is any one account, so
+<code>Customer.any().accounts().any().postings()</code> is the postings of every account of every customer.
+Under a concrete parent a list has <code>any()</code> too (<code>Customer.key("C1").accounts().any()</code>; Rust:
+<code>Customer::key("C1").accounts().any()</code>).</p>
+<p>A pattern is not a node path: it has none of the get, update and delete members, so
+<code>db.delete(Customer.any())</code> does not compile (Python: <code>TypeError</code> at run time, <code>mypy</code> refuses it),
+and only <code>watch</code>, <code>watchStream</code> and <code>changes</code> take it. The key <code>"*"</code> is never a wildcard: a typed
+path with <code>"*"</code> as a key part names the node whose key is the text <code>*</code> (<code>%2A</code>), and a watch of such
+a path is refused with an error that points to patterns, because no grant names it and the server
+would accept it and deliver nothing.</p>
 <h2 id="compile-time-split-of-watch-and-stream">Compile-time split of watch and stream<a class="headerlink" href="#compile-time-split-of-watch-and-stream" title="Permanent link">&para;</a></h2>
 <p>In Java the change stream and the batch of changes are different classes
 (<code>BankHttpDb.watch(..).send()</code>, <code>BankNativeDb.watch(..).stream()</code>), so the wrong one does not
@@ -5565,7 +5612,7 @@ sent:</p>
 <tr>
 <td>TypeScript</td>
 <td><code>encodeFields</code> (<code>checkLimit</code>)</td>
-<td>each field description has <code>limit: "string(20)"</code>, and <code>New&lt;Type&gt;Schema</code> is the JSON Schema (draft 2020-12) of the new node's JSON form (<code>maxLength</code>, <code>pattern</code> of a decimal's fraction digits, <code>minimum</code>/<code>maximum</code>, <code>x-oliviadb-limit</code> with the exact limit)</td>
+<td>each field description has <code>limit: "string(20)"</code>, and <code>New&lt;Type&gt;Schema</code> is the JSON Schema (draft 2020-12) of the new node's JSON form (<code>maxLength</code>, <code>pattern</code> of a decimal's fraction digits, <code>minimum</code>/<code>maximum</code>, <code>x-oliviadb-limit</code> with the exact limit). An optional field also accepts <code>null</code>; a 64-bit integer (and a <code>uint32</code>) is a decimal string or a number within 2^53 (no bound is written as a number a JavaScript number would round), so the schema accepts the values the server accepts; the range of the string form is checked by the server</td>
 </tr>
 <tr>
 <td>Rust</td>

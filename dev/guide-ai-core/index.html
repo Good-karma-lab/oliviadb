@@ -4821,8 +4821,10 @@ air-gapped environment. Steps 1 and 2 run live against <code>oliviadb-server</co
 </table>
 <div class="admonition note">
 <p class="admonition-title">Where the injection detector applies</p>
-<p>The prompt-injection guard scores <strong>agent-memory episodes</strong> at write time
-(<code>POST /v1/memory/remember</code> and MCP <code>memory_remember</code>). There is no per-field injection
+<p>The prompt-injection guard scores <strong>agent-memory episodes and facts</strong> at write time
+(<code>POST /v1/memory/remember</code>, <code>POST /v1/memory/facts</code> and MCP <code>memory_remember</code>, <code>memory_assert</code>):
+a fact is scored on its value and on its entity and attribute names, and a fact written with a
+flagged episode is flagged with it. There is no per-field injection
 detector on native aggregate fields: protect aggregate fields with access profiles
 (<code>fields(...)</code>, <code>except</code>, <code>rows</code>, <code>mask</code>, <code>pii masked</code>) and always treat retrieved text as
 untrusted data rather than instructions.</p>
@@ -5289,7 +5291,10 @@ enable <code>guard</code> or <code>masker</code> for <code>send_masked</code>):<
   exclusive with <code>OLIVIADB_MODELS</code>).</li>
 <li>Monitor health via <code>GET /v1/admin/stats</code> (<code>models.embedder</code> / <code>models.reranker</code>: <code>calls</code>,
   <code>failures</code>, <code>consecutive_failures</code>, <code>last_error</code>) and <code>/healthz</code> / <code>/readyz</code> (<code>models_failing</code>
-  appears after 3 consecutive failures).</li>
+  appears after 3 consecutive failures; it names the role, the model id and the count only, since the
+  probes need no authentication). An error to a caller names the service by its role ("the embedder
+  model service answered 400"), never its address or its answer; the address and the first 300
+  bytes of the answer go to the server's log.</li>
 </ul>
 <p>For complete runnable LiteLLM and Ollama examples tested in CI (<code>guide-models</code>), see
 <a href="../models/#your-own-models-openai-compatible-litellm-bedrock">Models: your own models</a>.</p>

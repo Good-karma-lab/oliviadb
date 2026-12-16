@@ -3945,6 +3945,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#054-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.4] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.4] - 2026-12-16">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#fixed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fixed
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#052-2026-12-15" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3968,7 +3996,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#fixed" class="md-nav__link">
+  <a href="#fixed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -4029,7 +4057,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#fixed_1" class="md-nav__link">
+  <a href="#fixed_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -4754,6 +4782,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#054-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.4] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.4] - 2026-12-16">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#fixed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fixed
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#052-2026-12-15" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4777,7 +4833,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#fixed" class="md-nav__link">
+  <a href="#fixed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -4838,7 +4894,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#fixed_1" class="md-nav__link">
+  <a href="#fixed_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -5206,11 +5262,27 @@
 <a href="https://keepachangelog.com/en/1.1.0/">Keep a Changelog</a>. Format versions are in the
 documents themselves; <code>COMPATIBILITY.md</code> maps them to releases.</p>
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="054-2026-12-16">[0.5.4] - 2026-12-16<a class="headerlink" href="#054-2026-12-16" title="Permanent link">&para;</a></h2>
+<h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
+<ul>
+<li><code>server-limits.md</code> 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries <code>retry-after-ms</code> and <code>retry_after_ms</code> with the exact wait. Refs OliviaDB/oliviadb#319.</li>
+<li><code>native-protocol.md</code> 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after <code>parent</code> (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.</li>
+<li>OpenAPI: <code>POST /v1/txn</code> has typed operations (<code>TxnOp</code>, one schema per <code>op</code>, discriminated by <code>op</code>) and results (<code>TxnResult</code>: <code>op</code>, <code>path</code>, <code>deleted</code>, <code>values</code>, <code>value</code>); versions are decimal strings; a schema with two types is a <code>oneOf</code> (generators refuse the array form); the <code>{path}</code> of <code>/v1/aggregates/{path}</code> may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.</li>
+<li><code>native-protocol.md</code> 4.5 and the OpenAPI: an index lookup in count mode takes <code>limit</code> as visible hits (entries the caller may see), <code>scanned</code> equals <code>count</code>, a <code>next</code> that follows an entry the caller was not shown is opaque or sealed, and a lookup on an index over a masked, excluded or not-<code>get</code>-granted field is refused with 403. Refs OliviaDB/oliviadb#302.</li>
+<li>OpenAPI: <code>memory_feedback</code> says feedback is per principal and an item is credited once per principal per hour; <code>swarm_claim</code> says the claims namespace is written only by the swarm tools. Refs OliviaDB/oliviadb#302, OliviaDB/oliviadb#285.</li>
+<li><code>COMPATIBILITY.md</code>: C ABI 19 for 0.5.0, 0.5.1 and 0.5.2 (the rows said 16), with rules for ABI 18 and 19. Refs OliviaDB/oliviadb#303.</li>
+<li><code>sdk-dsl.md</code>: the Java builder refuses an unset required field and fills no default (#248); the generated forms are the ones the code generates (Java <code>Children&lt;Account&gt;</code>, the TypeScript node path <code>CustomerPath</code>, the bound value of an <code>add</code> in each language, <code>BankDb</code>); Python <code>with db.txn()</code> runs once. Refs OliviaDB/oliviadb#262, OliviaDB/oliviadb#264.</li>
+<li><code>schema.md</code> 4.5: a regrouped database is unloaded and reloaded with <code>oliviadb extract</code> and <code>oliviadb load</code> (there is no <code>oliviadb ims export</code> or <code>import</code>). Refs OliviaDB/oliviadb#290.</li>
+<li><code>schema/examples/bank.olv</code>: the keyed child <code>Txn</code> is declared <code>duplicate</code> (its twins are the example's intent: the core's codegen tests read them), which the warning for a keyed child with neither <code>unique</code> nor <code>duplicate</code> asked for. Refs OliviaDB/oliviadb#247.</li>
+</ul>
 <h2 id="052-2026-12-15">[0.5.2] - 2026-12-15<a class="headerlink" href="#052-2026-12-15" title="Permanent link">&para;</a></h2>
 <p>No specification change; the compatibility row names the 0.5.2 releases.</p>
 <h2 id="051-2026-12-15">[0.5.1] - 2026-12-15<a class="headerlink" href="#051-2026-12-15" title="Permanent link">&para;</a></h2>
-<h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
+<h3 id="fixed_1">Fixed<a class="headerlink" href="#fixed_1" title="Permanent link">&para;</a></h3>
 <ul>
+<li><code>server-limits.md</code> 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries <code>retry-after-ms</code> and <code>retry_after_ms</code> with the exact wait. Refs OliviaDB/oliviadb#319.</li>
+<li><code>native-protocol.md</code> 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after <code>parent</code> (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.</li>
+<li>OpenAPI: <code>POST /v1/txn</code> has typed operations (<code>TxnOp</code>, one schema per <code>op</code>, discriminated by <code>op</code>) and results (<code>TxnResult</code>: <code>op</code>, <code>path</code>, <code>deleted</code>, <code>values</code>, <code>value</code>); versions are decimal strings; a schema with two types is a <code>oneOf</code> (generators refuse the array form); the <code>{path}</code> of <code>/v1/aggregates/{path}</code> may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.</li>
 <li>OpenAPI: the "erase a data subject" summary no longer says that every copy becomes unreadable: the key is destroyed, so the store and later backups cannot be decrypted, while an earlier backup of the keys still holds it. Refs OliviaDB/oliviadb#227</li>
 <li>OpenAPI: the 200 answer of <code>GET /v1/aggregates/{path}</code> accepts the <code>count</code> and <code>aggregate</code> answers
   (<code>{count, scanned, next, version[, aggregate]}</code>), and <code>NativeNode</code> has the <code>next</code> map of a cut tree. Refs OliviaDB/oliviadb#230.</li>
@@ -5305,8 +5377,11 @@ documents themselves; <code>COMPATIBILITY.md</code> maps them to releases.</p>
 <li>Vector search: adaptive breadth without <code>ef_search</code>, and <code>complete: false</code> when a filter leaves too few
   candidates in a large tenant.</li>
 </ul>
-<h3 id="fixed_1">Fixed<a class="headerlink" href="#fixed_1" title="Permanent link">&para;</a></h3>
+<h3 id="fixed_2">Fixed<a class="headerlink" href="#fixed_2" title="Permanent link">&para;</a></h3>
 <ul>
+<li><code>server-limits.md</code> 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries <code>retry-after-ms</code> and <code>retry_after_ms</code> with the exact wait. Refs OliviaDB/oliviadb#319.</li>
+<li><code>native-protocol.md</code> 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after <code>parent</code> (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.</li>
+<li>OpenAPI: <code>POST /v1/txn</code> has typed operations (<code>TxnOp</code>, one schema per <code>op</code>, discriminated by <code>op</code>) and results (<code>TxnResult</code>: <code>op</code>, <code>path</code>, <code>deleted</code>, <code>values</code>, <code>value</code>); versions are decimal strings; a schema with two types is a <code>oneOf</code> (generators refuse the array form); the <code>{path}</code> of <code>/v1/aggregates/{path}</code> may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.</li>
 <li><code>native-protocol.md</code>: <code>ROWS</code> head lists every flag bit and the order of its fields (async state, tokens, cuts).
   Refs OliviaDB/oliviadb#84.</li>
 <li><code>path-keys.md</code>: a new twin whose ordinal would exceed 1,024 bytes is refused. Refs OliviaDB/oliviadb#126.</li>

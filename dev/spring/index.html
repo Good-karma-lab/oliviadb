@@ -4963,8 +4963,23 @@ with both sides, <code>fail</code> stops the application from starting, <code>of
 that agree are not taken as proof: the generated class also lists the layout id of every node type
 (<code>ShopDb.LAYOUTS</code>), the catalog gives the current one of each type the caller's profile shows, and a
 type whose layout differs is named (a field changed without a new schema version). A server that does
-not report its schema (older than this release) and a <code>native-address</code> without <code>url</code> are not
-checked.</p>
+not report its schema (older than this release) is not checked.</p>
+<ul>
+<li><strong>A server that is not up.</strong> With <code>warn</code> the application starts and logs that the check was not
+  done (the lazy start of <code>connect-on-start=false</code> works with the default). With <code>fail</code> it does not
+  start: a check that was asked for and cannot run (the server does not answer, there is no
+  connection to ask, or the <code>db-class</code> declares no <code>SCHEMA</code> and <code>VERSION</code>) is an error that says
+  why, never a silent pass.</li>
+<li><strong>Only <code>native-address</code>.</strong> The native protocol has no catalog. The check asks the server's layout
+  registry for every layout id the code lists (<code>GET /v1/layouts/{id}</code> over the protocol): a layout the
+  server does not know means the code was generated from a schema that is not deployed, and <code>fail</code>
+  stops the start. A schema that is newer than the code is not seen this way, because the registry
+  keeps the layouts of older versions (the generated code reads them): set <code>url</code> as well to compare
+  versions.</li>
+<li><strong><code>db-class</code> of the native or HTTP class.</strong> <code>&lt;Schema&gt;NativeDb</code> and <code>&lt;Schema&gt;HttpDb</code> (written when a
+  profile has a <code>watch</code>) declare <code>SCHEMA</code>, <code>VERSION</code> and <code>LAYOUTS</code> like <code>&lt;Schema&gt;Db</code>; code generated
+  before that is checked through the <code>&lt;Schema&gt;Db</code> of the same package.</li>
+</ul>
 <p>The DL/I side reads every <code>*.dbd</code> (then every <code>*.psb</code>) under <code>oliviadb.library</code>. This DBD
 describes parts and the stock of each part:</p>
 <!-- test: guide-spring/src/main/resources/dli/PARTDB.dbd -->
@@ -5267,7 +5282,7 @@ oliviadb.client.requests timer on /actuator.
 <tr>
 <td><code>oliviadb.client.schema-check</code></td>
 <td><code>warn</code></td>
-<td>At startup, with <code>url</code>: <code>off</code>, <code>warn</code> or <code>fail</code> when the server serves another schema name or version than the <code>db-class</code> was generated from</td>
+<td>At startup: <code>off</code>, <code>warn</code> or <code>fail</code> when the server serves another schema name or version than the <code>db-class</code> was generated from (with <code>url</code>), or does not know its layouts (with only <code>native-address</code>); <code>fail</code> also stops the start when the check cannot run</td>
 </tr>
 <tr>
 <td><code>oliviadb.data-dir</code></td>
@@ -5322,14 +5337,77 @@ oliviadb.client.requests timer on /actuator.
   commit: all or none. A write of the template inside the other manager's transaction, or in a
   read-only one, is refused instead of being sent on its own. What one transaction may write is
   the profile's <code>txn scope</code> (one aggregate record unless it says <code>cross</code>).</li>
+<li><strong>Reactive return types are refused.</strong> <code>aggregateTransactionManager</code> is not a reactive
+  transaction manager: its transaction belongs to the calling thread, while the writes of a
+  method that returns a <code>Mono</code>, <code>Flux</code> or other reactive type run later, at subscription, on other
+  threads. <code>@Transactional</code> on such a method fails at the call with <code>IllegalTransactionStateException</code>
+  ("AggregateTransactionManager is not reactive") instead of committing an empty transaction around
+  the assembly of the pipeline and leaving the writes outside any transaction. In a WebFlux
+  application make the method return a plain value (run it on <code>Schedulers.boundedElastic()</code>), or
+  open the transaction inside the pipeline with <code>AggregateTransactionManager.executeAndReturnCommit</code>.
+  The check finds the method by the name Spring gives the transaction (<code>Class.method</code>): an overload
+  with a reactive return type refuses the others of the same name too.</li>
 <li><strong>Nested.</strong> <code>PROPAGATION_NESTED</code> inside a transaction is refused with
   <code>NestedTransactionNotSupportedException</code>: it needs savepoints, which the server does not
   have. Use REQUIRED to join the outer transaction, or REQUIRES_NEW for an independent one.</li>
+<li><strong>Reads are outside the transaction.</strong> Only the writes are held and sent at commit. A read in
+  the method (the template's <code>get</code>, <code>find</code>, <code>tree</code>, <code>list</code>, a repository's <code>findById</code>) goes to the
+  server at once: it sees what is committed, not the writes of the same transaction, and two reads
+  of one transaction may see different versions. There is no read-your-writes and no snapshot for
+  the transaction. Where the method must act on what it read, put the condition in the commit:
+  <code>unchangedSince</code> (below) or a <code>check</code> of the transaction.</li>
 <li><strong>Optimistic checks.</strong> <code>AggregateTemplate.unchangedSince(path, version)</code> makes the commit
   depend on a node being as it was at <code>version</code> (from <code>getVersioned</code>).</li>
-<li><strong>DL/I.</strong> Commit is the sync point; rollback ends the programs abnormally, so their updates
-  are discarded. Read-only transactions run the read-only program (PROCOPT=G).</li>
+<li><strong>Exceptions.</strong> A refusal of the server is the same Spring exception at a commit, in a
+  repository and in a <code>@Repository</code> bean (<code>AggregateExceptionTranslator</code>, a
+  <code>PersistenceExceptionTranslator</code> that the starter registers); the server's exception is its cause:</li>
 </ul>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Exception</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>403</td>
+<td><code>PermissionDeniedDataAccessException</code></td>
+</tr>
+<tr>
+<td>404</td>
+<td><code>DataRetrievalFailureException</code></td>
+</tr>
+<tr>
+<td>409</td>
+<td><code>DuplicateKeyException</code></td>
+</tr>
+<tr>
+<td>412, 410</td>
+<td><code>OptimisticLockingFailureException</code> (the node changed since it was read, or the version is older than the history kept)</td>
+</tr>
+<tr>
+<td>412 of a failed <code>check</code></td>
+<td><code>ConditionFailedException</code>, a subtype of the one above: <code>field()</code>, <code>path()</code>, <code>expected()</code>. A refusal of the data ("account closed", "insufficient funds"), not a lost update: catch it first</td>
+</tr>
+<tr>
+<td>400, 413, 422</td>
+<td><code>InvalidDataAccessApiUsageException</code></td>
+</tr>
+<tr>
+<td>429, 503</td>
+<td><code>TransientDataAccessResourceException</code> (nothing was applied; try again later)</td>
+</tr>
+<tr>
+<td>others, 504 (outcome unknown)</td>
+<td><code>DataAccessResourceFailureException</code></td>
+</tr>
+</tbody>
+</table>
+<p>The template's own reads throw the client's <code>OliviaDbException</code> (its subtype says the same), as
+  <code>AggregateTemplate</code> documents.
+* <strong>DL/I.</strong> Commit is the sync point; rollback ends the programs abnormally, so their updates
+  are discarded. Read-only transactions run the read-only program (PROCOPT=G).</p>
 <h2 id="spring-data-repositories-for-typed-aggregates">Spring Data repositories for typed aggregates<a class="headerlink" href="#spring-data-repositories-for-typed-aggregates" title="Permanent link">&para;</a></h2>
 <p>Add <code>com.olivia-db:spring-data-oliviadb</code> alongside the starter and annotate a configuration class
 with <code>@EnableAggregateRepositories</code> to declare <code>com.oliviadb.data.aggregate.AggregateRepository&lt;M, ID&gt;</code>
@@ -5342,8 +5420,26 @@ interfaces for typed aggregate roots (<code>ListCrudRepository</code> and <code>
 </ul>
 <div class="highlight"><pre><span></span><code>oliviadb<span class="w"> </span>codegen<span class="w"> </span>shop.olv<span class="w"> </span>--lang<span class="w"> </span>java<span class="w"> </span>--profile<span class="w"> </span>app<span class="w"> </span>--spring<span class="w"> </span>--out<span class="w"> </span>src/main/java
 </code></pre></div>
+<p>A root that gets no repository is named with the reason, one line each: <code>--spring: no repository
+  for Shelf: the profile has no</code>delete<code>grant on it</code>. The reasons are a key of more than one
+  part, a twin, a missing <code>get</code>, <code>list</code>, <code>insert</code>, <code>delete</code> or <code>update</code> grant, an <code>update</code> that
+  does not cover the fields of an insert, a variant that reads and writes differently, and an
+  insert field that is masked.</p>
 <ul>
-<li><strong>Optimistic locking (<code>@Version</code>).</strong> A <code>Long</code> or <code>long</code> property annotated with Spring Data's
+<li><strong>Reads need no <code>as_of allowed</code>.</strong> <code>count()</code>, <code>findAll()</code>, <code>streamAll()</code>, the pages of
+  <code>findAll(Pageable)</code>, a <code>Window</code> and the derived queries (<code>findByIdStartingWith</code>,
+  <code>findByIdBetween</code>) read each page after the first at the first page's version when the profile
+  allows reads as of a version, and without it when it does not (the server's 403 for <code>as_of</code> is
+  answered by reading again without it). Without the grant the pages are not one snapshot: a node
+  written meanwhile may be read or missed; grant <code>as_of allowed</code> where one snapshot matters.
+  <code>findAllAfter(cursor, limit, version)</code> and <code>@AsOf</code> ask for a version and need the grant.</li>
+<li>
+<p><strong>Key ranges are in the server's order.</strong> <code>findByIdBetween</code> compares string keys by their UTF-8
+  bytes, as the server orders them, not by <code>String.compareTo</code> (UTF-16 units, which puts U+1F600
+  before U+E000).</p>
+</li>
+<li>
+<p><strong>Optimistic locking (<code>@Version</code>).</strong> A <code>Long</code> or <code>long</code> property annotated with Spring Data's
   <code>@org.springframework.data.annotation.Version</code> (<a href="https://docs.spring.io/spring-data/commons/reference/object-mapping.html">Spring Data Commons Reference, Object Mapping</a>)
   is automatically populated with the node's server commit version on reads (<code>findById</code>, listings,
   scroll windows) and after standalone <code>save</code>/<code>saveAll</code> commits, and automatically adds
@@ -5354,11 +5450,23 @@ interfaces for typed aggregate roots (<code>ListCrudRepository</code> and <code>
   an entity that is <code>Persistable</code> and new, or whose <code>@Version</code> is <code>null</code> (<code>0</code> for a primitive), is
   inserted, and an insert of a key that exists fails with <code>DuplicateKeyException</code> and writes
   nothing; any other entity is an update of the stored node. An entity without <code>@Version</code> and
-  without <code>Persistable</code> carries nothing that tells it from a stored one (the application assigns
-  the id), so its <code>save</code> stays an upsert.
+  without <code>Persistable</code> (a generated record has no version component) carries nothing that tells
+  it from a stored one (the application assigns the id), so <code>save</code> inserts it: an existing key is
+  a <code>DuplicateKeyException</code> and the stored aggregate is not touched, never a silent overwrite.
+  <code>save</code> of a new entity writes the whole aggregate it holds: the root and then the children of the
+  model, in the same transaction, for every child type the profile may insert (the generated
+  mapping does it with <code>withChildren</code>). A child type the profile cannot insert as the model was read
+  (no <code>insert</code> grant, a key the server assigns, fields that differ) makes <code>save</code> fail with
+  <code>InvalidDataAccessApiUsageException</code> when the entity holds any of it; a hand-written mapping
+  without <code>withChildren</code> refuses an entity that holds children. Nothing is dropped silently.
+  <code>upsert(entity)</code> and <code>upsertAll(entities)</code> are the calls that write the root over what is stored
+  (the transaction's <code>put</code>: the fields the model has are set, the children are not replaced), also
+  for an entity that has a version (which is then sent as the condition). To update with a check,
+  add a <code>Long @Version</code> component to a record of your own, or implement <code>Persistable</code>.
   The version a listed node carries is the version of the listing's snapshot, the one it was read
   as it is. The server states no other version of a node (a <code>GET</code> of it answers the snapshot's too),
-  and <code>unchangedSince</code> at that version is exactly "unchanged since it was read".</li>
+  and <code>unchangedSince</code> at that version is exactly "unchanged since it was read".</p>
+</li>
 <li><strong>Auditing (<code>AuditorAware</code>).</strong> Properties annotated with <code>@CreatedDate</code>, <code>@LastModifiedDate</code>,
   <code>@CreatedBy</code>, and <code>@LastModifiedBy</code> (<a href="https://docs.spring.io/spring-data/commons/reference/auditing.html">Spring Data Commons Reference, Auditing</a>)
   are populated on <code>save</code> and <code>saveAll</code> (for both Java records and mutable classes) using an
@@ -5384,7 +5492,7 @@ Reference, Service Connections</a>):</p>
 <span class="kd">class</span> <span class="nc">ShopTest</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="nd">@Container</span>
 <span class="w">    </span><span class="nd">@ServiceConnection</span>
-<span class="w">    </span><span class="kd">static</span><span class="w"> </span><span class="n">OliviaDbContainer</span><span class="w"> </span><span class="n">db</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">OliviaDbContainer</span><span class="p">(</span><span class="s">"ghcr.io/oliviadb/oliviadb:0.5.2"</span><span class="p">)</span>
+<span class="w">    </span><span class="kd">static</span><span class="w"> </span><span class="n">OliviaDbContainer</span><span class="w"> </span><span class="n">db</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">OliviaDbContainer</span><span class="p">(</span><span class="s">"ghcr.io/oliviadb/oliviadb:0.5.4"</span><span class="p">)</span>
 <span class="w">            </span><span class="p">.</span><span class="na">withSchema</span><span class="p">(</span><span class="n">Path</span><span class="p">.</span><span class="na">of</span><span class="p">(</span><span class="s">"src/main/resources/shop.olv"</span><span class="p">))</span>
 <span class="w">            </span><span class="p">.</span><span class="na">withKey</span><span class="p">(</span><span class="s">"app"</span><span class="p">,</span><span class="w"> </span><span class="n">Map</span><span class="p">.</span><span class="na">of</span><span class="p">());</span>
 <span class="p">}</span>
@@ -5411,8 +5519,11 @@ decode the bytes by it, and <code>oliviadb layouts list</code> shows where it ca
 copybooks</a>). Nothing is registered by hand.</p>
 <h2 id="health-and-metrics">Health and metrics<a class="headerlink" href="#health-and-metrics" title="Permanent link">&para;</a></h2>
 <ul>
-<li><code>oliviaDbClient</code>: up when the server's <code>GET /readyz</code> answers 200; with a native connection,
-  down when that connection has closed.</li>
+<li><code>oliviaDbClient</code>: up when the server's <code>GET /readyz</code> answers 200 and an authenticated read of
+  the data catalog (<code>GET /v1/data/catalog</code>) succeeds with the client's key (down, with the detail
+  <code>httpCatalogStatus</code>, when the catalog read is refused); with a native connection, a native pool is
+  connected first (it reconnects if it has to) and the indicator is down when that connection
+  is closed.</li>
 <li><code>oliviaDb</code>: up while the store directory exists and is writable (details: the directory, its
   free bytes).</li>
 <li><code>oliviadb.client.requests</code>: a timer per request of the typed client, tagged <code>operation</code>

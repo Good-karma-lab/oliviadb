@@ -4579,7 +4579,8 @@ check` and `oliviadb schema plan` and show their warn lines.
 <h2 id="unbounded-children-and-tree-reads">Unbounded children and tree reads<a class="headerlink" href="#unbounded-children-and-tree-reads" title="Permanent link">&para;</a></h2>
 <p>A tree read (<code>?tree=true</code>) returns a record with its subtree, at most
 <strong>1000 nodes</strong> below the requested node (the node itself is not counted), not per listing; a bigger tree is cut at 1000 and its
-<code>next</code> member names each listing that was stopped, with the position to continue from. Children that grow with time (entries of
+<code>next</code> member names each listing that was stopped, with the position to continue from (the typed
+clients then report <code>is_tree</code> false: a list in a cut tree is not complete). Children that grow with time (entries of
 an account, notes of a customer) pass that limit in production although every test passed.
 Design for it:</p>
 <ul>

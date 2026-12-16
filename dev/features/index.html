@@ -5750,7 +5750,7 @@ server over the native protocol.</figcaption>
 </tr>
 <tr>
 <td><strong>Group commit</strong></td>
-<td>a sync point writes its unit of work to the log without syncing; one log sync makes every commit before it durable; the call returns, and the locks go, only once its commit is durable</td>
+<td>a sync point writes its unit of work to the log without syncing; one log sync makes every commit before it durable; a DL/I sync point returns, and its program-isolation locks go, only once its commit is durable. Native aggregates, agent state and agent memory also group their syncs, but their transactions hold no locks and their readers do not wait: a commit is visible to other readers and to change streams as soon as it is appended, up to one group-commit interval (at most 2 ms of waiting, plus the log sync itself) before it is durable, and the writer is told it succeeded only after it is durable. A crash in that window can lose a commit that another reader or a change stream consumer has already seen, and whose writer was never answered</td>
 <td>always on, in process and through the server; there is no switch</td>
 </tr>
 </tbody>

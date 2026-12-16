@@ -3078,6 +3078,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#c-abi-version-19-independent-reads-over-distinct-database-pcbs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        C ABI version 19: independent reads over distinct database PCBs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#a-dli-backend-interface-for-an-existing-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4922,6 +4933,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#c-abi-version-19-independent-reads-over-distinct-database-pcbs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        C ABI version 19: independent reads over distinct database PCBs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#a-dli-backend-interface-for-an-existing-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5030,13 +5052,14 @@ terminate or abort at step end. Keep our DL/I tests and show they pass unchanged
 </code></pre></div>
 </div>
 <h2 id="c-abi-versions">C ABI versions<a class="headerlink" href="#c-abi-versions" title="Permanent link">&para;</a></h2>
-<p><code>oliviadb_abi_version()</code> returns 18. Versions only add: a host built against an older version
+<p><code>oliviadb_abi_version()</code> returns 19. Versions only add: a host built against an older version
 keeps working. Each version's section below says what it added: 2 host-owned masks, calls
 with lengths, randomizers with context, mapped databases, data sets, unload and reload; 3
 online use (several programs and threads); 4 the replica; 5 HALDB; 6 layouts; 7 BKO= and the
 batch log; 8 extensions; 9 OliviaDB names; 10 the local call path; 11 exit routines; 12 the
 AIB, INQY, STAT and SNAP; 13 callers without the variadic convention; 14 client mode; 15 BMPs
-and the partition order of a selection exit.</p>
+and the partition order of a selection exit; 16 the layout of a call site; 17 ordered database-call
+groups; 18 a group closed by a commit point; 19 independent reads over distinct database PCBs.</p>
 <p>The sections below are the reference, interface by interface and version by version.</p>
 <h2 id="rust-api">Rust API<a class="headerlink" href="#rust-api" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><span class="k">use</span><span class="w"> </span><span class="n">oliviadb_dli</span><span class="p">::{</span><span class="n">System</span><span class="p">,</span><span class="w"> </span><span class="n">Runtime</span><span class="p">,</span><span class="w"> </span><span class="n">PcbRef</span><span class="p">,</span><span class="w"> </span><span class="n">Status</span><span class="p">};</span>
@@ -5876,6 +5899,10 @@ calls to the server when told to.</p>
 <td><code>host:port</code> (the native protocol over TLS, ALPN <code>oliviadb/1</code>) or <code>unix:/path</code> (a Unix socket of the server's host)</td>
 </tr>
 <tr>
+<td><code>OLIVIADB_DLI_OPEN_TIMEOUT_MS</code></td>
+<td>how long the open waits for the server's answers to the handshake (default 10000). A socket whose other end is not the DL/I server's client address (the <code>oliviadb serve --local</code> socket is) fails the open with the reason instead of waiting</td>
+</tr>
+<tr>
 <td><code>OLIVIADB_DLI_KEY</code>, <code>OLIVIADB_DLI_KEY_FILE</code></td>
 <td>the API key; the file form keeps it out of child processes' environments</td>
 </tr>
@@ -6023,7 +6050,8 @@ point's (<code>OLIVIADB_LOST</code>, then <code>oliviadb_outcome</code>), and th
 must offer <code>dli_call_group=2</code> (this version's servers do); an older one is refused before anything is
 sent. The wire frames are <code>DLI_CALL_GROUP_SYNC</code> and <code>DLI_GROUP_SYNC_RESULT</code>
 (<code>spec/dli-programs.md</code> 3.7).</p>
-<p><strong>Independent reads over distinct database PCBs (C ABI 19).</strong> <code>oliviadb_call_reads</code> sends 2 to 64
+<h2 id="c-abi-version-19-independent-reads-over-distinct-database-pcbs">C ABI version 19: independent reads over distinct database PCBs<a class="headerlink" href="#c-abi-version-19-independent-reads-over-distinct-database-pcbs" title="Permanent link">&para;</a></h2>
+<p><code>oliviadb_abi_version()</code> returns 19. <code>oliviadb_call_reads</code> sends 2 to 64
 GU, GN or GNP calls, each through its own full-function database PCB (each PCB once, no get-hold),
 in one request. Each member carries its PCB number, the PCB's mask and its argument areas. The
 server runs them in member order as the ordinary calls: the statuses, positions, locks and waits

@@ -4481,8 +4481,8 @@ can be changed in the server's configuration.</p>
 </tr>
 <tr>
 <td>Request rate</td>
-<td>1,000 requests a second from one client address (bursts of 2,000), 500 a second from one caller (bursts of 1,000)</td>
-<td>HTTP 429 <code>rate-limited</code> with <code>Retry-After</code>: wait that long and send again</td>
+<td>20,000 requests a second from one client address (bursts of 40,000), 10,000 a second from one caller (bursts of 20,000); the server logs them at start</td>
+<td>HTTP 429 <code>rate-limited</code> with <code>Retry-After</code> (whole seconds, at least 1) and <code>retry-after-ms</code> (the exact wait, also <code>retry_after_ms</code> in the problem): wait that long and send again. Raise, or set to 0 for a benchmark or an internal service</td>
 <td><code>http_limits</code>: <code>requests_per_second_per_address</code>, <code>burst_per_address</code>, <code>requests_per_second_per_caller</code>, <code>burst_per_caller</code> (0: no limit)</td>
 </tr>
 <tr>
@@ -4498,6 +4498,12 @@ can be changed in the server's configuration.</p>
 <td><code>native_limits.max_streams</code></td>
 </tr>
 <tr>
+<td>Native <code>CHANGES</code> streams and HTTP event streams of one principal</td>
+<td>8 per principal, 256 per server, shared by both protocols</td>
+<td>native <code>ERROR 429</code> on that stream (the connection stays open), or HTTP 429 <code>too-many-requests</code>; the place comes back when the stream ends or its connection drops</td>
+<td><code>stream_limits</code>: <code>max_per_principal</code>, <code>max_total</code></td>
+</tr>
+<tr>
 <td>HTTP request body</td>
 <td>1 MiB, including for <code>POST /v1/txn</code> and <code>POST /mcp</code></td>
 <td>HTTP 413 <code>body-too-large</code></td>
@@ -4511,8 +4517,8 @@ can be changed in the server's configuration.</p>
 </tr>
 <tr>
 <td>A page of a list</td>
-<td><code>limit</code> 1 to 1,000 entries; <code>offset</code> at most 10,000</td>
-<td>HTTP 422</td>
+<td><code>limit</code> 1 to 1,000 entries; <code>offset</code> at most 10,000. The listing of aggregates (<code>GET /v1/aggregates/...</code>) refuses a <code>limit</code> outside 1 to 1,000 or one that is not a number with 400 <code>invalid-request</code>; agent state (<code>state_list</code>) refuses it with the message <code>limit must be 1 to 1000</code>, answered 422; the memory lists (<code>memory_list_facts</code>, <code>memory_list_episodes</code>) are not 1 to 1,000 lists: their tool schema gives 1 to 200</td>
+<td>400 on aggregates, 422 on agent state</td>
 <td>past 10,000 entries, page on with the cursor: pass the page's <code>next</code> as <code>after</code> (no depth limit)</td>
 </tr>
 <tr>
@@ -4764,7 +4770,7 @@ A value that would silently wrap is refused with an error naming it.</p>
 </tr>
 <tr>
 <td>Network API request rates and work at a time</td>
-<td>1 000 requests a second from one client address (bursts of 2 000) and 500 of one caller (bursts of 1 000), then 429 <code>rate-limited</code> with <code>Retry-After</code>; 256 requests worked on at a time, a request waiting more than 5 s for a place gets 503 <code>busy</code>. <code>http_limits</code> keys <code>requests_per_second_per_address</code>, <code>burst_per_address</code>, <code>requests_per_second_per_caller</code>, <code>burst_per_caller</code> (0: no limit), <code>max_blocking</code>, <code>blocking_wait_ms</code></td>
+<td>20 000 requests a second from one client address (bursts of 40 000) and 10 000 of one caller (bursts of 20 000), logged at start, then 429 <code>rate-limited</code> with <code>Retry-After</code> and <code>retry-after-ms</code>; 256 requests worked on at a time, a request waiting more than 5 s for a place gets 503 <code>busy</code>. <code>http_limits</code> keys <code>requests_per_second_per_address</code>, <code>burst_per_address</code>, <code>requests_per_second_per_caller</code>, <code>burst_per_caller</code> (0: no limit), <code>max_blocking</code>, <code>blocking_wait_ms</code></td>
 <td><code>open/crates/oliviadb-server/src/limits.rs</code>, spec <code>server-limits.md</code> 8</td>
 <td></td>
 </tr>

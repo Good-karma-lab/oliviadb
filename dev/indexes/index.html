@@ -4813,7 +4813,12 @@ an <code>async unique</code> index is not enforced yet (<a href="https://github.
 Do not create an index "just in case": each one is written on every insert.</p>
 <p><strong>Grants.</strong> <code>lookup INDEX -&gt; AGGREGATE</code> in the profile; the record shown is what the profile's
 <code>get</code> grant and rows allow (a record the rows hide is left out). An index with no <code>lookup</code> grant
-in the profile cannot be used by it. <code>oliviadb profile check</code> prints the plan of each grant.</p>
+in the profile cannot be used by it. An index over a field the profile does not show as it is
+stored (masked, taken out by <code>except</code> or <code>fields</code>, or with no <code>get</code> grant) is refused with 403 at
+each lookup, as <code>where</code> and <code>check</code> refuse such a field: the value asked for would be confirmed
+by a hit. A <code>count=true</code> answer's <code>limit</code> is a number of entries the caller may see, and <code>scanned</code>
+is that number too; a <code>next</code> that follows entries the caller may not see is sealed for the caller
+and the index (it is valid until the server restarts). <code>oliviadb profile check</code> prints the plan of each grant.</p>
 <p><strong>Typed clients.</strong> Each index becomes a call on the generated <code>Index</code>:
 <code>db.lookup(Index::customer_by_email("ada@example.com")).send()?</code> in Rust (a unique index gives
 the record's root or none), <code>Index.customerByEmail(...)</code> in Java and TypeScript,

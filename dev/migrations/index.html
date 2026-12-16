@@ -4613,7 +4613,7 @@ oliviadb<span class="w"> </span>migrate<span class="w"> </span>--server<span cla
 <p><code>--dry-run</code> reads everything and prints how many nodes <strong>would</strong> be copied and how many already hold
 the value; it writes nothing, not even the record, so the real run starts at the beginning.
 Progress goes to standard error, one line per page; the result, one line per step, to standard
-output (<code>--json</code> for a machine). <code>--page N</code> sets the nodes read per page (1 to 1000, default 100),
+output (<code>--json</code> for a machine). <code>--page N</code> sets the nodes read per page (1 to 1000, default 100; without <code>--page</code>, a profile whose <code>list ... limit N</code> grants fewer nodes per call is read with N),
 <code>--ca FILE</code> trusts a certificate (default: the system's roots; over <code>https://</code> the server's certificate must be one of them, a different one is refused), <code>--concurrency N</code> copies N nodes of a page at the same time (1 to 64, default 1). Exit code 0: every step is applied
 (or was); 3: a step failed (its record keeps the position, run the command again).</p>
 <p>A page is the unit of work. With <code>--concurrency N</code> the runner copies the nodes of one page with N
@@ -4721,7 +4721,9 @@ equals its balance.
   <code>oliviadb schema apply NEW --store DIR</code>: the server has no network call that changes the schema, and
   <code>schema apply</code> opens the store itself, which a running server holds locked, so a release is <strong>stop the
   server, apply the schema, start the server (with the same schema file), <code>oliviadb migrate</code></strong>. The deployed
-  schema is recorded in the store, so a restart does not bring an older one back. A copy that is more than <code>new = old</code>
+  schema is recorded in the store, so a restart does not bring an older one back: a server started with a
+  schema file older than the version the offline step deployed (or one that breaks it) refuses to start and
+  names both versions. A copy that is more than <code>new = old</code>
 (a computed value, a lookup in another table) is written in your language with the typed client,
 as below.</li>
 </ul>

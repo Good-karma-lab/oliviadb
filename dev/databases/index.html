@@ -4405,7 +4405,12 @@
 <li><strong>Tenant.</strong> A namespace inside a database. Every API key (or JWT, through a claim) names
   its tenant, and every read and write stays inside it: two tenants can each have a
   <code>Customer/42</code>, and neither sees the other's. All tenants share the schema. A tenant comes
-  into being with its first key: there is nothing else to create.</li>
+  into being with its first key: there is nothing else to create.
+  The <code>version</code> in answers is the store's commit counter, shared by all tenants of the
+  database: a tenant that polls it can tell <em>that</em> another tenant wrote, and roughly how often,
+  though never what. It is not hidden because read-your-writes tokens (<code>min_ts</code>) and change
+  cursors are built on it. If that activity must stay private between customers, give each its
+  own server (database) instead of a tenant.</li>
 <li><strong>Store.</strong> A directory of the storage engine. The server's database is one; a DL/I system
   (<a href="../guide-mainframe/">migrate from the mainframe</a>) keeps its databases in stores of its own.</li>
 </ul>

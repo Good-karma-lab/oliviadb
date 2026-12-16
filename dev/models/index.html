@@ -2559,6 +2559,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#which-build-has-them" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which build has them
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#switch-them-on" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4525,6 +4536,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#which-build-has-them" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which build has them
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#switch-them-on" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4760,7 +4782,7 @@ the same machine (<a href="#your-own-models-openai-compatible-litellm-bedrock">b
 <tr>
 <td><strong>guard</strong></td>
 <td>protectai/deberta-v3-base-prompt-injection-v2</td>
-<td>scores each episode's text for prompt injection when it is written; text with a risk of 0.5 or more is withheld from recall (shown only by an explicit expand, labelled untrusted)</td>
+<td>scores each episode's text, and each fact's value and names, for prompt injection when it is written; text with a risk of 0.5 or more is withheld from recall (shown only by an explicit expand, labelled untrusted)</td>
 <td>stored text is recalled as written</td>
 </tr>
 <tr>
@@ -4831,7 +4853,45 @@ same with or without models.</p>
 <figcaption>The guard and the masker act when text is written; the embedder turns both stored text
 and questions into vectors; the reranker reorders the best candidates at the end of recall.</figcaption>
 </figure>
+<h2 id="which-build-has-them">Which build has them<a class="headerlink" href="#which-build-has-them" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>What you run</th>
+<th>Built-in models</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The <strong>release archive</strong> (<code>oliviadb-server</code>, <code>oliviadb-mcp</code> and the other tools)</td>
+<td><strong>no</strong>: built without the <code>models</code> feature</td>
+<td>A <code>models</code> block that asks for a built-in model stops the server at start with "built without the <code>models</code> feature". Use models <a href="#your-own-models-openai-compatible-litellm-bedrock">behind a service</a>, the container image, or a build from source</td>
+</tr>
+<tr>
+<td>The <strong>container image</strong> <code>ghcr.io/oliviadb/oliviadb</code></td>
+<td>yes (<code>oliviadb-server</code> and <code>oliviadb-mcp</code>); the weights are mounted</td>
+<td><a href="#in-the-container-image">In the container image</a></td>
+</tr>
+<tr>
+<td>A build from <strong>source</strong> with <code>--features oliviadb-server/models</code></td>
+<td>yes</td>
+<td><a href="#a-server-you-build-yourself">A server you build yourself</a></td>
+</tr>
+</tbody>
+</table>
+<p>No build contains the weights; they are fetched separately (step 1 below). Models behind a
+service work in every build.</p>
 <h2 id="switch-them-on">Switch them on<a class="headerlink" href="#switch-them-on" title="Permanent link">&para;</a></h2>
+<div class="admonition note">
+<p class="admonition-title">The release archive's <code>oliviadb-server</code> has no models</p>
+<p>The <code>oliviadb-server</code> in the release archives is built without the <code>models</code> feature (the
+release workflow builds the packages without it), and a block that asks for a model
+(<code>"masker": true</code>, an embedder, and so on) stops it at start with an error that says the server was
+built without the models feature. The container image is built with it. Without the image, build the
+server yourself (<a href="#a-server-you-build-yourself">A server you build yourself</a>) or use models behind
+a service.</p>
+</div>
 <p><strong>1. Fetch the weights</strong>, once, on a machine with internet access. The script downloads the
 pinned revision of each model, checks every file's SHA-256, and writes a <code>NOTICE</code> with each
 model's licence beside it. Run again, it keeps the files already there:</p>

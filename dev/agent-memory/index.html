@@ -5444,7 +5444,7 @@ field<span class="w"> </span>text<span class="w"> </span>&lt;<span class="w"> </
 model to cite them, and pass the answer to <code>POST /v1/memory/feedback</code> with the pack handle
 (<code>pack</code>) so that memory learns what helped. The answer is <code>{"credited": N, "already_applied": false, "ignored_refs": []}</code>: a pack's
 feedback counts once, so a repeat answers <code>already_applied: true</code> with the first count and changes
-nothing, and refs that are not items of the pack are listed in <code>ignored_refs</code> and not credited. A few attribute names are folded into one
+nothing, and refs that are not items of the pack are listed in <code>ignored_refs</code> and not credited. What memory learns is the sender's own: it changes the ranking of that principal only, and an item is credited once per principal per hour, so <code>credited</code> can be lower than the refs sent (an item named again in a later pack within the hour counts for nothing). A few attribute names are folded into one
 (<code>city</code>, <code>home</code>, <code>residence</code>, <code>lives_in</code> become <code>location</code>; <code>company</code>, <code>workplace</code>, <code>works_at</code>
 become <code>employer</code>), so the same fact told in different words stays one fact. <code>budget</code> is
 a number of tokens (at least 16); the pack never exceeds it.</p>
@@ -6003,7 +6003,12 @@ lease sends the old epoch, and its heartbeat and release are refused. Pass the e
 whatever the work writes (<code>expected_version</code>, a <code>step_id</code> such as <code>task-42-e2-step-1</code>) so that a
 write of an old epoch is also recognised there.</p>
 <p>A claim is the state document <code>swarm/claims/&lt;task&gt;</code> (<code>owner</code>, <code>epoch</code>, <code>lease_until_ms</code>), changed only
-by a transaction that read it first, so two simultaneous claims cannot both succeed. <strong>Who sees it
+by a transaction that read it first, so two simultaneous claims cannot both succeed. The namespace
+<code>swarm/claims</code> (the claims and their history) is reserved: <code>state_put</code>, <code>state_update</code>, <code>state_append</code>
+and <code>state_delete</code> refuse it for every caller, whatever the visibility, so that the owner and the epoch
+change only through <code>swarm_claim</code>, <code>swarm_heartbeat</code> and <code>swarm_release</code>. Reads (<code>state_get</code>,
+<code>state_list</code>, <code>state_search</code>) show the team's and the tenant's claims only; a private item of the same
+name, if an earlier version stored one, is not shown and cannot shadow a claim. <strong>Who sees it
 is your team's choice</strong>: by default (<code>visibility</code> <code>team</code>) it lives in your team's scope of agent state,
 which the agents of that team read (<code>state_get</code>, with the history of the task, one entry per epoch
 under <code>swarm/claims/&lt;task&gt;/log/&lt;epoch&gt;</code>, <code>&lt;epoch&gt;.end</code> at a release, with <code>state_list</code>) and an agent
@@ -6011,8 +6016,8 @@ of no other team neither reads nor changes. With several teams, <code>team</code
 you ask (<code>visibility</code> <code>tenant</code>) is it visible to every agent of the tenant. An agent in no team
 has to ask for <code>tenant</code>. A task name is a claim per scope: <code>build</code> of team A, <code>build</code> of team B
 and <code>build</code> of the tenant are three claims, so send the same <code>visibility</code> and <code>team</code> on heartbeat and
-release as on claim. Team scope is a scope of agent state (<code>visibility</code> <code>team</code> in a read result), written
-by the swarm tools; the principals' teams are those of their API keys or token. A holder that
+release as on claim. Team scope exists for claims only (<code>visibility</code> <code>team</code> in a read result): it is written by the
+swarm tools and by nothing else; the principals' teams are those of their API keys or token. A holder that
 stops sending heartbeats loses the task when the lease ends; choose <code>lease_ms</code> as a few times the
 heartbeat period. Lease times are read from the server's clock.</p>
 <h3 id="looking-at-an-agents-memory-operators">Looking at an agent's memory (operators)<a class="headerlink" href="#looking-at-an-agents-memory-operators" title="Permanent link">&para;</a></h3>
@@ -6034,8 +6039,9 @@ action but the six reads is 404.</p>
 <li><strong>Teams.</strong> What a principal sees of team-visible records depends on its teams. For a principal that
   has API keys in the configuration they are those keys' teams, and a <code>teams</code> you send must be among
   them (it narrows the view). A principal that comes with a token has no key here and the server holds
-  no token of it: its teams are the <code>teams</code> you send, and the audit line says they were stated by the
-  request (<code>"teams_from": "request"</code>) rather than taken from keys.</li>
+  no token of it: its teams are the <code>teams</code> you send, each of which must be a team the configuration
+  lists in <code>jwt.memory_view_teams</code> (none listed: none can be stated, 422), and the audit line says they
+  were stated by the request (<code>"teams_from": "request"</code>) rather than taken from keys.</li>
 <li><strong>Audit.</strong> Every access, refused ones too, writes one line to the audit log: <code>event</code>
   <code>memory.view</code>, who (<code>tenant</code>, <code>principal</code>, <code>key</code>), whom (<code>observed</code>), the tool, the <code>teams</code> and where
   they came from, the <code>status</code> and, for an answer, the number of <code>rows</code>. A server without an
@@ -6240,7 +6246,7 @@ everyone of the tenant: to keep a record out of it, write it <code>private</code
 <th>Framework</th>
 <th>Package</th>
 <th>What it stores in OliviaDB</th>
-<th>Install (0.5.2)</th>
+<th>Install (0.5.4)</th>
 </tr>
 </thead>
 <tbody>
@@ -6312,7 +6318,8 @@ example. Adapters that keep histories, sessions and checkpoints use the <strong>
 internals page has the details).</p>
 <h3 id="agent-state">Agent state<a class="headerlink" href="#agent-state" title="Permanent link">&para;</a></h3>
 <p>An item is private to its writer unless written with
-<code>"visibility": "tenant"</code>. There is no team-visible state scope. A tenant-visible item is
+<code>"visibility": "tenant"</code>. A state write cannot make an item team-visible; the only team-visible
+state is the swarm's task claims, written by the swarm tools (see <a href="#swarm-memory-many-agents-one-memory">Swarm memory</a>). A tenant-visible item is
 readable by principals of that tenant, each through its own agent policy. A policy mask on
 a named attribute also masks JSON members with that exact name, including in nested objects
 and arrays. The personal-data class masks string and numeric values with the configured

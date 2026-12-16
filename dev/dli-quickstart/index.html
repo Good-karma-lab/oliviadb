@@ -4669,7 +4669,7 @@ when you would do this: <a href="../legacy/">Legacy &amp; DL/I</a>.</p>
   <code>oliviadb</code>, <code>oliviadb-server</code>, the library <code>liboliviadb_dli</code> (<code>.so</code> on Linux, <code>.dylib</code> on
   macOS) and its header <code>oliviadb_dli.h</code>, side by side. Point <code>OLIVIADB_HOME</code> at the directory
   you unpacked and put it on <code>PATH</code>:</p>
-<div class="highlight"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">OLIVIADB_HOME</span><span class="o">=</span><span class="nv">$PWD</span>/oliviadb-v0.5.2-x86_64-unknown-linux-gnu
+<div class="highlight"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">OLIVIADB_HOME</span><span class="o">=</span><span class="nv">$PWD</span>/oliviadb-v0.5.4-x86_64-unknown-linux-gnu
 <span class="nb">export</span><span class="w"> </span><span class="nv">PATH</span><span class="o">=</span><span class="nv">$OLIVIADB_HOME</span>:<span class="nv">$PATH</span>
 </code></pre></div>
 </li>
@@ -5301,7 +5301,7 @@ a stronger lock on a record it holds goes first), also when they are retried in 
 A deadlock ends one program with BC (when it issued INIT STATUS GROUPB) or U0777, in both
 modes. A program whose connection ends is backed out to its last commit point; after a
 lost commit (<code>OLIVIADB_LOST</code>, -5) <code>oliviadb_outcome</code> says whether it committed.</p>
-<p><strong>The C ABI version.</strong> <code>oliviadb_abi_version()</code> returns 18 in this build. Each version
+<p><strong>The C ABI version.</strong> <code>oliviadb_abi_version()</code> returns 19 in this build. Each version
 only added functions; a program built for an older version keeps working. What each version
 added: <a href="../integration/#c-abi-versions">embedding the DL/I layer</a>.</p>
 <table>
@@ -5351,6 +5351,22 @@ added: <a href="../integration/#c-abi-versions">embedding the DL/I layer</a>.</p
 <tr>
 <td>15</td>
 <td><code>oliviadb_set_bmp</code> (a program run as a BMP), <code>oliviadb_register_partition_selector2</code> (the exit's partition order), <code>oliviadb_register_olvhash1</code></td>
+</tr>
+<tr>
+<td>16</td>
+<td><code>oliviadb_call_layout</code> (a call site's layout)</td>
+</tr>
+<tr>
+<td>17</td>
+<td><code>oliviadb_call_group</code> (an ordered group of database calls, client mode)</td>
+</tr>
+<tr>
+<td>18</td>
+<td><code>oliviadb_call_group_sync</code> (such a group closed by a commit point, client mode)</td>
+</tr>
+<tr>
+<td>19</td>
+<td><code>oliviadb_call_reads</code> (independent GU, GN or GNP through distinct database PCBs in one request, client mode)</td>
 </tr>
 </tbody>
 </table>
@@ -5424,7 +5440,7 @@ same calls as the C example through <code>oliviadb_call</code>, each argument wi
 builds the segment search arguments. It prints what the C example prints. The crate is
 Apache-2.0; the library it loads is licensed separately.</p>
 <div class="highlight"><pre><span></span><code><span class="k">[dependencies]</span>
-<span class="n">oliviadb-dli</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"0.1"</span>
+<span class="n">oliviadb-dli</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"0.5"</span>
 </code></pre></div>
 <!-- test: dli-rust/main.rs -->
 <div class="highlight"><pre><span></span><code><span class="c1">// usage: main &lt;database directory&gt; &lt;library directory&gt;</span>
@@ -5459,15 +5475,15 @@ prints.</p>
 <div class="highlight"><pre><span></span><code><span class="nt">&lt;dependency&gt;</span>
 <span class="w">  </span><span class="nt">&lt;groupId&gt;</span>com.olivia-db<span class="nt">&lt;/groupId&gt;</span>
 <span class="w">  </span><span class="nt">&lt;artifactId&gt;</span>oliviadb-dli<span class="nt">&lt;/artifactId&gt;</span>
-<span class="w">  </span><span class="nt">&lt;version&gt;</span>0.5.2<span class="nt">&lt;/version&gt;</span>
+<span class="w">  </span><span class="nt">&lt;version&gt;</span>0.5.4<span class="nt">&lt;/version&gt;</span>
 <span class="nt">&lt;/dependency&gt;</span>
 </code></pre></div>
 <p>That jar is about 23 MB because it holds all four platforms. To ship one platform, depend on the
 classes alone and on that platform's library, each its own classifier of the same artifact
 (<code>slim</code>; <code>linux-x86_64</code>, <code>linux-aarch64</code>, <code>macos-aarch64</code>, <code>macos-x86_64</code>); the loader finds the
 library on the class path whichever jar holds it:</p>
-<div class="highlight"><pre><span></span><code><span class="nt">&lt;dependency&gt;&lt;groupId&gt;</span>com.olivia-db<span class="nt">&lt;/groupId&gt;&lt;artifactId&gt;</span>oliviadb-dli<span class="nt">&lt;/artifactId&gt;&lt;version&gt;</span>0.5.2<span class="nt">&lt;/version&gt;&lt;classifier&gt;</span>slim<span class="nt">&lt;/classifier&gt;&lt;/dependency&gt;</span>
-<span class="nt">&lt;dependency&gt;&lt;groupId&gt;</span>com.olivia-db<span class="nt">&lt;/groupId&gt;&lt;artifactId&gt;</span>oliviadb-dli<span class="nt">&lt;/artifactId&gt;&lt;version&gt;</span>0.5.2<span class="nt">&lt;/version&gt;&lt;classifier&gt;</span>linux-x86_64<span class="nt">&lt;/classifier&gt;&lt;/dependency&gt;</span>
+<div class="highlight"><pre><span></span><code><span class="nt">&lt;dependency&gt;&lt;groupId&gt;</span>com.olivia-db<span class="nt">&lt;/groupId&gt;&lt;artifactId&gt;</span>oliviadb-dli<span class="nt">&lt;/artifactId&gt;&lt;version&gt;</span>0.5.4<span class="nt">&lt;/version&gt;&lt;classifier&gt;</span>slim<span class="nt">&lt;/classifier&gt;&lt;/dependency&gt;</span>
+<span class="nt">&lt;dependency&gt;&lt;groupId&gt;</span>com.olivia-db<span class="nt">&lt;/groupId&gt;&lt;artifactId&gt;</span>oliviadb-dli<span class="nt">&lt;/artifactId&gt;&lt;version&gt;</span>0.5.4<span class="nt">&lt;/version&gt;&lt;classifier&gt;</span>linux-x86_64<span class="nt">&lt;/classifier&gt;&lt;/dependency&gt;</span>
 </code></pre></div>
 <!-- test: dli-java/Main.java -->
 <div class="highlight"><pre><span></span><code><span class="c1">// usage: java Main.java &lt;database directory&gt; &lt;library directory&gt;</span>

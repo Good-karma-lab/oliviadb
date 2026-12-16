@@ -4984,11 +4984,11 @@ HTTP and the native REQUEST opcode share one limit on blocking work:</p>
 <tbody>
 <tr>
 <td>Requests a second from one client address, and the burst after a quiet time</td>
-<td>1000 (<code>requests_per_second_per_address</code>), 2000 (<code>burst_per_address</code>)</td>
+<td>20000 (<code>requests_per_second_per_address</code>), 40000 (<code>burst_per_address</code>)</td>
 </tr>
 <tr>
 <td>Requests a second of one caller, and its burst</td>
-<td>500 (<code>requests_per_second_per_caller</code>), 1000 (<code>burst_per_caller</code>)</td>
+<td>10000 (<code>requests_per_second_per_caller</code>), 20000 (<code>burst_per_caller</code>)</td>
 </tr>
 <tr>
 <td>Requests worked on at a time (memory, agent state, aggregates, MCP)</td>
@@ -5003,8 +5003,11 @@ HTTP and the native REQUEST opcode share one limit on blocking work:</p>
 <ul>
 <li>Each rate is a token bucket: it holds up to the burst and refills at the rate. A request
   that finds it empty is answered <strong>429</strong> (problem type <code>rate-limited</code>, <code>retryable</code> true) with
-  <code>Retry-After</code> in whole seconds (at least 1, RFC 9110 10.2.3), and is not carried out. A rate
-  of 0 switches that limit off.</li>
+  <code>Retry-After</code> in whole seconds (at least 1, RFC 9110 10.2.3), and is not carried out. The
+  exact wait, usually a few milliseconds for a bucket that refills at thousands a second, is in
+  the <code>retry-after-ms</code> header and the problem's <code>retry_after_ms</code> member (whole milliseconds, at
+  least 1); a client that can sleep that long should, instead of a whole second. A rate of 0
+  switches that limit off. The server logs the rates it runs with at start.</li>
 <li>The address's rate is counted before the request's credentials are read (so wrong keys
   count too); <code>/healthz</code>, <code>/readyz</code>, <code>/v1/openapi.json</code> and the console's files are not
   counted. An IPv6 client counts by its /64 prefix, an IPv4-mapped address as its IPv4
