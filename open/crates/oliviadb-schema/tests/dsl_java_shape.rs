@@ -294,3 +294,151 @@ profile app for service "app" {
         }
     }
 }
+
+// OliviaDB/oliviadb#248: `newNode(..).build()` refuses a required field that was not set; the
+// other three languages do not compile such an insert. An optional field not set is absent, and
+// the component of `New` that holds it is `@Nullable`.
+#[test]
+fn the_builder_refuses_a_required_field_that_was_not_set() {
+    let sc = oliviadb_schema::load(
+        "schema people version 1\naggregate Person {\n  key id: string(8)\n  1 name: string(20)\n  2 age: int32\n  3 phone: string(12) optional\n  4 tier: enum { gold = \"G\", basic = \"B\" } optional\n}\nprofile opt for service \"opt\" {\n  get Person/{id}\n  insert Person\n}\n",
+    )
+    .unwrap();
+    let opts = dsl::DslOptions { profile: Some("opt".into()), package: Some("gen.people".into()), ..Default::default() };
+    let m: BTreeMap<String, String> = dsl::generate(&sc, Lang::Java, &opts).unwrap().into_iter().collect();
+    let p = file(&m, "Person");
+    // Every required field starts unset and each setter marks it set; build() names what is left.
+    assert!(p.contains("new java.util.LinkedHashSet<>(java.util.List.of(\"name\", \"age\"))"), "{p}");
+    assert!(p.contains("unset.remove(\"name\");") && p.contains("unset.remove(\"age\");"), "{p}");
+    assert!(!p.contains("unset.remove(\"phone\")") && !p.contains("unset.remove(\"tier\")"), "an optional field is not required: {p}");
+    assert!(p.contains("\"missing required field\" + (unset.size() == 1 ? \" \" : \"s \") + String.join(\", \", unset)"), "{p}");
+    // The optional components of New are @Nullable, and so are the builder's setters for them.
+    assert!(p.contains("@Nullable String phone") && p.contains("@Nullable PersonTier tier"), "{p}");
+    assert!(p.contains("public record New(String id, String name, int age, @Nullable String phone, @Nullable PersonTier tier)"), "{p}");
+    assert!(p.contains("public NewBuilder phone(@Nullable String value)"), "{p}");
+}
+
+// OliviaDB/oliviadb#271: the schema check of the Spring Boot starter reads SCHEMA, VERSION and
+// LAYOUTS from the class named by `db-class`; every generated Db class has them, the HTTP and
+// the native one of a profile with a `watch` too.
+#[test]
+fn every_generated_db_class_declares_the_schema_it_was_generated_from() {
+    let m = generate(Some("kyc_agent"));
+    for class in ["BankDb", "BankHttpDb", "BankNativeDb"] {
+        let c = file(&m, class);
+        assert!(c.contains("public static final String SCHEMA = \"bank\";"), "{class}: {c}");
+        assert!(c.contains("public static final int VERSION = "), "{class}: {c}");
+        assert!(c.contains("public static final java.util.Map<String, String> LAYOUTS"), "{class}: {c}");
+    }
+}
+
+// OliviaDB/oliviadb#253: `--spring` says why a root gets no repository.
+#[test]
+fn spring_says_why_a_root_has_no_repository() {
+    let schema = r#"
+schema shop version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+}
+aggregate Readonly {
+  key id: string(16)
+  1 name: string(40)
+}
+aggregate Ledger {
+  key branch: string(4), day: string(10)
+  1 total: decimal(18,2)
+}
+profile app for service "app" {
+  get    Shelf/{id}
+  list   Shelf limit 100
+  insert Shelf
+  update Shelf/{id} fields(label)
+  get    Readonly/{id}
+  list   Readonly limit 50
+  get    Ledger/{k}
+  list   Ledger limit 50
+  insert Ledger
+  update Ledger/{k} fields(total)
+  delete Ledger/{k}
+}
+"#;
+    let sc = oliviadb_schema::load(schema).unwrap();
+    let opts = dsl::DslOptions { profile: Some("app".into()), package: Some("gen.shop".into()), spring: true, ..Default::default() };
+    let notes = dsl::spring_notes(&sc, Lang::Java, &opts).unwrap();
+    assert!(notes.contains(&"--spring: no repository for Shelf: the profile has no `delete` grant on it".to_string()), "{notes:?}");
+    assert!(notes.contains(&"--spring: no repository for Readonly: the profile has no `insert` grant on it".to_string()), "{notes:?}");
+    // One line per skipped root, none for what gets a repository, none without the option.
+    assert!(notes.contains(&"--spring: no repository for Ledger: its key has 2 parts, and a repository takes a one-part id".to_string()), "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    let with_delete = schema.replace("  update Shelf/{id} fields(label)\n", "  update Shelf/{id} fields(label)\n  delete Shelf/{id}\n");
+    let notes = dsl::spring_notes(&oliviadb_schema::load(&with_delete).unwrap(), Lang::Java, &opts).unwrap();
+    assert!(!notes.iter().any(|n| n.contains("Shelf")), "{notes:?}");
+    let plain = dsl::DslOptions { spring: false, ..opts.clone() };
+    assert!(dsl::spring_notes(&sc, Lang::Java, &plain).unwrap().is_empty());
+}
+
+// OliviaDB/oliviadb#248: no builder field has an initial value. A required enum, `Ref`, text,
+// number or date starts null (or the primitive's own zero), is tracked as unset, and `build()`
+// refuses it; a default such as the first enum member or `new Ref<>("")` would post a wrong value
+// when a setter is forgotten.
+#[test]
+fn a_builder_field_has_no_default_value() {
+    let sc = oliviadb_schema::load(
+        "schema ledger version 1\naggregate Customer {\n  key id: string(8)\n  1 name: string(20)\n  child Posting [seq: int32] unique {\n    1 kind: enum { deposit = \"D\", withdrawal = \"W\" }\n    2 customer: ref Customer on delete restrict\n    3 amount: decimal(18,2)\n    4 posted: timestamp\n    5 day: date\n    6 note: text\n    7 ok: bool\n    8 n: int64\n  }\n}\nprofile w for service \"w\" {\n  get Customer/{id}\n  insert Customer/{id}/Posting\n}\n",
+    )
+    .unwrap();
+    let opts = dsl::DslOptions { profile: Some("w".into()), package: Some("gen.ledger".into()), ..Default::default() };
+    let m: BTreeMap<String, String> = dsl::generate(&sc, Lang::Java, &opts).unwrap().into_iter().collect();
+    let p = file(&m, "Posting");
+    let builder = &p[p.find("class NewBuilder").expect("a builder")..];
+    for field in ["kind", "customer", "amount", "posted", "day", "note", "ok", "n"] {
+        assert!(builder.contains(&format!("unset.remove(\"{field}\");")), "{field} is required: {builder}");
+    }
+    for line in builder.lines().filter(|l| l.trim_start().starts_with("private ") && !l.contains(" unset = ") && l.trim_end().ends_with(';')) {
+        assert!(!line.contains('='), "a builder field with an initial value: {line}");
+    }
+    assert!(!builder.contains("new Ref<>(\"\")") && !builder.contains("PostingKind.DEPOSIT") && !builder.contains("Instant.EPOCH"), "{builder}");
+}
+
+// OliviaDB/oliviadb#250: the mapping of a root that shows its children inserts them with the root
+// (same transaction), child type by child type under the parent's typed path; a child type the
+// profile cannot insert as it was read is refused when the entity holds any, never dropped.
+#[test]
+fn spring_mapping_inserts_the_children_the_model_holds() {
+    let schema = r#"
+schema shop version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  child Book [isbn: string(13)] unique {
+    1 title: string(40)
+    child Page [n: int32] unique { 1 body: text }
+  }
+  child Tag [t: string(8)] unique { 1 w: int32 }
+}
+profile app for service "app" {
+  get    Shelf/{id}/**
+  list   Shelf limit 100
+  insert Shelf
+  update Shelf/{id} fields(label)
+  delete Shelf/{id}
+  insert Shelf/{id}/Book
+  insert Shelf/{id}/Book/{n}/Page
+}
+"#;
+    let sc = oliviadb_schema::load(schema).unwrap();
+    let m: BTreeMap<String, String> =
+        dsl::generate(&sc, Lang::Java, &dsl::DslOptions { profile: Some("app".into()), package: Some("gen.shop".into()), spring: true, ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .collect();
+    let cfg = file(&m, "ShopRepositories");
+    assert!(cfg.contains(".withChildren((t, m) -> {"), "{cfg}");
+    assert!(cfg.contains("for (Book c1 : m.books()) {"), "{cfg}");
+    assert!(cfg.contains("t.insert(Shelf.key(m.id()).books(), new Book.New(c1.isbn(), c1.title()));"), "{cfg}");
+    // A Page's key is bound by the transaction: it cannot be inserted as it was read.
+    assert!(cfg.contains("AggregateMapping.refuseChildren(\"Shelf/Book/Page\", c1.pages());"), "{cfg}");
+    // Tag has no insert grant.
+    assert!(cfg.contains("AggregateMapping.refuseChildren(\"Shelf/Tag\", m.tags());"), "{cfg}");
+}

@@ -56,6 +56,8 @@ If you take your own backup of the directory before the upgrade (a file system s
 copy with `oliviadb backup`), you can skip the automatic one: `"upgrade_without_backup": true`
 in the server configuration, or `oliviadb upgrade --server-dir DIR --no-backup`.
 
+A directory written by a newer format is not "nothing to upgrade": `oliviadb upgrade` refuses it, as the server does, names the format and the version that wrote it, and exits non-zero.
+
 **This is dangerous.** The server then raises the level without any copy, logs a warning, and
 there is no way back to 0.4.0 except the backup you made yourself. Take that backup first, check
 that you can restore it, and remove the setting afterwards.

@@ -35,6 +35,13 @@ pub(crate) fn handle(app: &App, caller: &Caller, method: &str, path: &str, q: &B
             check_params(q, &["kind", "path", "as_of", "after", "limit"])?;
             let path = param(q, "path")?;
             let kind = param(q, "kind")?;
+            // A listing, not a pattern: a wildcard segment used to read as a type that has no
+            // such name and export nothing, reported as complete (#294).
+            if kind == "aggregate" && path.split('/').any(|seg| seg.contains('*')) {
+                return Err(invalid(
+                    "path: a wildcard (*) is not a listing; name one listing, such as Customer or Customer/C1/Account (one export per parent), or read whole aggregates with `oliviadb export --tree`",
+                ));
+            }
             let limit = q.get("limit").map_or(Some(64), |s| s.parse::<usize>().ok()).filter(|n| (1..=MAX_ROWS).contains(n));
             let limit = limit.ok_or_else(|| invalid(format!("limit: 1 to {MAX_ROWS}")))?;
             if q.contains_key("after") && !q.contains_key("as_of") {

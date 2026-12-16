@@ -1021,6 +1021,16 @@ pub mod decode {
                 }
             }
         }
+        if cflags & 4 != 0 {
+            // Erased: the node's identity follows the parent (spec native-protocol.md 6.2).
+            let path = r.str().unwrap().to_string();
+            let ty = r.str().unwrap().to_string();
+            let node_key: Value = serde_json::from_str(r.str().unwrap()).unwrap();
+            r.end().unwrap();
+            let collection = path.split('/').next().unwrap_or("").to_string();
+            return json!({"key": id, "position": position, "collection": collection, "path": path, "type": ty,
+                "node_key": node_key, "op": op, "version": crate::native::big(version), "layout": null, "erased": true});
+        }
         r.end().unwrap();
         let n = &sides.last().expect("a side, or erased").1;
         let seg = n.v["path"].as_str().unwrap();

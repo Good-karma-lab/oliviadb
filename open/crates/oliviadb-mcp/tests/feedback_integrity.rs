@@ -103,3 +103,53 @@ fn item_tokens_add_up_to_the_pack_tokens() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// What one principal's feedback teaches is its own: another principal of the tenant, reading
+/// the same tenant-visible items, sees the ranking it saw before (utilities and channel weights
+/// are kept per principal, docs/agent-memory-internals.md, "FEEDBACK"). The principal that
+/// sent the feedback still gets what it taught.
+#[test]
+fn one_principals_feedback_does_not_move_another_principals_ranking() {
+    let (core, d) = setup("scope");
+    let (alice, bob) = (who(&core, "alice"), who(&core, "bob"));
+    let before = recall(&bob);
+    let w0 = core.memory().weights("acme", "bob").version;
+    // Alice names, again and again, the item bob ranks last; each recall is a new pack.
+    for _ in 0..6 {
+        let p = recall(&alice);
+        let last = texts(&p).last().cloned().unwrap();
+        let word = if last.contains("other") { "other" } else { "widget" };
+        ok(&alice, "memory_feedback", json!({"pack": p["pack"], "used_refs": [ref_of(&p, word)], "outcome": "success"}));
+    }
+    let after = recall(&bob);
+    assert_eq!(texts(&after), texts(&before), "bob's ranking is unchanged");
+    assert_eq!(
+        after["items"].as_array().unwrap().iter().map(|i| i["score"].clone()).collect::<Vec<_>>(),
+        before["items"].as_array().unwrap().iter().map(|i| i["score"].clone()).collect::<Vec<_>>(),
+        "and so are its scores"
+    );
+    assert_eq!(core.memory().weights("acme", "bob").version, w0, "bob's channel weights did not move");
+    assert!(core.memory().weights("acme", "alice").version > 1, "alice's own did");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A new pack is free, a credit is not: the same principal naming the same item in another pack
+/// within the window (`FEEDBACK_WINDOW_MS`) is not credited again, and the answer says so
+/// (`credited` 0), so the loop recall + feedback cannot raise an item without bound.
+#[test]
+fn an_item_is_credited_once_per_principal_in_the_window() {
+    let (core, d) = setup("window");
+    let alice = who(&core, "alice");
+    let p1 = recall(&alice);
+    let r1 = ok(&alice, "memory_feedback", json!({"pack": p1["pack"], "used_refs": [ref_of(&p1, "other")], "outcome": "success"}));
+    assert_eq!(r1["credited"], 1, "{r1}");
+    let w1 = core.memory().weights("acme", "alice").version;
+    for _ in 0..5 {
+        let p = recall(&alice);
+        let r = ok(&alice, "memory_feedback", json!({"pack": p["pack"], "used_refs": [ref_of(&p, "other")], "outcome": "success"}));
+        assert_eq!(r["credited"], 0, "{r}");
+        assert_eq!(r["already_applied"], false, "{r}");
+    }
+    assert_eq!(core.memory().weights("acme", "alice").version, w1, "no credit, no weight change");
+    let _ = std::fs::remove_dir_all(&d);
+}

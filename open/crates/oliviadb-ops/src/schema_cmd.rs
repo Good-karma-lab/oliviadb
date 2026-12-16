@@ -154,7 +154,7 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
                             &format!("{}: ok, {} aggregates, {} indexes, {} profiles\n", f.display(), sc.aggregates.len(), sc.indexes.len(), sc.profiles.len()),
                         )?;
                         // What passes and works but has no effect or costs more than it looks.
-                        for m in oliviadb_schema::lint::warnings(&sc) {
+                        for m in oliviadb_schema::lint::warnings(&sc).into_iter().chain(oliviadb_schema::lint::source_warnings(&read(f)?)) {
                             w(out, &format!("{}: warning: {m}\n", f.display()))?;
                         }
                     }
@@ -289,6 +289,9 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
                 std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
                 w(out, &format!("wrote {}\n", p.display()))?;
             }
+            for note in oliviadb_schema::codegen::dsl::spring_notes(&sc, lang, &opts)? {
+                w(out, &format!("{}\n", note))?;
+            }
             Ok(0)
         }
         ("profile", "check") => {
@@ -303,6 +306,9 @@ pub fn run(kind: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
             }
             let r = oliviadb_schema::check::check(&sc, a.profile.as_deref());
             w(out, &oliviadb_schema::check::declaration_lines(&sc, a.profile.as_deref()))?;
+            for m in oliviadb_schema::lint::source_warnings(&read(one(&a)?)?) {
+                w(out, &format!("{}: warning: {m}\n", one(&a)?.display()))?;
+            }
             w(out, &oliviadb_schema::check::to_text(&r))?;
             Ok(if r.iter().any(|x| x.fails) { 2 } else { 0 })
         }

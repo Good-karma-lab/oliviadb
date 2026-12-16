@@ -423,7 +423,7 @@ fn definition(t: &Tool) -> Value {
             json!({"index": s("the index's name"), "key": s("the first index parts, separated by commas, each percent-encoded"), "limit": int("at most this many results"),
                    "from": s("the index parts after key's, from these (inclusive), comma-separated"), "to": s("the index parts after key's, through these (inclusive)"),
                    "prefix": s("instead of from/to: the next part is a string that starts with this"), "after": s("continue behind the next of an earlier answer"),
-                   "count": flag("answer {count, next, scanned, version} for at most limit entries examined instead of the results")}),
+                   "count": flag("answer {count, next, scanned, version} for at most limit hits (entries the caller may see; scanned equals count) instead of the results")}),
             vec!["index"],
         ),
         "aggregate_search" => (

@@ -522,7 +522,7 @@ unchanged, so a read of a whole record is the root's range in the primary namesp
 in each group, merged in key order. The catalog entry `layout:<database name>` holds, for each
 segment type in DBD order, its group number; a database that holds data keeps its layout: opening
 it with another is refused with an error that says to regroup, and regrouping is an unload
-(`oliviadb ims export`) and reload (`oliviadb ims import`) with the new definition. A layout
+(`oliviadb extract`) and reload (`oliviadb load`) with the new definition. A layout
 change of a type already deployed is not a compatible schema change (4.5). A unit of work that
 writes several groups is one commit of one tree, atomic as any other. Replication, backup and the
 log carry the physical keys.

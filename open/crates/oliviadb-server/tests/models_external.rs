@@ -201,7 +201,7 @@ fn too_many_requests_is_tried_again() {
     let m = Mock::start(8, Arc::new(|_, _| (503, vec![], Some("overloaded".into()), Duration::ZERO)));
     let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 1})), None).unwrap();
     let err = e.try_embed("hello").unwrap_err();
-    assert!(err.contains("answered 503: overloaded") && err.contains("after 2 tries"), "{err}");
+    assert!(err.contains("answered 503") && err.contains("after 2 tries") && !err.contains("overloaded"), "the status, not the answer: {err}");
     // A refusal that will not change is not tried again.
     let m = Mock::start(8, Arc::new(|_, _| (400, vec![], Some(r#"{"error":"no such model"}"#.into()), Duration::ZERO)));
     let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 3})), None).unwrap();
@@ -234,7 +234,8 @@ fn the_key_is_sent_and_never_shown() {
     let e = OpenAiEmbedder::new(&cfg, None).unwrap();
     let err = e.try_embed("hello").unwrap_err();
     assert_eq!(m.seen()[0].authorization.as_deref(), Some(format!("Bearer {KEY}").as_str()));
-    assert!(err.contains("answered 401") && err.contains("[redacted]"), "{err}");
+    // The answer (which echoed the key) is not in the error at all; it is scrubbed in the log.
+    assert!(err.contains("answered 401") && !err.contains("invalid key"), "{err}");
     let shown = [err, e.probe().unwrap_err(), format!("{cfg:?}"), cfg.summary()];
     for s in shown {
         assert!(!s.contains(KEY) && !s.contains("0123456789abcdef"), "the key shown: {s}");
@@ -528,6 +529,7 @@ fn a_4xx_answer_is_not_retryable_but_408_is_tried_again() {
     let e = OpenAiEmbedder::new(&embedder_cfg(m.port, json!({"retries": 2})), None).unwrap();
     let err = e.try_embed("hello").unwrap_err();
     assert!(err.starts_with(oliviadb_memory::text::MODEL_REFUSED) && err.contains("answered 400"), "{err}");
+    assert!(!err.contains("127.0.0.1") && !err.contains("bad model"), "the error names neither the address nor the answer: {err}");
     assert_eq!(m.seen().len(), 1, "a 400 is not tried again");
     let h = e.health().unwrap();
     assert_eq!((h.calls, h.failures, h.consecutive_failures), (1, 1, 1));
@@ -565,10 +567,16 @@ fn the_server_answers_a_refusing_service_as_not_retryable_and_reports_it() {
         assert_eq!(v["retryable"], false, "{v}");
         assert!(v["type"].as_str().unwrap().ends_with("/model-refused"), "{v}");
         assert!(v["detail"].as_str().unwrap().contains("answered 400"), "{v}");
+        // What the caller reads names neither the service's address nor its answer.
+        let detail = v["detail"].as_str().unwrap();
+        assert!(!detail.contains("127.0.0.1") && !detail.contains(&m.port.to_string()) && !detail.contains("unknown model"), "{v}");
     }
     let (st, v) = http(port, "GET", "/healthz", None).unwrap();
     assert_eq!(st, 200);
     assert_eq!(v["models_failing"][0]["model"], "embedder", "{v}");
+    // The probes answer without authentication: only the role, the id and the count.
+    assert!(v["models_failing"][0].get("last_error").is_none(), "{v}");
+    assert!(!v.to_string().contains("127.0.0.1"), "{v}");
     let (_, v) = http(port, "GET", "/readyz", None).unwrap();
     assert_eq!(v["models_failing"][0]["consecutive_failures"], 3, "{v}");
     let _ = std::fs::remove_dir_all(&d);

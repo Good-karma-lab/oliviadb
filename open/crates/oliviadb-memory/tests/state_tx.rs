@@ -128,11 +128,25 @@ fn update_operations() {
     assert!(apply_update(None, &[json!({"op": "drop"})]).is_err());
 }
 
+/// Issue 273: a non-empty path without the leading `/` is refused (RFC 6901 section 3), not read as
+/// the root, which replaced the whole document. The empty path stays the root.
+#[test]
+fn a_path_without_a_leading_slash_is_refused() {
+    let doc = json!({"owner": "x", "n": 1});
+    for op in ["set", "inc", "remove"] {
+        let e = apply_update(Some(doc.clone()), &[json!({"op": op, "path": "owner", "value": "y", "by": 1})]).unwrap_err();
+        assert!(e.contains("starts with `/`"), "{op}: {e}");
+    }
+    let r = apply_update(Some(doc.clone()), &[json!({"op": "set", "path": "/owner", "value": "y"})]).unwrap();
+    assert_eq!(r, json!({"owner": "y", "n": 1}));
+    assert_eq!(apply_update(Some(doc), &[json!({"op": "set", "path": "", "value": 5})]).unwrap(), json!(5));
+}
+
 #[test]
 fn team_items_are_seen_and_changed_by_the_team_only() {
     let (m, d) = mem("team");
     let (t, u) = (ns(&["T"]), ns(&["U"]));
-    let item = ns(&["swarm", "claims"]);
+    let item = ns(&["team", "notes"]);
     let team = |name: &str| Put { team: Some(name.into()), shared: true, index: Some(vec![]), ..Put::default() };
     // Ann (team T) writes a team item; the write needs membership.
     m.state.transact_as("acme", "ann", &t, TxPolicy::default(), |tx| tx.put(&item, "k", json!({"v": 1}), &team("T"))).unwrap();

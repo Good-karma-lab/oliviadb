@@ -116,8 +116,10 @@ every release archive beside `oliviadb-server` (built without the [built-in mode
 From source: `cargo build --release -p oliviadb-mcp` (add `--features models` for `--models`).
 
 ```text
-oliviadb-mcp --dir DIR --tenant T --principal P [--teams a,b] [--profiles read,memory,admin] [--models] [--no-rerank]
+oliviadb-mcp --dir DIR --tenant T --principal P [--teams a,b] [--profiles read,memory,admin,memory_audit] [--models] [--no-rerank]
 ```
+
+`oliviadb-mcp --help` prints this usage and `--version` the version. A missing `--dir`, `--tenant` or `--principal`, or a `--profiles` name that is none of the four, is a usage error (exit 2) that names it.
 
 | Flag | Means |
 |---|---|
@@ -284,7 +286,7 @@ completion offers only catalogue names (path types), never values.
   the episode text (case-insensitive substring; the entity may instead be listed in `entities`);
   a rejection says which one is missing and the episode is kept.
 * **Numbers.** Trust and scores are single precision and print as such (`0.6`).
-* **State.** `state_update` creates the objects on the way of an `inc` or `set` path unless
+* **State.** The `path` of a `state_update` operation (`inc`, `set`, `remove`) is a JSON pointer (RFC 6901): empty for the whole document, else it starts with `/` (`/owner`). A path without the slash (`owner`) is refused with 422; it used to replace the whole document. `state_update` creates the objects on the way of an `inc` or `set` path unless
   `create_parents` is false (then a missing parent is an error, as in JSON Patch). `state_delete`
   with `prefix` answers `deleted` (documents that were visible) and `expired_removed` (expired
   documents removed with them; an expired document reads as not found until it is deleted).
@@ -668,7 +670,10 @@ answers as missing). `resources/list` lists the same URIs.
   filtered (row predicates, attribute visibility) and masked (values, personal-data
   class) by the same policy.
 * Untrusted episode text flagged by the injection guard is withheld from recall and from
-  path reads, shown only through `memory_expand` with a warning. A pack lists such items
+  path reads, shown only through `memory_expand` with a warning. Facts get the same guard: one
+  whose value, entity or attribute the guard flags, or that was written with a flagged episode,
+  is a withheld item of a pack (no entity, attribute or value in the text), a hit with
+  `"untrusted": true` and no value in `memory_search`, and a withheld value in fact listings. A pack lists such items
   last, with `"withheld": true`, and the answer of the `memory_remember` that wrote the text has
   `"flagged": true` and says so in its text, so its author knows. The guard is one of the
   built-in [models](models.md) and is **off by default**: without it nothing is ever flagged, so

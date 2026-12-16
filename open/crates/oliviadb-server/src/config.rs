@@ -15,6 +15,9 @@
 //!  "schema": "bank.olv", "environment": "production", "cache_mb": 512}
 //! ```
 //!
+//! `jwt.memory_view_teams` (optional, a list of team names): the teams an operator with the
+//! `memory_audit` profile may state when viewing the memory of a principal that has no API key
+//! (`crate::memory_view`); without it no team can be stated for such a principal.
 //! `jwt.jwks_file` is read again on use when a second has passed since it was last read
 //! (`crate::auth::JwtConfig::jwks_file`): replace it to rotate or revoke keys.
 //! `jwt.jwks_url` instead (not both) fetches the issuer's key set from `https://` (`http://`
@@ -217,6 +220,9 @@ pub struct Config {
 pub fn parse_api_keys(v: &Value) -> Result<Vec<ApiKey>, String> {
     let mut api_keys = vec![];
     for k in v.as_array().cloned().unwrap_or_default() {
+        if let (Some(t), Some(p)) = (k["tenant"].as_str(), k["principal"].as_str()) {
+            crate::auth::check_identity(t, p).map_err(|e| format!("api_keys[]: {e}"))?;
+        }
         api_keys.push(ApiKey {
             id: k["id"].as_str().map(String::from),
             expires_ms: match &k["expires"] {
@@ -365,6 +371,7 @@ impl Config {
                     jwks_file,
                     jwks_cache: Default::default(),
                     jwks_remote,
+                    view_teams: j["memory_view_teams"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                 })
             }
             _ => None,

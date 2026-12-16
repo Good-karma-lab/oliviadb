@@ -77,7 +77,15 @@ pub struct Settings {
     /// GHNP answers blank at once and is sent with the program's next call (docs/integration.md,
     /// "Deferred REPL"). Off by default: the REPL's own status then comes with a later call.
     pub defer_repl: bool,
+    /// How long the open waits for the server's answers to HELLO and AUTH
+    /// (`OLIVIADB_DLI_OPEN_TIMEOUT_MS`; `None`: [`OPEN_TIMEOUT_MS`]). A socket whose other end is not
+    /// the DL/I server (the `oliviadb serve --local` socket speaks another protocol) never answers: the
+    /// open then fails with the reason instead of waiting for ever.
+    pub open_timeout_ms: Option<u64>,
 }
+
+/// The default of [`Settings::open_timeout_ms`].
+pub const OPEN_TIMEOUT_MS: u64 = 10_000;
 
 /// Options of HELLO and READY: (name, value).
 type Options = Vec<(Vec<u8>, Vec<u8>)>;
@@ -104,6 +112,7 @@ impl Settings {
             record_prefetch: v("OLIVIADB_DLI_RECORD_PREFETCH").map(|x| !matches!(x.as_str(), "0" | "off" | "false" | "no")),
             pattern: v("OLIVIADB_DLI_PATTERN").map(|x| !matches!(x.as_str(), "0" | "off" | "false" | "no")),
             defer_repl: v("OLIVIADB_DLI_DEFER_REPL").is_some_and(|x| matches!(x.as_str(), "1" | "true" | "yes")),
+            open_timeout_ms: v("OLIVIADB_DLI_OPEN_TIMEOUT_MS").and_then(|x| x.parse().ok()).filter(|n| *n > 0),
         })
     }
 
@@ -195,11 +204,15 @@ struct Conn {
 impl Conn {
     /// A connection of `session`; `control` for its control connection (no read-ahead asked).
     fn open(set: &Settings, session: &str, control: bool) -> Result<Conn, String> {
+        #[cfg(unix)]
+        let mut timed: Option<std::os::unix::net::UnixStream> = None;
         let (s, close): (Box<dyn Io>, Box<dyn Fn() + Send + Sync>) = if let Some(path) = set.address.strip_prefix("unix:") {
             #[cfg(unix)]
             {
                 let u = std::os::unix::net::UnixStream::connect(path).map_err(|e| format!("{path}: {e}"))?;
+                let _ = u.set_read_timeout(Some(std::time::Duration::from_millis(set.open_timeout_ms.unwrap_or(OPEN_TIMEOUT_MS))));
                 let c = u.try_clone().map_err(|e| format!("{path}: {e}"))?;
+                timed = Some(u.try_clone().map_err(|e| format!("{path}: {e}"))?);
                 (Box::new(u), Box::new(move || drop(c.shutdown(std::net::Shutdown::Both))))
             }
             #[cfg(not(unix))]
@@ -256,13 +269,26 @@ impl Conn {
                 c.pattern = want_pattern && c.read_ahead > 0 && opts.iter().any(|(k, v)| k == b"dli_pattern" && v == b"1");
             }
             Ok((_, body)) => return Err(format!("HELLO: {}", problem(&body))),
+            Err(Fail::Lost(t)) if t.contains("no answer") => {
+                return Err(format!(
+                    "HELLO: {t}; {} is not a DL/I server's client address (the `oliviadb serve --local` socket serves the library's local call path, not client mode: connect to the server's `--listen` address)",
+                    set.address
+                ));
+            }
             Err(f) => return Err(format!("HELLO: {}", f.text())),
         }
         let mut b = vec![];
         put_lp(&mut b, b"token");
         put_lp(&mut b, set.credential()?.as_bytes());
         match c.ask(op::AUTH, &b) {
-            Ok((op::AUTH_OK, _)) => Ok(c),
+            Ok((op::AUTH_OK, _)) => {
+                // The open is done: a call may take as long as the server needs.
+                #[cfg(unix)]
+                if let Some(u) = &timed {
+                    let _ = u.set_read_timeout(None);
+                }
+                Ok(c)
+            }
             Ok((_, body)) => Err(format!("the server refused the credential: {}", problem(&body))),
             Err(f) => Err(format!("AUTH: {}", f.text())),
         }
@@ -305,6 +331,9 @@ impl Conn {
 }
 
 fn lost(e: std::io::Error) -> Fail {
+    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        return Fail::Lost("no answer from the DL/I server in the time allowed for the open (OLIVIADB_DLI_OPEN_TIMEOUT_MS)".into());
+    }
     Fail::Lost(format!("the connection to the DL/I server ended: {e}"))
 }
 
@@ -957,5 +986,31 @@ impl<'a> Rd<'a> {
     fn lp(&mut self) -> Result<&'a [u8], ()> {
         let n = self.varint()? as usize;
         self.take(n)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Issue 288: a socket whose other end never answers HELLO (the `oliviadb serve --local` socket
+    /// speaks the library's local call path) fails the open with the reason instead of hanging.
+    #[test]
+    fn a_unix_socket_that_never_answers_fails_the_open_with_the_reason() {
+        let path = std::env::temp_dir().join(format!("olv-ffi-silent-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let t = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(s);
+        });
+        let set = Settings { address: format!("unix:{}", path.display()), key: Some("k".into()), open_timeout_ms: Some(300), ..Settings::default() };
+        let t0 = std::time::Instant::now();
+        let e = Conn::open(&set, "s", false).err().expect("no answer is an error");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert!(e.contains("HELLO") && e.contains("no answer") && e.contains("--listen"), "{e}");
+        let _ = t.join();
+        let _ = std::fs::remove_file(&path);
     }
 }

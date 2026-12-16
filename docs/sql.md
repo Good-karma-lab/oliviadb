@@ -682,7 +682,7 @@ Served by `oliviadb-server` with an `sql` section (`oliviadb_server::sql`), on t
   `uint8` `smallint`; `int32`, `uint16` `integer`; `int64`, `uint32` `bigint`; `uint64`
   `numeric(20,0)`; `date` `date` (compared with text as a date, see [SQL](#sql)); `timestamp` `timestamp with time zone` (shown in UTC,
   `2026-03-01 10:00:00+00`); `bool` `boolean`; `float64` `double precision` (written as
-  PostgreSQL 16 writes it: `1.2e-05`, `1e+15`); `bytes(n)` `bytea`; `enum` (the code the schema stores for the member, `open = "O"` shows `O`; a condition compares with the code),
+  PostgreSQL 16 writes it: `1.2e-05`, `1e+15`); `bytes(n)` `bytea`; `enum` (the code the schema stores for the member, `open = "O"` shows `O`; a condition compares with the code, a member's name in `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN` against the column is taken for its code, and a text that is neither a code nor a name is refused with `22P02` instead of matching nothing; other places an enum column is used (a function, a `CASE`) compare the stored code as it is),
   `text`, `ref` `text`. A masked field is `text`. Variant fields are columns of the type's
   table, NULL in rows of another case.
 * **Rights**, as on the network API: the user reads as its tenant's principal under the
@@ -695,8 +695,11 @@ Served by `oliviadb-server` with an `sql` section (`oliviadb_server::sql`), on t
   call of the profile's quota (`53400` past it), and its consistency rule decides whether an
   older version may be read (`42501` without `as_of allowed`).
 * **Versions**: the network API's versions. `AS OF VERSION n` reads version `n` (refused with
-  `22023` when not reached or older than the history kept); `AS OF TIMESTAMP 'UTC'` the newest
-  version at or before that time (versions carry their commit time in milliseconds); `AS OF
+  `22023` when its time is still to come, or older than the history kept; a version whose time
+  has passed with no commit since is answered by the newest state); `AS OF TIMESTAMP 'UTC'` the
+  newest version at or before that time (versions carry their commit time in milliseconds; a
+  time that has passed with no commit since gives the newest state, a time still to come is
+  `22023`); `AS OF
   SOURCE` is refused (`0A000`): it names a replicated source system's time.
 * **Where it runs**: on the network server, a single node. Statements read under the store's
   read lock one table read at a time; `scan_rows` and `timeout_ms` bound them as below.
@@ -759,7 +762,12 @@ transactions are refused with `25006`; with [writes as DL/I calls](#writes-as-dl
   aliases, positions), `LIMIT`/`OFFSET`/`FETCH FIRST`, `AS OF`;
 * expressions: arithmetic in exact decimals, `||`, comparisons, `AND OR NOT`, `IS NULL`,
   `IN (list)`, `IN (SELECT ...)`, `EXISTS`, scalar subqueries (correlated), `LIKE`/`ILIKE`,
-  `~` and `!~` regular expressions (literals, `.`, classes, groups, `* + ?`, anchors),
+  `~` and `!~` regular expressions (literals, `.`, bracket classes with ranges and `^`, groups, `|`, `* + ?`,
+  anchors, `\d`, and `\` before a punctuation character). PostgreSQL syntax outside that list is refused, never read
+  as something else: back-references (`\1`), `[[:digit:]]`-style classes, `\y \m \A \Z`, `\t \x41 \w \s` and
+  other escapes, a backslash inside `[...]`, `(?...)` and `{m,n}` answer SQLSTATE 0A000; a backslash before a
+  letter PostgreSQL has no escape for answers 2201B (PostgreSQL manual, 9.7.3 "POSIX Regular Expressions").
+  `SIMILAR TO` is not supported (42601),
   `BETWEEN`, `CASE`, casts, `row_number() OVER (PARTITION BY ... ORDER BY ...)`;
 * functions: `count sum min max avg string_agg bool_and bool_or`, `upper lower trim
   length substr concat coalesce nullif abs round`, `version() current_database()
@@ -818,7 +826,7 @@ Tested clients (what was run; `x` = works, read-only):
 |---|---|---|
 | psql 16 (container `postgres:16`; `tools/psql-docker.sh`) | `\dt`, `\dn`, `\d` and `\d+` of a table, `\l`, `\du`, `\df`, `\gdesc`, queries, `EXPLAIN` | x |
 | psql 19 | `\dt`, `\dn`, `\d` (its describe queries start with a comment, which is skipped as PostgreSQL's lexer does), TLS | x |
-| pgJDBC 42.7.15 | statements, prepared statements with server-side preparation and binary transfer, `ResultSetMetaData`, `DatabaseMetaData.getSchemas`, `getTables`, `getColumns`, `getPrimaryKeys`, `getImportedKeys`, `getIndexInfo` | x |
+| pgJDBC 42.7.15 | statements, prepared statements with server-side preparation and binary transfer, `ResultSetMetaData`, `DatabaseMetaData.getSchemas`, `getTables`, `getColumns`, `getPrimaryKeys`, `getImportedKeys`, `getIndexInfo`, `getTypeInfo`, `getBestRowIdentifier` (the primary key columns, so a grid can be edited) | x |
 | pgJDBC 42.7.4 | `getIndexInfo` (it writes the schema and table as literals); `getPrimaryKeys` is refused with 42601 | partly |
 | DBeaver, DataGrip, Metabase, Power BI / ODBC | not run: they issue the catalog queries above (and others) | untested |
 

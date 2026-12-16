@@ -16,6 +16,11 @@
   its tenant, and every read and write stays inside it: two tenants can each have a
   `Customer/42`, and neither sees the other's. All tenants share the schema. A tenant comes
   into being with its first key: there is nothing else to create.
+  The `version` in answers is the store's commit counter, shared by all tenants of the
+  database: a tenant that polls it can tell *that* another tenant wrote, and roughly how often,
+  though never what. It is not hidden because read-your-writes tokens (`min_ts`) and change
+  cursors are built on it. If that activity must stay private between customers, give each its
+  own server (database) instead of a tenant.
 * **Store.** A directory of the storage engine. The server's database is one; a DL/I system
   ([migrate from the mainframe](guide-mainframe.md)) keeps its databases in stores of its own.
 

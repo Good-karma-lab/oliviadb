@@ -116,3 +116,18 @@ fn a_mask_with_unknown_operands_is_named() {
     assert!(e.contains("PSB AGENTPSB") && e.contains("line 4") && e.contains("MASK") && e.contains("TYPE"), "{e}");
     assert!(!e.contains("no PSBGEN"), "{e}");
 }
+
+/// Issue 149: a MASK line of 72 columns has a non-blank column 72, which continues it onto the
+/// PSBGEN line (HLASM Language Reference, continuation-indicator field); the error names the
+/// line instead of only "no PSBGEN statement".
+#[test]
+fn a_mask_line_ending_in_column_72_names_the_continuation() {
+    let mask = "         MASK DBDNAME=PARTDB,SEGMENT=PART,FIELD=DESC,HOW=PARTIAL,KEEP=3";
+    let mask = format!("{mask}{}", "X".repeat(72 - mask.len()));
+    assert_eq!(mask.len(), 72);
+    let src = format!(
+        "         PCB   TYPE=DB,DBDNAME=PARTDB,PROCOPT=G,KEYLEN=4\n         SENSEG NAME=PART,PARENT=0\n{mask}\n         PSBGEN LANG=COBOL,PSBNAME=AGENTPSB\n         END\n"
+    );
+    let e = AgentPsb::parse(&src).unwrap_err();
+    assert!(e.contains("no PSBGEN statement") && e.contains("column 72 of line 3"), "{e}");
+}

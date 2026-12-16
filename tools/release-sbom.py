@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""The release SBOM: an SPDX 2.3 JSON document of what the release archives ship.
+
+It is built from the dependency graph of the packages each archive's binaries are built from
+(`cargo tree -p ... --target T -e normal,build`: the same package selection and feature
+unification as `cargo build -p ...`, with no dev-dependencies and nothing of the fuzz
+workspace, which has its own lock file), the registry checksums of `Cargo.lock`, and the
+SHA-256 and SHA-1 of every file inside each archive. It does not scan the source tree
+(OliviaDB/oliviadb#281).
+
+  python3 tools/release-sbom.py --dist dist --tag v0.5.4 --output dist/oliviadb-v0.5.4.spdx.json
+      # one entry per oliviadb-<tag>-<target>.tar.gz in dist
+  python3 tools/release-sbom.py --check
+      # no archives: the graph of this host's target, and the invariants of the document
+      # (every registry crate has its checksum, no dev-only crate, no fuzz crate)
+
+Needs `cargo` and the repository's Cargo.lock.
+"""
+import argparse, datetime, hashlib, json, pathlib, re, subprocess, sys, tarfile, tomllib, uuid
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The packages each archive is built from (.github/workflows/release.yml, Build).
+BASE = ["oliviadb-ops", "oliviadb-server", "oliviadb-sql", "oliviadb-lsp", "oliviadb-mcp"]
+DLI = ["oliviadb-dli-lib", "oliviadb-dli-jni"]
+# The package each shipped file is built from.
+FILE_PKG = {
+    "oliviadb": "oliviadb-ops", "oliviadb-server": "oliviadb-server", "oliviadb-sql-server": "oliviadb-sql",
+    "oliviadb-lsp": "oliviadb-lsp", "oliviadb-mcp": "oliviadb-mcp",
+    "liboliviadb_dli": "oliviadb-dli-lib", "liboliviadb_dli_jni": "oliviadb-dli-jni",
+}
+NODE = re.compile(r"^(\d+)(\S+) v(\S+)(?: \((?!\*|proc-macro)([^)]*)\))?.*?\|(.*)$")
+
+
+def lock_index():
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    return {(p["name"], p["version"]): p for p in lock["package"]}
+
+
+def tree(roots, target):
+    """(nodes, edges) of the graph under `roots` for `target`: nodes `(name, version)` with
+    their licence text, edges `(parent, child)`."""
+    cmd = ["cargo", "tree", "--locked", "--target", target, "-e", "normal,build", "--prefix", "depth", "--format", "{p}|{l}"]
+    for r in roots:
+        cmd += ["-p", r]
+    out = subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    nodes, edges, stack = {}, set(), []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        m = NODE.match(line)
+        if not m:
+            sys.exit(f"release-sbom: cannot read the cargo tree line: {line!r}")
+        depth, name, ver, _, lic = m.groups()
+        depth = int(depth)
+        key = (name, ver)
+        nodes[key] = lic.strip()
+        del stack[depth:]
+        if stack:
+            edges.add((stack[-1], key))
+        stack.append(key)
+    return nodes, edges
+
+
+def host_target():
+    out = subprocess.run(["rustc", "-vV"], check=True, capture_output=True, text=True).stdout
+    return re.search(r"^host: (\S+)", out, re.M).group(1)
+
+
+def digests(data):
+    return [{"algorithm": "SHA256", "checksumValue": hashlib.sha256(data).hexdigest()}, {"algorithm": "SHA1", "checksumValue": hashlib.sha1(data).hexdigest()}]
+
+
+def source_of(p):
+    src = p.get("source", "")
+    if src.startswith("registry+"):
+        return f"https://crates.io/api/v1/crates/{p['name']}/{p['version']}/download"
+    if src.startswith("git+"):
+        return src[4:]
+    return "NOASSERTION"
+
+
+def build(archives, check_target=None):
+    """The SPDX document. `archives`: {archive name: {file name: bytes}}; with none,
+    `check_target` is the one target whose graph is described."""
+    lock = lock_index()
+    runs = []  # (label, target, roots, archive or None)
+    if archives:
+        for name in sorted(archives):
+            m = re.fullmatch(r"oliviadb-(v?[0-9][^-]*(?:-[A-Za-z0-9.]+)*?)-((?:x86_64|aarch64)-[a-z0-9_-]+)\.tar\.gz", name)
+            if not m:
+                sys.exit(f"release-sbom: cannot read the target from the archive name {name}")
+            files = archives[name]
+            has_dli = any(f.startswith("liboliviadb_dli") for f in files)
+            runs.append((name, m.group(2), BASE + (DLI if has_dli else []), name))
+    else:
+        runs.append((f"host {check_target}", check_target, BASE + DLI, None))
+    ids, packages, rels, files_out = {}, [], [], []
+
+    def pkg_id(key):
+        if key not in ids:
+            ids[key] = f"SPDXRef-Package-{len(ids) + 1}"
+        return ids[key]
+
+    seen_nodes, seen_edges, used_in = {}, set(), {}
+    for label, target, roots, _ in runs:
+        nodes, edges = tree(roots, target)
+        for k, lic in nodes.items():
+            seen_nodes[k] = lic
+            used_in.setdefault(k, set()).add(target)
+        seen_edges |= edges
+    for key in sorted(seen_nodes):
+        name, ver = key
+        lp = lock.get(key)
+        if lp is None:
+            sys.exit(f"release-sbom: {name} {ver} is in the dependency graph but not in Cargo.lock")
+        p = {
+            "name": name, "SPDXID": pkg_id(key), "versionInfo": ver, "downloadLocation": source_of(lp), "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION", "licenseDeclared": seen_nodes[key].replace("/", " OR ") or "NOASSERTION",
+            "copyrightText": "NOASSERTION",
+            "comment": "in the binaries built for: " + ", ".join(sorted(used_in[key])),
+        }
+        if "checksum" in lp:
+            p["checksums"] = [{"algorithm": "SHA256", "checksumValue": lp["checksum"]}]
+            p["externalRefs"] = [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": f"pkg:cargo/{name}@{ver}"}]
+        packages.append(p)
+    for a, b in sorted(seen_edges):
+        rels.append({"spdxElementId": ids[a], "relationshipType": "DEPENDS_ON", "relatedSpdxElement": ids[b]})
+    describes = []
+    byname = {k[0]: k for k in seen_nodes if k[0].startswith("oliviadb-")}
+    n = 0
+    for label, target, roots, arch in runs:
+        if arch is None:
+            describes += [ids[byname[r]] for r in roots if r in byname]
+            continue
+        n += 1
+        aid = f"SPDXRef-Archive-{n}"
+        blob = archives[arch]["__bytes__"]
+        packages.append({
+            "name": arch, "SPDXID": aid, "versionInfo": "", "downloadLocation": "NOASSERTION", "filesAnalyzed": False, "licenseConcluded": "NOASSERTION",
+            "licenseDeclared": "Apache-2.0", "copyrightText": "NOASSERTION", "checksums": digests(blob), "comment": f"release archive for {target}",
+        })
+        describes.append(aid)
+        for fname, data in sorted(archives[arch].items()):
+            if fname == "__bytes__":
+                continue
+            stem = fname.split(".")[0] if fname.startswith("lib") else fname
+            src = FILE_PKG.get(stem)
+            if src is None:
+                continue  # licences, header, README: not built from a crate
+            fid = f"SPDXRef-File-{n}-{len(files_out) + 1}"
+            files_out.append({"fileName": f"{arch}/{fname}", "SPDXID": fid, "checksums": digests(data), "licenseConcluded": "NOASSERTION", "copyrightText": "NOASSERTION"})
+            rels.append({"spdxElementId": aid, "relationshipType": "CONTAINS", "relatedSpdxElement": fid})
+            rels.append({"spdxElementId": fid, "relationshipType": "GENERATED_FROM", "relatedSpdxElement": ids[byname[src]]})
+    doc = {
+        "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0", "SPDXID": "SPDXRef-DOCUMENT", "name": "oliviadb release",
+        "documentNamespace": f"https://olivia-db.com/spdx/oliviadb-{uuid.uuid4()}",
+        "creationInfo": {"created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "creators": ["Tool: tools/release-sbom.py"]},
+        "documentDescribes": describes, "packages": packages, "files": files_out, "relationships": rels,
+    }
+    return doc
+
+
+def read_archives(dist):
+    out = {}
+    for f in sorted(pathlib.Path(dist).glob("oliviadb-*.tar.gz")):
+        members = {"__bytes__": f.read_bytes()}
+        with tarfile.open(f) as t:
+            for m in t.getmembers():
+                if m.isfile():
+                    members[pathlib.PurePosixPath(m.name).name] = t.extractfile(m).read()
+        out[f.name] = members
+    if not out:
+        sys.exit(f"release-sbom: no oliviadb-*.tar.gz in {dist}")
+    return out
+
+
+def check(doc):
+    """Invariants of a document of this repository's shipped packages."""
+    names = {p["name"] for p in doc["packages"]}
+    bad = []
+    if not doc["packages"] or "oliviadb-server" not in names:
+        bad.append("the document has no oliviadb-server package")
+    for p in doc["packages"]:
+        if p["downloadLocation"].startswith("https://crates.io/") and not p.get("checksums"):
+            bad.append(f"{p['name']} {p['versionInfo']} has no checksum")
+    # A crate only the tests use, and the crates of the fuzz workspace, are not shipped.
+    for dev in ("oliviadb-testkit", "oliviadb-fuzzing", "libfuzzer-sys", "arbitrary"):
+        if dev in names:
+            bad.append(f"{dev} is not part of the binaries")
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dist")
+    ap.add_argument("--tag")
+    ap.add_argument("--output")
+    ap.add_argument("--check", action="store_true")
+    a = ap.parse_args()
+    if a.check:
+        doc = build(None, host_target())
+        bad = check(doc)
+        if bad:
+            sys.exit("release-sbom: " + "; ".join(bad))
+        print(f"release-sbom: {len(doc['packages'])} packages, every registry crate with its checksum")
+        return
+    if not (a.dist and a.output):
+        ap.error("--dist and --output (or --check)")
+    doc = build(read_archives(a.dist))
+    bad = check(doc)
+    if bad:
+        sys.exit("release-sbom: " + "; ".join(bad))
+    pathlib.Path(a.output).write_text(json.dumps(doc, indent=1) + "\n")
+    print(f"release-sbom: {a.output}: {len(doc['packages'])} packages, {len(doc['files'])} files")
+
+
+if __name__ == "__main__":
+    main()

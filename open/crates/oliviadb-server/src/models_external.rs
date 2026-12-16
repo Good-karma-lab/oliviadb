@@ -392,9 +392,12 @@ impl Client {
                     return serde_json::from_slice(&b).map_err(|e| Failure::lasting(format!("{} answered with JSON that does not parse: {e}", self.cfg.url)));
                 }
                 Ok((status, retry_after, b)) => {
+                    // The provider's body is for the operator's log, not for the caller: it
+                    // goes to the log here and the error carries the status alone.
                     let text = self.scrub(&String::from_utf8_lossy(&b[..b.len().min(300)]));
+                    crate::elog!("oliviadb-server: models.{}: {} answered {status}: {}", self.what, self.cfg.url, text.trim());
                     let again = matches!(status, 408 | 429 | 500 | 502 | 503 | 504);
-                    (again, retry_after, format!("{} answered {status}: {}", self.cfg.url, text.trim()))
+                    (again, retry_after, format!("{} answered {status}", self.cfg.url))
                 }
                 Err(e) => (true, None, self.scrub(&e)),
             };
@@ -420,6 +423,10 @@ impl Client {
 
     /// Count the outcome of one request of the model (after its retries) for the health report.
     fn note<T>(&self, r: Result<T, Failure>) -> Result<T, Failure> {
+        let r = r.map_err(|f| {
+            crate::elog!("oliviadb-server: models.{}: {}", self.what, f.msg);
+            Failure { transient: f.transient, msg: f.msg.replace(&self.cfg.url, &format!("the {} model service", self.what)) }
+        });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let mut h = self.health.lock().unwrap();
         h.calls += 1;
@@ -430,6 +437,8 @@ impl Client {
             }
             Err(f) => {
                 h.failures += 1;
+                // What the health report and the callers read names the service by its role,
+                // never by its address.
                 h.consecutive_failures += 1;
                 h.last_error = Some(f.msg.chars().take(500).collect());
                 h.last_error_at_ms = Some(now);

@@ -22,7 +22,7 @@ when you would do this: [Legacy & DL/I](legacy.md).
   you unpacked and put it on `PATH`:
 
     ```sh
-    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.2-x86_64-unknown-linux-gnu
+    export OLIVIADB_HOME=$PWD/oliviadb-v0.5.4-x86_64-unknown-linux-gnu
     export PATH=$OLIVIADB_HOME:$PATH
     ```
 
@@ -581,7 +581,7 @@ A deadlock ends one program with BC (when it issued INIT STATUS GROUPB) or U0777
 modes. A program whose connection ends is backed out to its last commit point; after a
 lost commit (`OLIVIADB_LOST`, -5) `oliviadb_outcome` says whether it committed.
 
-**The C ABI version.** `oliviadb_abi_version()` returns 18 in this build. Each version
+**The C ABI version.** `oliviadb_abi_version()` returns 19 in this build. Each version
 only added functions; a program built for an older version keeps working. What each version
 added: [embedding the DL/I layer](integration.md#c-abi-versions).
 
@@ -597,6 +597,10 @@ added: [embedding the DL/I layer](integration.md#c-abi-versions).
 | 13 | callers that do not use C's variadic convention (COBOL on Apple silicon) |
 | 14 | client mode: `OLIVIADB_DLI_SERVER`, `oliviadb_connect`, `oliviadb_outcome` |
 | 15 | `oliviadb_set_bmp` (a program run as a BMP), `oliviadb_register_partition_selector2` (the exit's partition order), `oliviadb_register_olvhash1` |
+| 16 | `oliviadb_call_layout` (a call site's layout) |
+| 17 | `oliviadb_call_group` (an ordered group of database calls, client mode) |
+| 18 | `oliviadb_call_group_sync` (such a group closed by a commit point, client mode) |
+| 19 | `oliviadb_call_reads` (independent GU, GN or GNP through distinct database PCBs in one request, client mode) |
 
 ## The same calls from C, Rust, Java and Python
 
@@ -680,7 +684,7 @@ Apache-2.0; the library it loads is licensed separately.
 
 ```toml
 [dependencies]
-oliviadb-dli = "0.1"
+oliviadb-dli = "0.5"
 ```
 
 <!-- test: dli-rust/main.rs -->
@@ -721,7 +725,7 @@ prints.
 <dependency>
   <groupId>com.olivia-db</groupId>
   <artifactId>oliviadb-dli</artifactId>
-  <version>0.5.2</version>
+  <version>0.5.4</version>
 </dependency>
 ```
 
@@ -731,8 +735,8 @@ classes alone and on that platform's library, each its own classifier of the sam
 library on the class path whichever jar holds it:
 
 ```xml
-<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.2</version><classifier>slim</classifier></dependency>
-<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.2</version><classifier>linux-x86_64</classifier></dependency>
+<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.4</version><classifier>slim</classifier></dependency>
+<dependency><groupId>com.olivia-db</groupId><artifactId>oliviadb-dli</artifactId><version>0.5.4</version><classifier>linux-x86_64</classifier></dependency>
 ```
 
 <!-- test: dli-java/Main.java -->

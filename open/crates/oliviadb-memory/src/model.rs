@@ -71,6 +71,11 @@ pub struct ClaimRec {
     pub visibility: Visibility,
     /// Inferred by an agent (GDPR art. 22: profiling) rather than stated.
     pub inferred: bool,
+    /// Prompt-injection risk (0..1) of the fact's entity, attribute and value, or of the
+    /// episode it was written with, from the configured guard at write time; a risky fact is
+    /// withheld from recall until expanded on purpose, as a risky episode is.
+    #[serde(default)]
+    pub risk: f32,
 }
 
 /// One interaction of a principal in a thread.

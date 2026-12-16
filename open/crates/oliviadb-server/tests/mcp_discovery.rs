@@ -44,6 +44,10 @@ fn msg(method: &str, params: Value, with_meta: bool) -> String {
 }
 
 async fn start(name: &str, jwt: bool) -> (std::net::SocketAddr, std::path::PathBuf) {
+    start_aud(name, jwt.then_some("https://db.example/mcp")).await
+}
+
+async fn start_aud(name: &str, audience: Option<&str>) -> (std::net::SocketAddr, std::path::PathBuf) {
     let d = std::env::temp_dir().join(format!("oliviadb-server-discovery-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let core = Core::new(Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-disc"))).unwrap()));
@@ -54,9 +58,9 @@ async fn start(name: &str, jwt: bool) -> (std::net::SocketAddr, std::path::PathB
         identity: Identity { tenant: "acme".into(), principal: "agent-a".into(), teams: vec![], profiles: vec![Profile::Read, Profile::Memory] },
         attrs: HashMap::new(),
     };
-    let jwt = jwt.then(|| JwtConfig {
+    let jwt = audience.map(|aud| JwtConfig {
         issuer: "https://issuer.test".into(),
-        audience: "https://db.example/mcp".into(),
+        audience: aud.into(),
         jwks: json!({"keys": []}),
         tenant_claim: "t".into(),
         default_tenant: None,
@@ -141,6 +145,19 @@ async fn oauth_metadata_is_discoverable_without_credentials() {
     // RFC 9728 section 3.3: the resource is the identifier the well-known URI was made from.
     let (st, _, v) = raw(a, "GET", "/.well-known/oauth-protected-resource/other", &[], "").await;
     assert_eq!((st, v["resource"].as_str()), (200, Some("https://db.example/other")), "{v}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Issue 273 item 3: with an audience that is the bare origin, the 401 on `/mcp` still names the
+/// document suffixed with `/mcp` (RFC 9728 section 3.3), whose `resource` is the endpoint URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_401_on_mcp_names_the_path_suffixed_document_for_an_origin_audience() {
+    let (a, d) = start_aud("oauth-origin", Some("https://db.example")).await;
+    let (st, h, _) = raw(a, "POST", "/mcp", &[], "{}").await;
+    assert_eq!(st, 401);
+    assert!(h.contains("resource_metadata=\"https://db.example/.well-known/oauth-protected-resource/mcp\""), "{h}");
+    let (st, _, v) = raw(a, "GET", "/.well-known/oauth-protected-resource/mcp", &[], "").await;
+    assert_eq!((st, v["resource"].as_str()), (200, Some("https://db.example/mcp")), "{v}");
     let _ = std::fs::remove_dir_all(d);
 }
 

@@ -26,6 +26,7 @@
 use crate::crypto::{b64url, open_raw, random, seal_det, seal_raw, unb64url};
 use crate::policy::{MaskHow, Policy, mask_value};
 use crate::text::{ApproxTokens, Bm25, TextMasker, TokenCounter, apply_mask};
+use oliviadb_core::sync::MutexExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -682,7 +683,7 @@ impl AgentView {
     /// Bring the search index to the source's newest version (built on first use from a
     /// full scan, then kept current from the changes the source applied).
     pub fn refresh(&self) -> Result<(), String> {
-        let mut ix = self.index.lock().unwrap();
+        let mut ix = self.index.lock_ok();
         let now = self.src.version();
         if !ix.built {
             // The catalog as the agent sees it: searchable descriptions of types.
@@ -747,7 +748,7 @@ impl AgentView {
     /// `budget` tokens; `collection` limits the search to one collection.
     pub fn recall(&self, query: &str, budget: usize, collection: Option<&str>) -> Result<DataPack, String> {
         self.refresh()?;
-        let ix = self.index.lock().unwrap();
+        let ix = self.index.lock_ok();
         let hits = ix.bm25.search(query, 64, |id| collection.is_none_or(|c| ix.docs.get(&id).is_some_and(|d| d.collection == c)));
         let mut text = String::new();
         let mut items = vec![];

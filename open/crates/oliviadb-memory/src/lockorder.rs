@@ -7,13 +7,18 @@
 //! writers take the write locks in the same order and hold them to the end of the commit.
 //!
 //! Every lock taken through this module is checked: taking a lock while one of the same or
-//! a later rank is held panics, naming both. It is an invariant check, on in every build
+//! a later rank is held is a breach, naming both. It is an invariant check, on in every build
 //! (a few instructions per lock): a breach is a bug that could deadlock, found even when the
-//! timing that would deadlock does not occur. `tests/lock_stress.rs` (every kind of call at
+//! timing that would deadlock does not occur. A test or debug build (`debug_assertions`) panics
+//! at a breach, so the bug is found. A release build does not crash the thread (a panic with a
+//! lock held poisons it for every other call): the breach is counted ([`breaches`], the metric
+//! `oliviadb_lock_order_breaches_total`), the first one is logged with both lock names, and the
+//! call goes on, as it would without the check. Alert on the counter: it is a bug to report. `tests/lock_stress.rs` (every kind of call at
 //! once under a watchdog) and the HA simulator are what give confidence none remains.
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 pub(crate) const INDEX: u8 = 0;
@@ -26,15 +31,35 @@ thread_local! {
     static HELD: Cell<u8> = const { Cell::new(0) };
 }
 
+static BREACHES: AtomicU64 = AtomicU64::new(0);
+
+/// How many lock-order breaches this process has survived (release builds; a debug build panics).
+pub fn breaches() -> u64 {
+    BREACHES.load(Ordering::Relaxed)
+}
+
+/// The breach of taking `rank` while `held` (one bit per rank) is held, described, or None.
+fn breach(held: u8, rank: u8) -> Option<String> {
+    if held >> rank == 0 {
+        return None;
+    }
+    let later = (rank..3).find(|r| held & (1 << r) != 0).unwrap_or(rank);
+    Some(format!(
+        "lock order: taking the {} while holding the {} (order: recall index, durable tree, session tree)",
+        NAMES[rank as usize], NAMES[later as usize]
+    ))
+}
+
 fn check(rank: u8) {
     HELD.with(|h| {
         let held = h.get();
-        if held >> rank != 0 {
-            let later = (rank..3).find(|r| held & (1 << r) != 0).unwrap_or(rank);
-            panic!(
-                "lock order: taking the {} while holding the {} (order: recall index, durable tree, session tree)",
-                NAMES[rank as usize], NAMES[later as usize]
-            );
+        if let Some(why) = breach(held, rank) {
+            if cfg!(debug_assertions) {
+                panic!("{why}");
+            }
+            if BREACHES.fetch_add(1, Ordering::Relaxed) == 0 {
+                eprintln!("oliviadb-memory: {why}; going on (further breaches are counted in oliviadb_lock_order_breaches_total, not logged)");
+            }
         }
         h.set(held | (1 << rank));
     });
@@ -101,10 +126,23 @@ mod tests {
             let _a = read(&d, DURABLE);
             let _c = read(&s, SESSION);
         }
+        assert_eq!(breach(1 << SESSION, INDEX).as_deref().map(|m| m.contains("recall index")), Some(true));
+        assert!(breach(1 << INDEX, DURABLE).is_none());
+        let before = breaches();
         let _c = read(&s, SESSION);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _b = write(&i, INDEX);
         }));
-        assert!(r.is_err(), "the index after the session tree must be refused");
+        if cfg!(debug_assertions) {
+            assert!(r.is_err(), "the index after the session tree must be refused");
+            assert_eq!(breaches(), before);
+        } else {
+            // A release build survives it: counted, the lock is taken and released, the next call is fine.
+            assert!(r.is_ok(), "a release build must not panic at a breach");
+            assert_eq!(breaches(), before + 1);
+            drop(_c);
+            let _again = write(&i, INDEX);
+            assert!(i.try_read().is_err(), "the lock is held by `_again`");
+        }
     }
 }

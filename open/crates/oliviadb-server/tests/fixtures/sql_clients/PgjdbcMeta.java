@@ -2,7 +2,7 @@
 // Run by tests/sql_native.rs with `java -cp postgresql.jar PgjdbcMeta.java URL USER PASSWORD`:
 // the DatabaseMetaData calls a BI tool makes on connect, printed one row per line, columns
 // joined with `|` (JDBC API: java.sql.DatabaseMetaData getSchemas, getTables, getColumns,
-// getPrimaryKeys, getIndexInfo, getImportedKeys).
+// getPrimaryKeys, getIndexInfo, getImportedKeys, getTypeInfo, getBestRowIdentifier).
 import java.sql.*;
 
 public class PgjdbcMeta {
@@ -25,6 +25,10 @@ public class PgjdbcMeta {
             dump("unique indexes", md.getIndexInfo(null, "customer", "account", true, false));
             dump("primary keys", md.getPrimaryKeys(null, "customer", "account"));
             dump("imported keys", md.getImportedKeys(null, "customer", "account"));
+            // DBeaver and other JDBC tools call these on connect and when a result grid is opened
+            // for editing (java.sql.DatabaseMetaData getTypeInfo, getBestRowIdentifier).
+            dump("type info", md.getTypeInfo());
+            dump("best row identifier", md.getBestRowIdentifier(null, "customer", "account", DatabaseMetaData.bestRowTransaction, true));
         }
     }
 }

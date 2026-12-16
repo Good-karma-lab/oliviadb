@@ -37,8 +37,10 @@ air-gapped environment. Steps 1 and 2 run live against `oliviadb-server` and `ol
 | **Prompt-injection detector (guard)** | **Server-wide** on agent-memory episodes (`memory_remember`) | `"models": {"guard": true \| false}`; Docker `OLIVIADB_MODELS_GUARD=1\|0`; stdio `oliviadb-mcp --models` | `false` without `models` block (`true` inside a `models` block) | Episode text is not scored; every memory tool marks episodes `"trust": "unchecked"` and recall adds an unchecked notice |
 
 !!! note "Where the injection detector applies"
-    The prompt-injection guard scores **agent-memory episodes** at write time
-    (`POST /v1/memory/remember` and MCP `memory_remember`). There is no per-field injection
+    The prompt-injection guard scores **agent-memory episodes and facts** at write time
+    (`POST /v1/memory/remember`, `POST /v1/memory/facts` and MCP `memory_remember`, `memory_assert`):
+    a fact is scored on its value and on its entity and attribute names, and a fact written with a
+    flagged episode is flagged with it. There is no per-field injection
     detector on native aggregate fields: protect aggregate fields with access profiles
     (`fields(...)`, `except`, `rows`, `mask`, `pii masked`) and always treat retrieved text as
     untrusted data rather than instructions.
@@ -445,7 +447,10 @@ Verified rules (`open/crates/oliviadb-server/src/models_external.rs`):
   exclusive with `OLIVIADB_MODELS`).
 * Monitor health via `GET /v1/admin/stats` (`models.embedder` / `models.reranker`: `calls`,
   `failures`, `consecutive_failures`, `last_error`) and `/healthz` / `/readyz` (`models_failing`
-  appears after 3 consecutive failures).
+  appears after 3 consecutive failures; it names the role, the model id and the count only, since the
+  probes need no authentication). An error to a caller names the service by its role ("the embedder
+  model service answered 400"), never its address or its answer; the address and the first 300
+  bytes of the answer go to the server's log.
 
 For complete runnable LiteLLM and Ollama examples tested in CI (`guide-models`), see
 [Models: your own models](models.md#your-own-models-openai-compatible-litellm-bedrock).

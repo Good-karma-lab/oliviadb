@@ -19,6 +19,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
+use oliviadb_core::sync::{MutexExt, RwLockExt};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -177,17 +178,17 @@ impl KeyStore {
         // its temporary file (one rename would fail, or the two would differ).
         // The hot path (every seal and open of a state item) is a shared lock; only a KEK not
         // yet cached takes the slow path, one at a time.
-        if let Some(c) = self.cache.read().unwrap().get(id) {
+        if let Some(c) = self.cache.read_ok().get(id) {
             return c.ok_or_else(|| CryptoError::Shredded(id.into()));
         }
-        let _slow = self.slow.lock().unwrap();
-        if let Some(c) = self.cache.read().unwrap().get(id) {
+        let _slow = self.slow.lock_ok();
+        if let Some(c) = self.cache.read_ok().get(id) {
             return c.ok_or_else(|| CryptoError::Shredded(id.into()));
         }
         let path = self.dir.join(file_name(id));
         let tomb = self.dir.join(format!("{}.destroyed", file_name(id)));
         if tomb.exists() {
-            self.cache.write().unwrap().insert(id.into(), None);
+            self.cache.write_ok().insert(id.into(), None);
             return Err(CryptoError::Shredded(id.into()));
         }
         let k = match std::fs::read(&path) {
@@ -212,7 +213,7 @@ impl KeyStore {
             }
             Err(_) => return Err(CryptoError::Shredded(id.into())),
         };
-        self.cache.write().unwrap().insert(id.into(), Some(k));
+        self.cache.write_ok().insert(id.into(), Some(k));
         Ok(k)
     }
 
@@ -234,7 +235,7 @@ impl KeyStore {
             m.changed(&file_name(id), None);
             m.changed(&format!("{}.destroyed", file_name(id)), Some(b""));
         }
-        self.cache.write().unwrap().insert(id.into(), None);
+        self.cache.write_ok().insert(id.into(), None);
         Ok(existed)
     }
 

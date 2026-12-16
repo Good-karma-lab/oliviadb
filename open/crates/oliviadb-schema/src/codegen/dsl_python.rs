@@ -323,9 +323,11 @@ impl W<'_> {
             self.line(&format!("        return {name}Coll(_d.Path.root({}), _T_{name})", q(&n.tpath)));
             self.line("");
             self.line("    @staticmethod");
-            self.line(&format!("    def any() -> {name}Path:"));
-            self.line(&format!("        \"\"\"Every ``{name}`` node's path (``*`` for its key): what a watch names.\"\"\""));
-            self.line(&format!("        return {name}Path(_d.Path.root({}).level(\"*\"), _T_{name})", q(&n.tpath)));
+            self.line(&format!("    def any() -> {name}Pattern:"));
+            self.line(&format!(
+                "        \"\"\"Every ``{name}`` node (``*`` for its key): a pattern, which only a watch takes (not a ``get``, an ``update`` or a ``delete``).\"\"\""
+            ));
+            self.line(&format!("        return {name}Pattern(_d.Path.root({}).level(\"*\"))", q(&n.tpath)));
             if let Some(s) = self.m.searches.iter().find(|s| s.root == i) {
                 let hits: Vec<String> = s
                     .hits
@@ -510,6 +512,37 @@ impl W<'_> {
         }
         if let Some(wt) = &watch {
             self.out.push_str(wt);
+        }
+        self.line("");
+        self.line(&format!("    def any(self) -> {name}Pattern:"));
+        self.line("        \"\"\"Any node of the type under this parent (``*`` for its key): a pattern, which only a watch takes.\"\"\"");
+        self.line(&format!("        return {name}Pattern(self.path.level(\"*\"))"));
+        // Patterns: a path with ``*`` for the key of any level; only a watch takes one (the
+        // wildcard is never a key, and no pattern is a Gettable, Updatable or Deletable).
+        let wbase = if watch.is_some() { format!(", _d.Watchable[{name}Change]") } else { String::new() };
+        self.line("");
+        self.line("");
+        self.line(&format!("class {name}PatternColl(_d.Pattern{wbase}):"));
+        self.line(&format!("    \"\"\"The ``{}`` nodes under any parent at the levels above that are ``*``: a watch's path.\"\"\"", n.tpath));
+        if let Some(wt) = &watch {
+            self.out.push_str(wt);
+        }
+        self.line("");
+        self.line(&format!("    def any(self) -> {name}Pattern:"));
+        self.line(&format!("        return {name}Pattern(self.path.level(\"*\"))"));
+        self.line("");
+        self.line("");
+        self.line(&format!("class {name}Pattern(_d.Pattern{wbase}):"));
+        self.line(&format!("    \"\"\"The ``{}`` nodes whose key at this level is any (``*``): a watch's path, nothing else takes it.\"\"\"", n.tpath));
+        if let Some(wt) = &watch {
+            self.out.push_str(wt);
+        }
+        for c in n.children.clone() {
+            let cn = self.m.nodes[c].clone();
+            let ty = cn.tpath.rsplit('/').next().unwrap().to_string();
+            self.line("");
+            self.line(&format!("    def {}(self) -> {}PatternColl:", id(&snake(&self.m.plural_of(&cn))), cn.name));
+            self.line(&format!("        return {}PatternColl(self.path.child({}))", cn.name, q(&ty)));
         }
     }
 

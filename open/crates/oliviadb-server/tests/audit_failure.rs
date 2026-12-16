@@ -18,10 +18,18 @@ const TOKEN: &str = "fixture-not-a-secret";
 struct Sink {
     broken: Arc<AtomicBool>,
     lines: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// While broken: the next write takes its first bytes before the volume is full.
+    cut: Arc<AtomicBool>,
 }
 impl std::io::Write for Sink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         if self.broken.load(Ordering::SeqCst) {
+            // A full volume takes part of a line first (the bytes that still fit), then refuses.
+            if self.cut.swap(false, Ordering::SeqCst) {
+                let n = b.len().min(20);
+                self.lines.lock().unwrap().extend_from_slice(&b[..n]);
+                return Ok(n);
+            }
             return Err(std::io::Error::other("No space left on device (injected)"));
         }
         self.lines.lock().unwrap().extend_from_slice(b);
@@ -32,7 +40,7 @@ impl std::io::Write for Sink {
     }
 }
 
-fn app(dir: &std::path::Path, sink: Sink, closed: bool) -> Arc<App> {
+fn app_of(dir: &std::path::Path, sink: Sink, closed: bool) -> Arc<App> {
     let mem = Arc::new(Memory::open(Config::new(dir, oliviadb_testkit::key("audit failure fixture"))).unwrap());
     let identity =
         Identity { tenant: "fixture".into(), principal: "fixture".into(), teams: vec![], profiles: vec![Profile::Read, Profile::Memory, Profile::Admin] };
@@ -77,8 +85,8 @@ async fn serve(app: &Arc<App>) -> std::net::SocketAddr {
 #[tokio::test]
 async fn open_mode_counts_the_failures_and_serves_on() {
     let dir = Dir::new();
-    let sink = Sink { broken: Arc::new(AtomicBool::new(true)), lines: Default::default() };
-    let app = app(&dir.0, sink.clone(), false);
+    let sink = Sink { broken: Arc::new(AtomicBool::new(true)), lines: Default::default(), cut: Default::default() };
+    let app = app_of(&dir.0, sink.clone(), false);
     let at = serve(&app).await;
     assert_eq!(get(at, "/v1/admin/check").await.0, 200, "open mode serves with a broken audit log");
     assert_eq!(get(at, "/v1/admin/check").await.0, 200);
@@ -96,8 +104,8 @@ async fn open_mode_counts_the_failures_and_serves_on() {
 #[tokio::test]
 async fn closed_mode_refuses_while_the_log_cannot_be_written_and_recovers() {
     let dir = Dir::new();
-    let sink = Sink { broken: Arc::new(AtomicBool::new(false)), lines: Default::default() };
-    let app = app(&dir.0, sink.clone(), true);
+    let sink = Sink { broken: Arc::new(AtomicBool::new(false)), lines: Default::default(), cut: Default::default() };
+    let app = app_of(&dir.0, sink.clone(), true);
     let at = serve(&app).await;
     assert_eq!(get(at, "/v1/admin/check").await.0, 200);
     sink.broken.store(true, Ordering::SeqCst);
@@ -124,4 +132,60 @@ async fn closed_mode_refuses_while_the_log_cannot_be_written_and_recovers() {
     }
     assert!(ok, "the server did not serve again after the log recovered");
     assert!(String::from_utf8(sink.lines.lock().unwrap().clone()).unwrap().contains("\"PROBE\""));
+}
+
+/// Issue 282: the line of an entry is handed over whole, and after a failed write the next entry
+/// starts on a new line: a line cut by a full volume is one unparsable fragment, never glued to
+/// the entry after it.
+#[tokio::test]
+async fn a_torn_line_is_not_glued_to_the_next_entry() {
+    let dir = Dir::new();
+    let sink = Sink { broken: Arc::new(AtomicBool::new(false)), lines: Default::default(), cut: Default::default() };
+    let app = app_of(&dir.0, sink.clone(), false);
+    let at = serve(&app).await;
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    sink.cut.store(true, Ordering::SeqCst);
+    sink.broken.store(true, Ordering::SeqCst);
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    sink.broken.store(false, Ordering::SeqCst);
+    assert_eq!(get(at, "/v1/admin/check").await.0, 200);
+    let text = String::from_utf8(sink.lines.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let bad: Vec<&&str> = lines.iter().filter(|l| serde_json::from_str::<Value>(l).is_err()).collect();
+    assert_eq!(bad.len(), 1, "exactly the cut line is unparsable: {text}");
+    assert!(lines.last().is_some_and(|l| serde_json::from_str::<Value>(l).is_ok()), "{text}");
+    assert!(lines.len() >= 3, "{text}");
+}
+
+/// Issue 282: under `audit_fail: closed`, `/readyz` is 503 (retryable) while the log cannot be
+/// written, as every request is refused then; it is 200 again when the log recovers. In open mode
+/// requests are served, so `/readyz` stays 200.
+#[tokio::test]
+async fn readyz_follows_the_audit_gate_in_closed_mode() {
+    let dir = Dir::new();
+    let sink = Sink { broken: Arc::new(AtomicBool::new(false)), lines: Default::default(), cut: Default::default() };
+    let app = app_of(&dir.0, sink.clone(), true);
+    let at = serve(&app).await;
+    assert_eq!(get(at, "/readyz").await.0, 200);
+    sink.broken.store(true, Ordering::SeqCst);
+    let _ = get(at, "/v1/admin/check").await;
+    let (st, body) = get(at, "/readyz").await;
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("audit-unavailable"), "{body}");
+    sink.broken.store(false, Ordering::SeqCst);
+    let mut ok = false;
+    for _ in 0..30 {
+        if get(at, "/readyz").await.0 == 200 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ok, "/readyz did not recover with the log");
+    let dir2 = Dir::new();
+    let open_sink = Sink { broken: Arc::new(AtomicBool::new(true)), lines: Default::default(), cut: Default::default() };
+    let open_app = app_of(&dir2.0, open_sink, false);
+    let at2 = serve(&open_app).await;
+    let _ = get(at2, "/v1/admin/check").await;
+    assert_eq!(get(at2, "/readyz").await.0, 200, "open mode serves, so it is ready");
 }

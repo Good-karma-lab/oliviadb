@@ -189,16 +189,14 @@ fn an_index_range_is_ordered_by_its_parts() {
         }
     }
     assert_eq!((got, pages), (n(&[1, 2, 3, 4, 5, 6, 8]), 3));
-    // count over the range, in pages of at most `limit` entries examined.
+    // count over the range, in pages of at most `limit` entries the caller may see: an entry
+    // the rows hide is skipped and neither counted nor reported in `scanned`.
     let c = t.ok("GET", &format!("{ix}?prefix=T:&count=true&limit=100"), Value::Null);
     assert_eq!((c["count"].clone(), c["next"].clone()), (json!(7), Value::Null));
     let c = t.ok("GET", &format!("{ix}?prefix=T:&count=true&limit=4"), Value::Null);
     assert_eq!((c["count"].clone(), c["scanned"].clone()), (json!(4), json!(4)));
     let c2 = t.ok("GET", &format!("{ix}?prefix=T:&count=true&limit=4&after={}", c["next"].as_str().unwrap()), Value::Null);
-    // The hidden node's entry is examined (4 entries, 3 shown) and the range may go on.
-    assert_eq!((c2["count"].clone(), c2["scanned"].clone()), (json!(3), json!(4)));
-    let c3 = t.ok("GET", &format!("{ix}?prefix=T:&count=true&limit=4&after={}", c2["next"].as_str().unwrap()), Value::Null);
-    assert_eq!((c3["count"].clone(), c3["next"].clone()), (json!(0), Value::Null));
+    assert_eq!((c2["count"].clone(), c2["scanned"].clone(), c2["next"].clone()), (json!(3), json!(3), Value::Null));
 }
 
 #[test]

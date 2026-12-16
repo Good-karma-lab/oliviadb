@@ -233,7 +233,7 @@ field text < recall.json | grep -q 'Ann Lee location: Lyon'
 model to cite them, and pass the answer to `POST /v1/memory/feedback` with the pack handle
 (`pack`) so that memory learns what helped. The answer is `{"credited": N, "already_applied": false, "ignored_refs": []}`: a pack's
 feedback counts once, so a repeat answers `already_applied: true` with the first count and changes
-nothing, and refs that are not items of the pack are listed in `ignored_refs` and not credited. A few attribute names are folded into one
+nothing, and refs that are not items of the pack are listed in `ignored_refs` and not credited. What memory learns is the sender's own: it changes the ranking of that principal only, and an item is credited once per principal per hour, so `credited` can be lower than the refs sent (an item named again in a later pack within the hour counts for nothing). A few attribute names are folded into one
 (`city`, `home`, `residence`, `lives_in` become `location`; `company`, `workplace`, `works_at`
 become `employer`), so the same fact told in different words stays one fact. `budget` is
 a number of tokens (at least 16); the pack never exceeds it.
@@ -690,7 +690,12 @@ whatever the work writes (`expected_version`, a `step_id` such as `task-42-e2-st
 write of an old epoch is also recognised there.
 
 A claim is the state document `swarm/claims/<task>` (`owner`, `epoch`, `lease_until_ms`), changed only
-by a transaction that read it first, so two simultaneous claims cannot both succeed. **Who sees it
+by a transaction that read it first, so two simultaneous claims cannot both succeed. The namespace
+`swarm/claims` (the claims and their history) is reserved: `state_put`, `state_update`, `state_append`
+and `state_delete` refuse it for every caller, whatever the visibility, so that the owner and the epoch
+change only through `swarm_claim`, `swarm_heartbeat` and `swarm_release`. Reads (`state_get`,
+`state_list`, `state_search`) show the team's and the tenant's claims only; a private item of the same
+name, if an earlier version stored one, is not shown and cannot shadow a claim. **Who sees it
 is your team's choice**: by default (`visibility` `team`) it lives in your team's scope of agent state,
 which the agents of that team read (`state_get`, with the history of the task, one entry per epoch
 under `swarm/claims/<task>/log/<epoch>`, `<epoch>.end` at a release, with `state_list`) and an agent
@@ -698,8 +703,8 @@ of no other team neither reads nor changes. With several teams, `team` names the
 you ask (`visibility` `tenant`) is it visible to every agent of the tenant. An agent in no team
 has to ask for `tenant`. A task name is a claim per scope: `build` of team A, `build` of team B
 and `build` of the tenant are three claims, so send the same `visibility` and `team` on heartbeat and
-release as on claim. Team scope is a scope of agent state (`visibility` `team` in a read result), written
-by the swarm tools; the principals' teams are those of their API keys or token. A holder that
+release as on claim. Team scope exists for claims only (`visibility` `team` in a read result): it is written by the
+swarm tools and by nothing else; the principals' teams are those of their API keys or token. A holder that
 stops sending heartbeats loses the task when the lease ends; choose `lease_ms` as a few times the
 heartbeat period. Lease times are read from the server's clock.
 
@@ -726,8 +731,9 @@ action but the six reads is 404.
 * **Teams.** What a principal sees of team-visible records depends on its teams. For a principal that
   has API keys in the configuration they are those keys' teams, and a `teams` you send must be among
   them (it narrows the view). A principal that comes with a token has no key here and the server holds
-  no token of it: its teams are the `teams` you send, and the audit line says they were stated by the
-  request (`"teams_from": "request"`) rather than taken from keys.
+  no token of it: its teams are the `teams` you send, each of which must be a team the configuration
+  lists in `jwt.memory_view_teams` (none listed: none can be stated, 422), and the audit line says they
+  were stated by the request (`"teams_from": "request"`) rather than taken from keys.
 * **Audit.** Every access, refused ones too, writes one line to the audit log: `event`
   `memory.view`, who (`tenant`, `principal`, `key`), whom (`observed`), the tool, the `teams` and where
   they came from, the `status` and, for an answer, the number of `rows`. A server without an
@@ -923,7 +929,7 @@ everyone of the tenant: to keep a record out of it, write it `private` or `team:
 | **Framework adapters** | an agent framework you already use keeps its memory and history in OliviaDB | the table below |
 | **The plain API** | any language, scripts, your own agent loop | HTTP routes below; the Python, TypeScript, Java and Rust clients ([Client libraries](sdks.md)) |
 
-| Framework | Package | What it stores in OliviaDB | Install (0.5.2) |
+| Framework | Package | What it stores in OliviaDB | Install (0.5.4) |
 |---|---|---|---|
 | LangGraph | `oliviadb-langgraph` (Python) | a checkpointer (`OliviaDBSaver`) and a store (`OliviaDBStore`: long-term memories with TTL, filters, ranked search) | PyPI |
 | LlamaIndex | `oliviadb-llamaindex` (Python) | a chat store (`OliviaDBChatStore`) and a memory block (`OliviaDBMemoryBlock`: flushed messages remembered, recalled for the latest one) | PyPI |
@@ -944,7 +950,8 @@ internals page has the details).
 ### Agent state
 
 An item is private to its writer unless written with
-`"visibility": "tenant"`. There is no team-visible state scope. A tenant-visible item is
+`"visibility": "tenant"`. A state write cannot make an item team-visible; the only team-visible
+state is the swarm's task claims, written by the swarm tools (see [Swarm memory](#swarm-memory-many-agents-one-memory)). A tenant-visible item is
 readable by principals of that tenant, each through its own agent policy. A policy mask on
 a named attribute also masks JSON members with that exact name, including in nested objects
 and arrays. The personal-data class masks string and numeric values with the configured

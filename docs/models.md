@@ -21,7 +21,7 @@ the same machine ([below](#your-own-models-openai-compatible-litellm-bedrock)).
 |---|---|---|---|
 | **embedder** | BAAI/bge-small-en-v1.5 (default) or sentence-transformers/all-MiniLM-L6-v2 | recall by meaning: "In which city is Caroline employed?" finds "Caroline works at the Lisbon office" | word hashing: only shared words and the entities named connect a question to a record |
 | **reranker** | cross-encoder/ms-marco-MiniLM-L6-v2 | reads the question with each of the best 80 candidates and reorders them: better packs for hard questions | candidates ranked by the fused search alone |
-| **guard** | protectai/deberta-v3-base-prompt-injection-v2 | scores each episode's text for prompt injection when it is written; text with a risk of 0.5 or more is withheld from recall (shown only by an explicit expand, labelled untrusted) | stored text is recalled as written |
+| **guard** | protectai/deberta-v3-base-prompt-injection-v2 | scores each episode's text, and each fact's value and names, for prompt injection when it is written; text with a risk of 0.5 or more is withheld from recall (shown only by an explicit expand, labelled untrusted) | stored text is recalled as written |
 | **masker** | rules (e-mail, phone, card with Luhn, IBAN, IP address, URL, dates) plus dslim/bert-base-NER | detects personal data for the `pii masked` setting of profiles, and finds people named in episodes so that erasing them reaches those episodes too | rules only; export and erasure reach the episodes that declared the person in `entities`, not those that only name them in text |
 
 Everything else (remember, correct, valid and transaction time, erasure, profiles) works the
@@ -37,7 +37,26 @@ same with or without models.
 and questions into vectors; the reranker reorders the best candidates at the end of recall.</figcaption>
 </figure>
 
+## Which build has them
+
+| What you run | Built-in models | What to do |
+|---|---|---|
+| The **release archive** (`oliviadb-server`, `oliviadb-mcp` and the other tools) | **no**: built without the `models` feature | A `models` block that asks for a built-in model stops the server at start with "built without the `models` feature". Use models [behind a service](#your-own-models-openai-compatible-litellm-bedrock), the container image, or a build from source |
+| The **container image** `ghcr.io/oliviadb/oliviadb` | yes (`oliviadb-server` and `oliviadb-mcp`); the weights are mounted | [In the container image](#in-the-container-image) |
+| A build from **source** with `--features oliviadb-server/models` | yes | [A server you build yourself](#a-server-you-build-yourself) |
+
+No build contains the weights; they are fetched separately (step 1 below). Models behind a
+service work in every build.
+
 ## Switch them on
+
+!!! note "The release archive's `oliviadb-server` has no models"
+    The `oliviadb-server` in the release archives is built without the `models` feature (the
+    release workflow builds the packages without it), and a block that asks for a model
+    (`"masker": true`, an embedder, and so on) stops it at start with an error that says the server was
+    built without the models feature. The container image is built with it. Without the image, build the
+    server yourself ([A server you build yourself](#a-server-you-build-yourself)) or use models behind
+    a service.
 
 **1. Fetch the weights**, once, on a machine with internet access. The script downloads the
 pinned revision of each model, checks every file's SHA-256, and writes a `NOTICE` with each

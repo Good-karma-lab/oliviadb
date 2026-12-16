@@ -197,7 +197,12 @@ Do not create an index "just in case": each one is written on every insert.
 
 **Grants.** `lookup INDEX -> AGGREGATE` in the profile; the record shown is what the profile's
 `get` grant and rows allow (a record the rows hide is left out). An index with no `lookup` grant
-in the profile cannot be used by it. `oliviadb profile check` prints the plan of each grant.
+in the profile cannot be used by it. An index over a field the profile does not show as it is
+stored (masked, taken out by `except` or `fields`, or with no `get` grant) is refused with 403 at
+each lookup, as `where` and `check` refuse such a field: the value asked for would be confirmed
+by a hit. A `count=true` answer's `limit` is a number of entries the caller may see, and `scanned`
+is that number too; a `next` that follows entries the caller may not see is sealed for the caller
+and the index (it is valid until the server restarts). `oliviadb profile check` prints the plan of each grant.
 
 **Typed clients.** Each index becomes a call on the generated `Index`:
 `db.lookup(Index::customer_by_email("ada@example.com")).send()?` in Rust (a unique index gives

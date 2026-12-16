@@ -118,6 +118,44 @@ pub fn statements(src: &str) -> Result<Vec<Statement>, ParseError> {
     Ok(out)
 }
 
+/// The lines (1-based) whose column 72 is non-blank and so continue on the next line, where that
+/// next line starts with a statement of its own (a label or an operation in columns 1 to 15, none of
+/// them blank): most likely a statement longer than 71 columns whose character in column 72 was part
+/// of an operand, so that the line after it was read as its continuation. Per the HLASM Language
+/// Reference (SC26-4940, "Continuation-indicator field", ibm.com/docs/en/SSLTBW_2.1.0/
+/// com.ibm.zos.v2r1.asma400/asmr102134.htm): the standard position is column 72, and a non-space
+/// character there says the statement continues on the next line, so the reading is the right one;
+/// only the report names it.
+pub fn suspect_continuations(src: &str) -> Vec<usize> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with('*') || l.starts_with(".*") || !l.chars().nth(71).is_some_and(|c| c != ' ') {
+            continue;
+        }
+        if let Some(n) = lines.get(i + 1)
+            && n.chars().take(15).any(|c| c != ' ')
+        {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
+/// The text added to a "no PSBGEN statement" error when [`suspect_continuations`] finds lines: names
+/// them and says what column 72 did. Empty when there are none.
+pub fn continuation_hint(src: &str) -> String {
+    let sus = suspect_continuations(src);
+    if sus.is_empty() {
+        return String::new();
+    }
+    let l: Vec<String> = sus.iter().map(|n| n.to_string()).collect();
+    format!(
+        " (column 72 of line {} is not blank, which continues the statement on the next line, and that line starts with a statement of its own: shorten the line to 71 columns or less)",
+        l.join(", ")
+    )
+}
+
 /// A line continued on the next one: its operands end at the first comma followed by a
 /// blank (outside quotes); what follows is remarks (the assembler's rule for operands
 /// continued after a comma). `first`: the line still holds label and operation.

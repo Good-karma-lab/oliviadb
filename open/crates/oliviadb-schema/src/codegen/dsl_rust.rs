@@ -474,8 +474,8 @@ impl W<'_> {
             self.line(&format!("    pub fn of(r: &Ref<{name}>) -> {name}Path {{ {name}Path(Path::root({}).level(&r.text)) }}", q(&n.tpath)));
             self.line(&format!("    /// Every `{name}` (listings, inserts)."));
             self.line(&format!("    pub fn all() -> {name}Coll {{ {name}Coll(Path::root({})) }}", q(&n.tpath)));
-            self.line(&format!("    /// Every `{name}` node's path (`*` for its key): what a watch names."));
-            self.line(&format!("    pub fn any() -> {name}Path {{ {name}Path(Path::root({}).level(\"*\")) }}", q(&n.tpath)));
+            self.line(&format!("    /// Every `{name}` node (`*` for its key): a pattern, which only a watch takes (not a `get`, an `update` or a `delete`)."));
+            self.line(&format!("    pub fn any() -> {name}Pattern {{ {name}Pattern(Path::root({}).level(\"*\")) }}", q(&n.tpath)));
             if let Some(s) = self.m.searches.iter().find(|s| s.root == i) {
                 let _ = s;
                 self.line(&format!("    /// Search the `{name}` aggregate (`db.search({name}::SEARCH, text)`)."));
@@ -483,9 +483,44 @@ impl W<'_> {
             }
             self.line("}");
         }
+        // Patterns: a path with `*` for the key of any level, which only a watch takes (the
+        // wildcard is never a key, so `delete`, `update` and `get` cannot be given one).
+        self.line(&format!("/// The `{}` nodes whose key at this level is any (`*`): a watch's path, nothing else takes it.", n.tpath));
+        self.line("#[derive(Debug, Clone, PartialEq)]");
+        self.line(&format!("pub struct {name}Pattern(Path);"));
+        self.line(&format!("/// The `{}` nodes under any parent at the levels above that are `*`: a watch's path.", n.tpath));
+        self.line("#[derive(Debug, Clone, PartialEq)]");
+        self.line(&format!("pub struct {name}PatternColl(Path);"));
+        self.line(&format!("impl {name}PatternColl {{"));
+        self.line("    /// Any node of the type (`*` for its key).");
+        self.line(&format!("    pub fn any(&self) -> {name}Pattern {{ {name}Pattern(self.0.clone().level(\"*\")) }}"));
+        self.line("}");
+        self.line(&format!("impl {name}Coll {{"));
+        self.line("    /// Any node of the type under this parent (`*` for its key): a pattern, which only a watch takes.");
+        self.line(&format!("    pub fn any(&self) -> {name}Pattern {{ {name}Pattern(self.0.clone().level(\"*\")) }}"));
+        self.line("}");
+        if let Some(ws) = &n.watch {
+            let _ = ws;
+            let ch = format!("{name}Change");
+            self.line(&format!("impl CanWatch for {name}Pattern {{ type Change = {ch}; fn watch_path(&self) -> Path {{ self.0.clone() }} }}"));
+            self.line(&format!("impl CanWatch for {name}PatternColl {{ type Change = {ch}; fn watch_path(&self) -> Path {{ self.0.clone() }} }}"));
+        }
         if n.children.is_empty() {
             return;
         }
+        self.line(&format!("impl {name}Pattern {{"));
+        for c in n.children.clone() {
+            let cn = self.m.nodes[c].clone();
+            let ty = cn.tpath.rsplit('/').next().unwrap().to_string();
+            self.line(&format!(
+                "    pub fn {}(&self) -> {}PatternColl {{ {}PatternColl(self.0.clone().child({})) }}",
+                id(&self.m.plural_of(&cn)),
+                cn.name,
+                cn.name,
+                q(&ty)
+            ));
+        }
+        self.line("}");
         self.line(&format!("impl {name}Path {{"));
         for c in n.children.clone() {
             let cn = self.m.nodes[c].clone();
@@ -606,7 +641,9 @@ impl W<'_> {
             if disc.contains(&f.name) {
                 self.line(&format!("        self.{}.write(&mut m);", id(&f.name)));
             } else if f.optional {
-                self.line(&format!("        if let Some(x) = &self.{} {{ m.insert({}.into(), Val::to_json(x)); }}", id(&f.name), q(&f.name)));
+                // `None` is `null`: it leaves the field absent on an insert and clears it on a put
+                // (a put of a node that exists; OliviaDB/oliviadb#256), as the Python client sends it.
+                self.line(&format!("        m.insert({}.into(), self.{}.as_ref().map_or(Value::Null, Val::to_json));", q(&f.name), id(&f.name)));
             } else {
                 self.line(&format!("        m.insert({}.into(), Val::to_json(&self.{}));", q(&f.name), id(&f.name)));
             }

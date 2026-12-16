@@ -5,7 +5,7 @@
 //! Both go through an API key and its access profile (no `admin` profile or `txn scope cross`
 //! required), so grants, `rows` predicates, `fields`/`except` and `mask` rules apply.
 
-use crate::{Api, call_with_retry};
+use crate::{Api, call_listing, call_with_retry};
 use oliviadb_core::sha256;
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -26,6 +26,9 @@ pub struct ExportOptions {
     pub as_of: Option<u64>,
     /// Nodes per listing page (1 to 1000).
     pub page: usize,
+    /// Whether `page` was asked for (`--page`): when not, a listing that the profile limits to fewer
+    /// nodes per call is read with that many (#263).
+    pub page_explicit: bool,
     /// Retries on 429/502/503/504 or transient connection errors, and initial back-off.
     pub retries: u32,
     pub backoff: Duration,
@@ -33,7 +36,7 @@ pub struct ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { aggregate: String::new(), tree: false, as_of: None, page: 100, retries: 6, backoff: Duration::from_millis(200) }
+        Self { aggregate: String::new(), tree: false, as_of: None, page: 100, page_explicit: false, retries: 6, backoff: Duration::from_millis(200) }
     }
 }
 
@@ -153,10 +156,11 @@ pub fn export(api: &mut dyn Api, opts: &ExportOptions, out: &mut dyn Write) -> R
     let mut pinned: Option<String> = opts.as_of.map(|v| v.to_string());
     let mut after: Option<String> = None;
     let mut records = 0u64;
+    let mut size = opts.page;
 
     loop {
-        let url = list_url(agg, opts.page, pinned.as_deref(), after.as_deref());
-        let page = call_with_retry(api, opts.retries, opts.backoff, "GET", &url, None).map_err(|e| format!("exporting {agg}: {e}"))?;
+        let url = |n: usize| list_url(agg, n, pinned.as_deref(), after.as_deref());
+        let page = call_listing(api, opts.retries, opts.backoff, &mut size, opts.page_explicit, &url).map_err(|e| format!("exporting {agg}: {e}"))?;
         if pinned.is_none() {
             pinned = version_str(&page["version"]);
         }
@@ -164,7 +168,7 @@ pub fn export(api: &mut dyn Api, opts: &ExportOptions, out: &mut dyn Write) -> R
         for node in nodes {
             let item = if opts.tree {
                 let path = node["path"].as_str().ok_or("exported node has no path")?;
-                fetch_complete_tree(api, opts, path, pinned.as_deref())?
+                fetch_complete_tree(api, opts, &mut size, path, pinned.as_deref())?
             } else {
                 node.clone()
             };
@@ -189,7 +193,7 @@ pub fn export(api: &mut dyn Api, opts: &ExportOptions, out: &mut dyn Write) -> R
 /// Read `path?tree=true` at `as_of` and, if the server cut any child listing at its 1,000-node
 /// tree budget (`"next": { "<parent>/<ChildType>": "<cursor>" }`), continue those listings at
 /// the same version and merge every remaining child subtree into the JSON tree.
-fn fetch_complete_tree(api: &mut dyn Api, opts: &ExportOptions, path: &str, as_of: Option<&str>) -> Result<Value, String> {
+fn fetch_complete_tree(api: &mut dyn Api, opts: &ExportOptions, size: &mut usize, path: &str, as_of: Option<&str>) -> Result<Value, String> {
     let mut url = format!("/v1/aggregates/{path}?tree=true");
     if let Some(v) = as_of {
         url.push_str("&as_of=");
@@ -205,13 +209,13 @@ fn fetch_complete_tree(api: &mut dyn Api, opts: &ExportOptions, path: &str, as_o
             let mut after = cursor_val.as_str().map(String::from);
             let mut extra = vec![];
             loop {
-                let lurl = list_url(&listing_path, opts.page, as_of, after.as_deref());
-                let page =
-                    call_with_retry(api, opts.retries, opts.backoff, "GET", &lurl, None).map_err(|e| format!("continuing cut tree {listing_path}: {e}"))?;
+                let lurl = |n: usize| list_url(&listing_path, n, as_of, after.as_deref());
+                let page = call_listing(api, opts.retries, opts.backoff, size, opts.page_explicit, &lurl)
+                    .map_err(|e| format!("continuing cut tree {listing_path}: {e}"))?;
                 let nodes = page["nodes"].as_array().ok_or_else(|| format!("continuing cut tree {listing_path}: no nodes array"))?;
                 for child in nodes {
                     let cpath = child["path"].as_str().ok_or("cut tree child has no path")?;
-                    let mut ctree = fetch_complete_tree(api, opts, cpath, as_of)?;
+                    let mut ctree = fetch_complete_tree(api, opts, size, cpath, as_of)?;
                     if let Some(obj) = ctree.as_object_mut() {
                         obj.remove("version");
                     }

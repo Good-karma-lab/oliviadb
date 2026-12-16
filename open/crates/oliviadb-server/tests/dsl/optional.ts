@@ -27,6 +27,13 @@ async function run(db: Db, id: string): Promise<void> {
   await db.update(Person.key(id), { set: { phone: null, tier: null } });
   p = await db.get(Person.key(id));
   eq([p.phone, p.tier, p.name], [null, null, "Ann"], "after clearing the rest");
+  // Issue 256: a put of a node that exists writes the whole node: an optional field given as null
+  // or undefined, or left out, is cleared (it was kept, as the field was left out of the body).
+  await db.update(Person.key(id), { set: { phone: "777", note: "keep?", age: 9 } });
+  const w = await db.put(Person.all(), { id, name: "Ann2", phone: undefined, note: "n" });
+  eq(w.op, "update", "put of a node that exists");
+  p = await db.get(Person.key(id));
+  eq([p.name, p.phone, p.note, p.age, p.tier], ["Ann2", null, "n", null, null], "after put");
 }
 
 const key = process.env.OLIVIADB_KEY!;

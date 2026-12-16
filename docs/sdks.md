@@ -53,7 +53,7 @@ pip install oliviadb
 <dependency>
   <groupId>com.olivia-db</groupId>
   <artifactId>oliviadb-client</artifactId>
-  <version>0.5.2</version>
+  <version>0.5.4</version>
 </dependency>
 ```
 
@@ -91,6 +91,7 @@ put clients in a pool.
 |---|---|
 | Thread-safe? | The HTTP client, the native client and the typed `Db` are. A transaction object, a change stream and a DL/I program belong to one thread (below). |
 | One per process or one per request? | One per process (per server), created at start and closed at shutdown. |
+| Rate limits? | HTTP: 10,000 requests a second per API key or identity (bursts of 20,000) and 20,000 per client address by default, logged at start; past it 429 with `Retry-After` (whole seconds) and `retry-after-ms` (the exact wait: sleep that long). The native protocol has no per-caller rate. Set `http_limits` (`requests_per_second_per_caller`, `burst_per_caller`, 0 for none) for a benchmark or an internal service ([limits](limits.md)). |
 | Several native connections? | One carries up to the server's `max_streams` requests in flight (1024 by default; one more is answered 429). The server serves one connection's small reads (one node, a unique-key lookup) one after another, so a process whose many threads issue small reads in a tight loop can open a few connections and spread its threads over them. |
 | Pooling? | No. Neither a connection pool nor an object pool of your own: every HTTP client keeps its connections alive and reuses them (Java, Rust: the library's pool; TypeScript: `fetch`, or an `https.Agent` with `keepAlive` when you give a CA; Python: up to 8 idle connections per node, `pool_size`, none for a node reached through a proxy from `https_proxy`), and one native connection is already shared. |
 | Idle connections? | A quiet native connection sends a PING every 60 s, so the server's `idle_timeout` (300 s by default, `native_limits.idle_timeout_ms`) does not close it. Set a shorter interval for a server configured below 60 s. |

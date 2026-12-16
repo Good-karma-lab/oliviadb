@@ -8,7 +8,9 @@ A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs `.github/workflows/r
    Linux x86_64 and aarch64 (glibc), Linux x86_64 and aarch64 static (musl; without
    `liboliviadb_dli`, which glibc hosts cannot load from a musl build), macOS aarch64 and
    x86_64.
-2. **GitHub Release** (`publish`): the archives, their SHA-256 checksums and an SPDX SBOM,
+2. **GitHub Release** (`publish`): the archives, their SHA-256 checksums and an SPDX SBOM (`tools/release-sbom.py`: the dependency graph
+   of each archive's binaries from `cargo tree`, the `Cargo.lock` checksums and the SHA-256 of each binary,
+   not a scan of the source tree),
    with the version's `CHANGELOG.md` section as the notes. Once the repository is public, also
    a keyless (Sigstore) signature of `SHA256SUMS` and GitHub build provenance attestations of
    the archives.

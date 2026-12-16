@@ -73,3 +73,24 @@ pub fn warnings(sc: &Schema) -> Vec<String> {
     }
     out
 }
+
+/// The warnings that need the source text (`schema check`, `profile check`): a keyed child type that
+/// says neither `unique` nor `duplicate`. Its key is not unique by default (the root's is): a repeated
+/// key makes a twin with an ordinal in its path (`Entry/R1~02`) instead of a 409 conflict, so a retried
+/// insert is written twice and the key alone cannot be read back (issue 247). Empty for JSON input.
+pub fn source_warnings(text: &str) -> Vec<String> {
+    if text.trim_start().starts_with('{') {
+        return vec![];
+    }
+    let Ok((_, spans)) = crate::parse::parse_spans(text) else { return vec![] };
+    let mut v: Vec<(&(usize, usize), &String)> = spans.iter().filter(|(k, _)| k.starts_with("twins-default/")).map(|(k, at)| (at, k)).collect();
+    v.sort();
+    v.into_iter()
+        .map(|((line, col), k)| {
+            let tp = &k["twins-default/".len()..];
+            format!(
+                "{line}:{col}: {tp}: a keyed child type with neither `unique` nor `duplicate` allows duplicate keys: a repeated key makes a twin (an ordinal such as ~02 in its path) instead of a 409, so a retried insert is written twice and the key alone does not name one node; write `unique` where the key names one node, `duplicate` where twins are meant"
+            )
+        })
+        .collect()
+}

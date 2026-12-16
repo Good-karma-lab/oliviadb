@@ -88,6 +88,9 @@ async fn a_caller_past_its_rate_gets_429_and_others_are_served() {
     let (st, head, p) = call(a, "/v1/state/list", "key-a", &get_key()).await;
     assert_eq!(st, 429, "{p}");
     assert!(head.contains("retry-after: 1"), "{head}");
+    // The exact wait (1 token at 1/s is up to 1000 ms; never rounded up to a whole second more).
+    let ms: u64 = head.lines().find_map(|l| l.strip_prefix("retry-after-ms: ")).expect(&head).trim().parse().unwrap();
+    assert!((1..=1000).contains(&ms) && p["retry_after_ms"] == ms, "{head} {p}");
     assert_eq!((p["type"].as_str(), p["retryable"].as_bool()), (Some("https://olivia-db.com/problems/rate-limited"), Some(true)), "{p}");
     // Another caller from the same address is served.
     assert_eq!(call(a, "/v1/state/list", "key-b", &get_key()).await.0, 200);
@@ -135,4 +138,16 @@ async fn requests_beyond_max_blocking_wait_then_get_503_busy() {
     assert_eq!(first.await.unwrap().0, 200);
     // The place is back: served again.
     assert_eq!(call(a, "/v1/state/list", "key-b", &get_key()).await.0, 200);
+}
+
+/// Refs OliviaDB/oliviadb#319: out of the box one caller is not held to the 500 requests a
+/// second that made every HTTP benchmark show p99 of one second, and a sub-second wait is
+/// told in milliseconds.
+#[test]
+fn the_default_rates_do_not_throttle_an_ordinary_service_and_the_wait_is_precise() {
+    let d = HttpLimits::default();
+    assert!(d.rate_per_caller.per_second >= 5000 && d.rate_per_caller.burst >= d.rate_per_caller.per_second, "{:?}", d.rate_per_caller);
+    assert!(d.rate_per_address.per_second >= d.rate_per_caller.per_second);
+    assert!(d.rate_per_caller.per_second > 0 && d.rate_per_address.per_second > 0, "the abuse protection stays on");
+    assert!(d.rates_line().contains("per caller 10000/s, burst 20000"), "{}", d.rates_line());
 }

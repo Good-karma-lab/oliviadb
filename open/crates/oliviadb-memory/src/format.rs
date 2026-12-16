@@ -96,6 +96,40 @@ fn refuse_raise(dir: &Path, p: &Pending) -> String {
     )
 }
 
+/// The refusal of a directory whose mark is of a newer format or names features this version does
+/// not know.
+fn refuse_newer(dir: &Path, level: u64, by: &str, feats: &[String]) -> Result<(), String> {
+    let unknown: Vec<&String> = feats.iter().filter(|f| !KNOWN.contains(&f.as_str())).collect();
+    if level > FORMAT || !unknown.is_empty() {
+        return Err(format!(
+            "{} was written by {by} (format {level}{}); this is {VERSION} (format {FORMAT}) and does not know {}: start {by} or a newer version, or restore the backup taken before the upgrade",
+            dir.display(),
+            if feats.is_empty() { String::new() } else { format!(", features: {}", feats.join(", ")) },
+            if level > FORMAT {
+                "that format".to_string()
+            } else {
+                format!("the feature(s) {}", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a directory's mark is of a newer format or names unknown features: the refusal
+/// [`open`] gives, without creating or changing anything (`oliviadb upgrade` has nothing to do
+/// to such a directory and must say so; #296). A directory without a mark passes.
+pub fn check_not_newer(dir: &Path) -> Result<(), String> {
+    let path = dir.join(FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            let (level, by, feats) = parse(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
+            refuse_newer(dir, level, &by, &feats)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Refuse a directory written by a newer format or with features this version does not
 /// know; create the mark when the directory has none. A directory with data of a lower level
 /// (or no mark) is refused unless `allow_upgrade`: the caller has taken the backup that is the
@@ -105,19 +139,7 @@ pub fn open(dir: &Path, allow_upgrade: bool) -> Result<(), String> {
     match std::fs::read_to_string(&path) {
         Ok(t) => {
             let (level, by, feats) = parse(t.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
-            let unknown: Vec<&String> = feats.iter().filter(|f| !KNOWN.contains(&f.as_str())).collect();
-            if level > FORMAT || !unknown.is_empty() {
-                return Err(format!(
-                    "{} was written by {by} (format {level}{}); this is {VERSION} (format {FORMAT}) and does not know {}: start {by} or a newer version, or restore the backup taken before the upgrade",
-                    dir.display(),
-                    if feats.is_empty() { String::new() } else { format!(", features: {}", feats.join(", ")) },
-                    if level > FORMAT {
-                        "that format".to_string()
-                    } else {
-                        format!("the feature(s) {}", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
-                    }
-                ));
-            }
+            refuse_newer(dir, level, &by, &feats)?;
             // This version is now the one that runs on the directory: the mark says so (a
             // later, older version must refuse what this one may write, and name it).
             if level < FORMAT && !allow_upgrade && has_data(dir) {

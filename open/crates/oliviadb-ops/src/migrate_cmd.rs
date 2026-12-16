@@ -288,7 +288,7 @@ pub fn run(argv: &[String], out: &mut dyn Write) -> Result<i32, String> {
         }
         None => None,
     };
-    let opts = Options { dry_run: dry, page: page.unwrap_or(100), concurrency: conc.unwrap_or(1), ..Options::default() };
+    let opts = Options { dry_run: dry, page: page.unwrap_or(100), page_explicit: page.is_some(), concurrency: conc.unwrap_or(1), ..Options::default() };
     let mut progress = |l: &str| eprintln!("{l}");
     let cfg = Config { store: store.as_deref(), api: api.as_mut().map(|a| a as &mut dyn Api), opts, allow_breaking: brk };
     let (lines, end) = run_items(&items, cfg, &mut progress, None)?;

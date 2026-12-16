@@ -488,6 +488,15 @@ pub fn generate(sc: &Schema, lang: Lang, opts: &DslOptions) -> Result<Vec<(Strin
     }
 }
 
+/// What `--spring` leaves out: one line per root that gets no repository, with the reason
+/// (empty for another language or without the option).
+pub fn spring_notes(sc: &Schema, lang: Lang, opts: &DslOptions) -> Result<Vec<String>, String> {
+    if lang != Lang::Java || !opts.spring {
+        return Ok(vec![]);
+    }
+    Ok(super::dsl_java::spring_notes(&dsl_model(sc, opts)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

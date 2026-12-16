@@ -70,7 +70,8 @@ async fn start(name: &str, audited: bool) -> (std::net::SocketAddr, Sink) {
     let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-view"))).unwrap());
     let rw = [Profile::Read, Profile::Memory];
     let auth = AuthConfig {
-        jwt: None,
+        // Teams may be stated for a principal without a key only from this list.
+        jwt: Some(oliviadb_server::auth::JwtConfig { view_teams: vec!["ops".into()], ..Default::default() }),
         api_keys: vec![
             key("k-a1", "agent-1", &["ops"], &rw),
             key("k-m", "masked", &["ops"], &rw),
@@ -170,12 +171,17 @@ async fn the_view_shows_what_the_observed_principal_sees_and_is_audited() {
     assert_eq!(hits(&r), 0, "{r}");
     let (_, r) = call(a, "POST", "/v1/admin/memory/view/search", "k-audit", Some(&find("jwt-agent", Some(json!(["ops"]))))).await;
     assert!(hits(&r) > 0, "{r}");
+    // Teams stated for a principal without a key must be listed in the configuration (`jwt.memory_view_teams`
+    // lists "ops" only): "sales" is refused, and nothing is shown.
+    let (st, r) = call(a, "POST", "/v1/admin/memory/view/search", "k-audit", Some(&find("jwt-agent", Some(json!(["sales"]))))).await;
+    assert_eq!(st, 422, "{r}");
+    assert!(r["detail"].as_str().unwrap_or("").contains("memory_view_teams"), "{r}");
     // Teams stated for a principal that has keys must be among its keys' teams.
     let (st, _) = call(a, "POST", LIST, "k-audit", Some(&json!({"principal": "outsider", "teams": ["ops"], "arguments": {}}))).await;
     assert_eq!(st, 422);
     // One audit line per access, refusals included: who, whom, what, rows.
     let lines: Vec<Value> = sink.lines().into_iter().filter(|l| l["event"] == "memory.view").collect();
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     let first = &lines[0];
     assert_eq!(
         (&first["principal"], &first["observed"], &first["tool"], &first["status"], &first["rows"]),
@@ -187,6 +193,7 @@ async fn the_view_shows_what_the_observed_principal_sees_and_is_audited() {
     assert_eq!((&lines[2]["tool"], &lines[2]["teams_from"]), (&json!("memory_search"), &json!("keys")));
     assert_eq!((&lines[5]["teams_from"], &lines[5]["teams"]), (&json!("request"), &json!(["ops"])));
     assert_eq!((&lines[6]["status"], lines[6].get("rows")), (&json!(422), None));
+    assert_eq!((&lines[7]["status"], lines[7].get("rows")), (&json!(422), None));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -813,7 +813,10 @@ impl Ctx<'_> {
             "oliviadb_role" => Val::Text((s.node)().role),
             "oliviadb_position" => Val::Int(s.position() as i64),
             "current_setting" => Val::Text(s.show(&text(0).unwrap_or_default())?),
-            "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => Val::Bool(true),
+            "pg_table_is_visible" | "pg_type_is_visible" | "has_table_privilege" | "has_schema_privilege" => Val::Bool(true),
+            // PostgreSQL 16, 9.27.5 "System Catalog Information Functions": whether a schema is
+            // another session's temporary schema. The projection has no temporary schemas.
+            "pg_is_other_temp_schema" => Val::Bool(false),
             "pg_get_userbyid" => Val::Text("oliviadb".into()),
             // 9.4 "String Functions and Operators": replace(string, from, to).
             "replace" => match a.as_slice() {
@@ -1000,6 +1003,120 @@ pub fn stck_millis(t: u64) -> i64 {
 }
 
 impl Session {
+    /// The members (name, code) of the enum column `e` names, with the column's name.
+    fn enum_column<'a>(&'a self, sc: &Scope, e: &Expr) -> Option<(&'a [(String, String)], &'a str)> {
+        let Expr::Col(q, n) = e else { return None };
+        let (si, slot) = sc.resolve(q, n).ok()?;
+        let Source::User(ti) = sc.srcs[si].source else { return None };
+        let c = self.tables.get(ti)?.columns.get(slot - sc.srcs[si].offset)?;
+        (!c.enum_members.is_empty()).then_some((c.enum_members.as_slice(), c.name.as_str()))
+    }
+
+    /// `text` as the code of a member of `members`: itself when it is a code, the member's code
+    /// when it is a name, else 22P02 (PostgreSQL: invalid input value for enum).
+    fn enum_code(members: &[(String, String)], col: &str, text: &str) -> Result<String, String> {
+        if members.iter().any(|(_, c)| c == text) {
+            return Ok(text.to_string());
+        }
+        if let Some((_, c)) = members.iter().find(|(n, _)| n == text) {
+            return Ok(c.clone());
+        }
+        let list = members.iter().map(|(n, c)| format!("{c} ({n})")).collect::<Vec<_>>().join(", ");
+        Err(format!("22P02:invalid input value for enum column \"{col}\": \"{text}\"; the column holds the codes {list}"))
+    }
+
+    /// The literal or parameter `x`, compared with an enum column, with its text taken as a code.
+    fn enum_operand(members: &[(String, String)], col: &str, x: &Expr, params: &[Val]) -> Result<Option<Expr>, String> {
+        let text = match x {
+            Expr::Lit(Val::Text(t)) => t.clone(),
+            Expr::Param(n) => match n.checked_sub(1).and_then(|i| params.get(i)) {
+                Some(Val::Text(t)) => t.clone(),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Expr::Lit(Val::Text(Self::enum_code(members, col, &text)?))))
+    }
+
+    fn enum_expr(&self, sc: &Scope, e: &Expr, params: &[Val], changed: &mut bool) -> Result<Expr, String> {
+        let again = |x: &Expr, ch: &mut bool| self.enum_expr(sc, x, params, ch);
+        Ok(match e {
+            Expr::Bin(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=") => {
+                let (mut a2, mut b2) = ((**a).clone(), (**b).clone());
+                if let Some((m, col)) = self.enum_column(sc, a)
+                    && let Some(x) = Self::enum_operand(m, col, b, params)?
+                {
+                    b2 = x;
+                    *changed = true;
+                }
+                if let Some((m, col)) = self.enum_column(sc, b)
+                    && let Some(x) = Self::enum_operand(m, col, a, params)?
+                {
+                    a2 = x;
+                    *changed = true;
+                }
+                Expr::Bin(o.clone(), Box::new(a2), Box::new(b2))
+            }
+            Expr::Bin(o, a, b) if o == "and" || o == "or" => Expr::Bin(o.clone(), Box::new(again(a, changed)?), Box::new(again(b, changed)?)),
+            Expr::Not(a) => Expr::Not(Box::new(again(a, changed)?)),
+            Expr::In(a, list, neg) => match self.enum_column(sc, a) {
+                Some((m, col)) => {
+                    let mut out = vec![];
+                    for x in list {
+                        match Self::enum_operand(m, col, x, params)? {
+                            Some(y) => {
+                                *changed = true;
+                                out.push(y);
+                            }
+                            None => out.push(x.clone()),
+                        }
+                    }
+                    Expr::In(a.clone(), out, *neg)
+                }
+                None => e.clone(),
+            },
+            Expr::Between(a, lo, hi, neg) => match self.enum_column(sc, a) {
+                Some((m, col)) => {
+                    let one = |x: &Expr, ch: &mut bool| -> Result<Box<Expr>, String> {
+                        Ok(Box::new(match Self::enum_operand(m, col, x, params)? {
+                            Some(y) => {
+                                *ch = true;
+                                y
+                            }
+                            None => x.clone(),
+                        }))
+                    };
+                    Expr::Between(a.clone(), one(lo, changed)?, one(hi, changed)?, *neg)
+                }
+                None => e.clone(),
+            },
+            _ => e.clone(),
+        })
+    }
+
+    /// `s` with the text literals and parameters that are compared with an enum column in its
+    /// WHERE, HAVING and join conditions replaced by the member's code; `None` when nothing
+    /// changed.
+    fn enum_literals(&self, s: &Select, sc: &Scope, params: &[Val]) -> Result<Option<Select>, String> {
+        if !sc
+            .srcs
+            .iter()
+            .any(|b| matches!(b.source, Source::User(ti) if self.tables.get(ti).is_some_and(|t| t.columns.iter().any(|c| !c.enum_members.is_empty()))))
+        {
+            return Ok(None);
+        }
+        let mut changed = false;
+        let mut out = s.clone();
+        out.where_ = s.where_.as_ref().map(|e| self.enum_expr(sc, e, params, &mut changed)).transpose()?;
+        out.having = s.having.as_ref().map(|e| self.enum_expr(sc, e, params, &mut changed)).transpose()?;
+        for f in out.from.iter_mut() {
+            if let Some((_, Some(on))) = &mut f.join {
+                *on = self.enum_expr(sc, on, params, &mut changed)?;
+            }
+        }
+        Ok(changed.then_some(out))
+    }
+
     /// A session of a single node for `user` under an agent PSB (tests and embedding).
     pub fn open(
         src: Arc<ReplicaSource>,
@@ -1885,6 +2002,10 @@ impl Session {
 
     pub fn select(&self, s: &Select, params: &[Val]) -> Result<ResultSet, String> {
         let sc = self.bind(s, params)?;
+        // A text compared with an enum column is a member's code; a member's name is taken for
+        // its code, and a text that is neither is refused (it would match nothing).
+        let rewritten = self.enum_literals(s, &sc, params)?;
+        let s = rewritten.as_ref().unwrap_or(s);
         self.check_select_in(s, &[&sc], params)?;
         let (on, post) = self.place(s, &sc)?;
         let (versions, _) = self.versions(s, &sc)?;
@@ -2322,7 +2443,14 @@ impl Session {
                 "current_date" => SqlType::Date,
                 "min" | "max" | "abs" | "nullif" => return args.first().and_then(st),
                 "coalesce" => return args.iter().find_map(st),
-                "bool_and" | "bool_or" | "every" | "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => SqlType::Bool,
+                "bool_and"
+                | "bool_or"
+                | "every"
+                | "pg_table_is_visible"
+                | "pg_type_is_visible"
+                | "pg_is_other_temp_schema"
+                | "has_table_privilege"
+                | "has_schema_privilege" => SqlType::Bool,
                 _ => return None,
             },
             Expr::Case(_, arms, els) => {

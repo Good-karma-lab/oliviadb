@@ -246,15 +246,18 @@ HTTP and the native REQUEST opcode share one limit on blocking work:
 
 | Limit | Default (`http_limits`) |
 |---|---|
-| Requests a second from one client address, and the burst after a quiet time | 1000 (`requests_per_second_per_address`), 2000 (`burst_per_address`) |
-| Requests a second of one caller, and its burst | 500 (`requests_per_second_per_caller`), 1000 (`burst_per_caller`) |
+| Requests a second from one client address, and the burst after a quiet time | 20000 (`requests_per_second_per_address`), 40000 (`burst_per_address`) |
+| Requests a second of one caller, and its burst | 10000 (`requests_per_second_per_caller`), 20000 (`burst_per_caller`) |
 | Requests worked on at a time (memory, agent state, aggregates, MCP) | 256 (`max_blocking`) |
 | How long a request waits for one of those places | 5 s (`blocking_wait_ms`) |
 
 * Each rate is a token bucket: it holds up to the burst and refills at the rate. A request
   that finds it empty is answered **429** (problem type `rate-limited`, `retryable` true) with
-  `Retry-After` in whole seconds (at least 1, RFC 9110 10.2.3), and is not carried out. A rate
-  of 0 switches that limit off.
+  `Retry-After` in whole seconds (at least 1, RFC 9110 10.2.3), and is not carried out. The
+  exact wait, usually a few milliseconds for a bucket that refills at thousands a second, is in
+  the `retry-after-ms` header and the problem's `retry_after_ms` member (whole milliseconds, at
+  least 1); a client that can sleep that long should, instead of a whole second. A rate of 0
+  switches that limit off. The server logs the rates it runs with at start.
 * The address's rate is counted before the request's credentials are read (so wrong keys
   count too); `/healthz`, `/readyz`, `/v1/openapi.json` and the console's files are not
   counted. An IPv6 client counts by its /64 prefix, an IPv4-mapped address as its IPv4

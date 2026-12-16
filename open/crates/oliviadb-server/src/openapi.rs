@@ -56,6 +56,35 @@ fn errors() -> Value {
 }
 
 pub fn document() -> Value {
+    let mut doc = build();
+    single_types(&mut doc);
+    doc
+}
+
+/// A schema with two types (`"type": ["integer", "string"]`) becomes a `oneOf` of one type each,
+/// as client generators read it (openapi-generator 7 refuses the array form of OpenAPI 3.1 for
+/// two types besides `null`). `[T, "null"]` stays as it is.
+fn single_types(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Array(t)) = m.get("type") {
+                let names: Vec<Value> = t.iter().filter(|x| x.as_str() != Some("null")).cloned().collect();
+                if names.len() > 1 {
+                    let one_of: Vec<Value> = t.iter().map(|x| json!({"type": x})).collect();
+                    m.remove("type");
+                    m.insert("oneOf".into(), Value::Array(one_of));
+                }
+            }
+            for x in m.values_mut() {
+                single_types(x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(single_types),
+        _ => {}
+    }
+}
+
+fn build() -> Value {
     let cat = Server::tool_catalogue();
     let mut paths = serde_json::Map::new();
     let mut schemas = serde_json::Map::new();
@@ -206,7 +235,7 @@ pub fn document() -> Value {
         "occurrence_unknown": {"type": "boolean"}}});
     let mem_record = json!({"type": "object", "required": ["key", "position", "kind", "op", "id"], "properties": {
         "key": {"type": "string"}, "position": {"type": "string", "description": "mem_<version>"}, "kind": {"type": "string", "enum": ["claim", "episode"]},
-        "op": {"type": "string", "enum": ["insert", "replace", "delete"]}, "id": {"type": ["integer", "string"]}, "version": {"type": ["integer", "string"]},
+        "op": {"type": "string", "enum": ["insert", "replace", "delete"]}, "id": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "version": {"type": "string"},
         "attr": {"type": "string"}, "text": {"type": "string"}, "status": {"type": "string"}, "valid_from": {}, "valid_to": {}}});
     paths.insert("/v1/changes".into(), json!({"get": {"operationId": "changes", "summary": "Change stream (CDC) under the paths, as the caller sees it: operational data (layer 1, paths of the path language), native aggregates (paths of /v1/aggregates, `*` for any key; positions agg_<version>[_<ordinal>]), or agent memory (path=MEMORY alone: claims and episodes; positions mem_<version>). A JSON batch, or server-sent `change` events with Accept: text/event-stream (id = position; resume with Last-Event-ID). At least once: records carry an idempotency key", "security": read,
         "parameters": [{"name": "path", "in": "query", "required": true, "schema": {"type": "array", "items": {"type": "string"}}, "style": "form", "explode": true},
@@ -247,21 +276,46 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         "path": {"type": "string", "description": "Agg/key/Type/key..., key parts separated by commas, each percent-encoded"},
         "type": {"type": "string"}, "key": {"type": "object"}, "fields": {"type": "object"},
         "layout": {"type": "string", "description": "the writer's layout id (sha256:...)"},
-        "version": {"type": ["integer", "string"], "description": "the version read"},
+        "version": {"type": "string", "description": "the version read"},
         "children": {"type": "object", "description": "?tree=true: the child nodes by type", "additionalProperties": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}},
         "next": {"type": "object", "description": "?tree=true, only when a listing was cut (by each, or by the 1000 nodes below the requested node): the canonical path of every cut listing and the key to pass as after= to continue it (empty text: list it from its start)", "additionalProperties": {"type": "string"}}}}));
     schemas.insert("NativeWrite".into(), json!({"type": "object", "properties": {"fields": {"type": "object", "description": "insert: the fields of the type (and of the variant case the discriminator selects; a ref is the target's levels below where it starts, separated by /); update: the fields to change; null for an optional field leaves it absent (insert) or clears it (update), and is refused for a required one"}, "add": {"type": "object", "description": "update: numbers added to the current values of these integer, decimal or float64 fields in the same transaction (a relative update); an update gives fields, add or both, each field in one of them"}, "position": {"description": "inserting a twin (a path without ~ordinal, or ending with an unkeyed type): first, last (the default), {before: level} or {after: level}", "oneOf": [{"type": "string", "enum": ["first", "last"]}, {"type": "object", "properties": {"before": {"type": "string"}, "after": {"type": "string"}}}]}}}));
-    let written =
-        json!({"type": "object", "properties": {"path": {"type": "string"}, "version": {"type": ["integer", "string"]}, "deleted": {"type": "integer"}}});
+    let written = json!({"type": "object", "properties": {"path": {"type": "string"}, "version": {"type": "string"}, "deleted": {"type": "integer"}}});
+    // POST /v1/txn: the operations as a union on `op`, and the result of each.
+    let pathp = json!({"type": "string", "description": "Agg/key/Type/key...; a key part may be $name, a value bound by `as` in an earlier operation"});
+    let ver = json!({"type": "string", "description": "a version: a decimal string (the server answers one; a request may also send it as a number)"});
+    schemas.insert("TxnOpWrite".into(), json!({"type": "object", "required": ["op", "path"], "description": "insert, update or put the node the path names", "properties": {
+        "op": {"type": "string", "enum": ["insert", "update", "put"]}, "path": pathp,
+        "fields": {"type": "object", "description": "the fields to write (update: to change; null clears an optional field)"},
+        "add": {"type": "object", "description": "update: numbers added to the current values of integer, decimal and float64 fields, in the transaction"},
+        "as": {"oneOf": [{"type": "string"}, {"type": "object"}], "description": "with add: a name for the new value of a field, usable as `$name` in the path of a later operation"},
+        "position": {"description": "insert: where the node goes among its siblings, when the type orders them by position"}}}));
+    schemas.insert("TxnOpDelete".into(), json!({"type": "object", "required": ["op", "path"], "properties": {"op": {"type": "string", "enum": ["delete"]}, "path": pathp, "if_exists": {"type": "boolean", "description": "a missing node is not an error"}}}));
+    schemas.insert("TxnOpUnchanged".into(), json!({"type": "object", "required": ["op", "path", "since"], "description": "precondition: 412 when the node changed since the version", "properties": {"op": {"type": "string", "enum": ["unchanged"]}, "path": pathp, "since": ver}}));
+    schemas.insert("TxnOpCheck".into(), json!({"type": "object", "required": ["op", "path", "where"], "description": "precondition on field values: 412 when one does not hold (422 for a value that is not valid for the field's type)", "properties": {"op": {"type": "string", "enum": ["check"]}, "path": pathp, "where": {"type": "object", "description": "field: value, or field: {eq|ne|gt|ge|lt|le: value}"}}}));
+    schemas.insert("TxnOpRead".into(), json!({"type": "object", "required": ["op", "path"], "description": "read a node inside the transaction", "properties": {"op": {"type": "string", "enum": ["read"]}, "path": pathp}}));
+    schemas.insert("TxnOp".into(), json!({"description": "one operation of a transaction, by `op`", "oneOf": [
+        {"$ref": "#/components/schemas/TxnOpWrite"}, {"$ref": "#/components/schemas/TxnOpDelete"}, {"$ref": "#/components/schemas/TxnOpUnchanged"},
+        {"$ref": "#/components/schemas/TxnOpCheck"}, {"$ref": "#/components/schemas/TxnOpRead"}],
+        "discriminator": {"propertyName": "op", "mapping": {"insert": "#/components/schemas/TxnOpWrite", "update": "#/components/schemas/TxnOpWrite", "put": "#/components/schemas/TxnOpWrite",
+            "delete": "#/components/schemas/TxnOpDelete", "unchanged": "#/components/schemas/TxnOpUnchanged", "check": "#/components/schemas/TxnOpCheck", "read": "#/components/schemas/TxnOpRead"}}}));
+    schemas.insert(
+        "TxnResult".into(),
+        json!({"type": "object", "required": ["op", "path"], "properties": {
+        "op": {"type": "string", "enum": ["insert", "update", "put", "delete", "unchanged", "check", "read"]}, "path": {"type": "string"},
+        "deleted": {"type": "integer", "description": "delete: how many nodes went (0 when it was missing)"},
+        "values": {"type": "object", "description": "update with add: the new values of the fields added to (those the caller may read), by field name"},
+        "value": {"type": ["object", "null"], "description": "read: the node as GET shows it, null when it does not exist"}}}),
+    );
     let ok = |d: &str, s: Value| json!({"description": d, "content": {"application/json": {"schema": s}}});
     let mut e = errors();
     e["501"] = json!({"description": "the aggregate is not served natively (the detail says why)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
-    let param = json!([{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing)"}]);
+    let param = json!([{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Agg[/key[/Type/key...]][/Type]: ends with a key (one node) or with the aggregate or a type (a listing). The value has slashes: a client that percent-encodes the whole value (Customer%2FB0001, as generated clients do) is accepted, and so is one that writes the slashes; a key part with a slash of its own is encoded in the value first (a%2Fb), and then with the whole"}]);
     let mut get_r = e.clone();
     get_r["200"] = ok(
         "a node, or a listing",
-        json!({"oneOf": [{"$ref": "#/components/schemas/NativeNode"}, {"type": "object", "required": ["nodes"], "properties": {"nodes": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}, "next": {"type": ["string", "null"], "description": "the key to pass as after= for the next page"}, "version": {"type": ["integer", "string"]}}},
-            {"type": "object", "description": "count=true or aggregate=OP:FIELD on a listing", "required": ["count", "scanned", "next", "version"], "properties": {"count": {"type": "integer"}, "scanned": {"type": "integer"}, "next": {"type": ["string", "null"], "description": "the key to pass as after= for the next page"}, "version": {"type": ["integer", "string"]},
+        json!({"oneOf": [{"$ref": "#/components/schemas/NativeNode"}, {"type": "object", "required": ["nodes"], "properties": {"nodes": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}, "next": {"type": ["string", "null"], "description": "the key to pass as after= for the next page"}, "version": {"type": "string"}}},
+            {"type": "object", "description": "count=true or aggregate=OP:FIELD on a listing", "required": ["count", "scanned", "next", "version"], "properties": {"count": {"type": "integer"}, "scanned": {"type": "integer"}, "next": {"type": ["string", "null"], "description": "the key to pass as after= for the next page"}, "version": {"type": "string"},
                 "aggregate": {"type": "object", "required": ["op", "field", "value", "values"], "properties": {"op": {"type": "string", "enum": ["sum", "min", "max"]}, "field": {"type": "string"}, "value": {"description": "the aggregate as the field is shown (decimals, dates and big integers as strings); null when no node had a value"}, "values": {"type": "integer", "description": "how many of the examined nodes have a value of the field"}}}}}]}),
     );
     let mut ins = e.clone();
@@ -269,7 +323,7 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     let mut upd = e.clone();
     upd["200"] = ok("written", written.clone());
     let mut put_r = e.clone();
-    let put_written = json!({"type": "object", "properties": {"path": {"type": "string"}, "op": {"type": "string", "enum": ["insert", "update"]}, "version": {"type": ["integer", "string"]}}});
+    let put_written = json!({"type": "object", "properties": {"path": {"type": "string"}, "op": {"type": "string", "enum": ["insert", "update"]}, "version": {"type": "string"}}});
     put_r["200"] = ok("the node existed and was written", put_written.clone());
     put_r["201"] = ok("the node did not exist and was inserted", put_written);
     let body = json!({"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NativeWrite"}}}});
@@ -304,16 +358,16 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     let mut tx = e.clone();
     tx["200"] = ok(
         "committed",
-        json!({"type": "object", "properties": {"results": {"type": "array", "items": written}, "version": {"type": ["integer", "string"]}, "attempts": {"type": "integer"}}}),
+        json!({"type": "object", "required": ["results", "version"], "properties": {"results": {"type": "array", "description": "one result per operation, in the order sent", "items": {"$ref": "#/components/schemas/TxnResult"}}, "version": {"type": "string", "description": "the commit version (an integer up to 2^53 - 1, above that a decimal string)"}, "attempts": {"type": "integer"}}}),
     );
     paths.insert("/v1/txn".into(), json!({"post": {"operationId": "aggregate_txn", "summary": "Native aggregates: several writes as one serializable transaction (all or none) over any records the caller's profile may write: one aggregate record under txn scope aggregate (403 for a second), several under txn scope cross within its bound (413 txn-too-large over it, or over the server's byte limit). put inserts or updates; delete with if_exists ignores a missing node; unchanged (with since) is a precondition: 412 when the node changed since that version; update with add adds numbers to the current values (integer, decimal and float64 fields) in the transaction and answers the new values (values), which as names for a later operation's path ($name as a key); check is a precondition on field values (where: a value, or one comparison eq, ne, gt, ge, lt, le per field): 412 when one does not hold", "security": write,
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["ops"], "properties": {"ops": {"type": "array", "items": {"type": "object", "required": ["op", "path"], "properties": {"op": {"type": "string", "enum": ["insert", "update", "put", "delete", "unchanged", "check"]}, "path": {"type": "string"}, "fields": {"type": "object"}, "position": {}, "since": {"type": ["integer", "string"]}, "if_exists": {"type": "boolean"}, "add": {"type": "object"}, "as": {"type": ["string", "object"]}, "where": {"type": "object"}}}}}}}}},
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["ops"], "properties": {"ops": {"type": "array", "items": {"$ref": "#/components/schemas/TxnOp"}}}}}}},
         "responses": tx}}));
     let mut bg = e.clone();
     bg["200"] = ok(
         "one answer per path, in the order asked, all read in one snapshot (`version`)",
         json!({"type": "object", "required": ["results", "version"], "properties": {
-            "version": {"type": ["integer", "string"]},
+            "version": {"type": "string"},
             "results": {"type": "array", "items": {"type": "object", "required": ["path", "status"], "properties": {
                 "path": {"type": "string"}, "status": {"type": "integer", "description": "200, or the status the single read of that path would answer (403, 404, 429, ...)"},
                 "node": {"type": "object", "description": "with status 200: the node as GET /v1/aggregates/{path} answers it"},
@@ -325,13 +379,13 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["paths"], "additionalProperties": false, "properties": {
             "paths": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string"}},
             "tree": {"type": "boolean"}, "each": {"type": "integer", "minimum": 1, "maximum": 1000},
-            "as_of": {"type": ["integer", "string"]}}}}}},
+            "as_of": {"type": "string"}}}}}},
         "responses": bg}}));
     // Proposals (`spec/schema.md` 6.3).
     let pid = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "the proposal's id"}]);
     let proposal = json!({"type": "object", "properties": {"id": {"type": "string"}, "status": {"enum": ["pending", "approved", "rejected", "stale", "expired", "withdrawn", "erased"]},
         "profile": {"type": "string"}, "author": {"type": "string"}, "reason": {"type": "string"}, "created_ms": {"type": "integer"}, "expires_ms": {"type": "integer"},
-        "base_version": {"type": ["integer", "string"]}, "operations": {"type": "integer"}, "records": {"type": "array", "items": {"type": "array"}}}});
+        "base_version": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "operations": {"type": "integer"}, "records": {"type": "array", "items": {"type": "array"}}}});
     let mut pr = e.clone();
     pr["201"] = ok("the proposal, pending: the change is not made", proposal.clone());
     let mut pl = e.clone();
@@ -349,7 +403,7 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     };
     paths.insert("/v1/proposals".into(), json!({
         "post": {"operationId": "proposal_submit", "summary": "Proposals: submit a change set (insert, update, delete across records within the profile's scope) under the profile's propose grants; stored with the version read, applied only on approval", "security": write,
-            "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["reason", "ops"], "properties": {"reason": {"type": "string"}, "expires_in": {"type": ["integer", "string"]},
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["reason", "ops"], "properties": {"reason": {"type": "string"}, "expires_in": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
                 "ops": {"type": "array", "items": {"type": "object", "required": ["op", "path"], "properties": {"op": {"enum": ["insert", "update", "delete"]}, "path": {"type": "string"}, "fields": {"type": "object"}, "add": {"type": "object"}, "position": {}}}}}}}}},
             "responses": pr},
         "get": {"operationId": "proposal_list", "summary": "Proposals: those of the caller and of the profiles it approves; status, limit, after", "security": read, "responses": pl},
@@ -363,15 +417,15 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         "the records the index leads to",
         json!({"type": "object", "required": ["index", "results"], "properties": {
         "index": {"type": "string"}, "results": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "record": {"type": "string"}, "root": {"$ref": "#/components/schemas/NativeNode"}}}},
-        "version": {"type": ["integer", "string"]}, "async": {"type": "boolean"}, "applied_through": {"type": ["integer", "string"], "description": "asynchronous index: the version applied through"}, "pending": {"type": "boolean", "description": "asynchronous index: newer changes not applied yet"}}}),
+        "version": {"type": "string"}, "async": {"type": "boolean"}, "applied_through": {"type": ["integer", "string"], "description": "asynchronous index: the version applied through"}, "pending": {"type": "boolean", "description": "asynchronous index: newer changes not applied yet"}}}),
     );
     paths.insert("/v1/lookup/{index}".into(), json!({"get": {"operationId": "aggregate_lookup", "summary": "Native aggregates: enter through a declared index (lookup <index> -> <aggregate>): the nodes whose index parts start with key=, each with its record's root as the profile's get shows it", "security": read,
-        "parameters": [{"name": "index", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "key", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the first index parts, separated by commas, each percent-encoded"}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}, "description": "at most this many results (with count: entries examined)"},
+        "parameters": [{"name": "index", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "key", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the first index parts, separated by commas, each percent-encoded"}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}, "description": "at most this many results (with count: hits, entries the caller may see)"},
             {"name": "from", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the index parts after those of key, from these (inclusive), separated by commas"},
             {"name": "to", "in": "query", "required": false, "schema": {"type": "string"}, "description": "the index parts after those of key, through these (inclusive)"},
             {"name": "prefix", "in": "query", "required": false, "schema": {"type": "string"}, "description": "instead of from and to: the first part after key's is an ascending string that starts with this"},
             {"name": "after", "in": "query", "required": false, "schema": {"type": "string"}, "description": "continue behind the next of an earlier answer"},
-            {"name": "count", "in": "query", "required": false, "schema": {"type": "string"}, "description": "true: answer {count, next, scanned, version} for at most limit entries examined instead of the results"}],
+            {"name": "count", "in": "query", "required": false, "schema": {"type": "string"}, "description": "true: answer {count, next, scanned, version} for at most limit hits (entries the caller may see; scanned equals count) instead of the results"}],
         "responses": lk}}));
     let mut ly = errors();
     ly["200"] = ok(
@@ -386,14 +440,14 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     let mut se = errors();
     se["200"] = ok(
         "the best nodes within the budget",
-        json!({"type": "object", "properties": {"results": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}, "tokens": {"type": "integer"}, "version": {"type": ["integer", "string"]}}}),
+        json!({"type": "object", "properties": {"results": {"type": "array", "items": {"$ref": "#/components/schemas/NativeNode"}}, "tokens": {"type": "integer"}, "version": {"type": "string"}}}),
     );
     paths.insert("/v1/search/{aggregate}".into(), json!({"post": {"operationId": "aggregate_search", "summary": "Native aggregates: rank the text the caller may read (search <aggregate> ... budget n tokens)", "security": read,
         "parameters": [{"name": "aggregate", "in": "path", "required": true, "schema": {"type": "string"}}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "budget": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}}}},
         "responses": se}}));
     let mut vs = errors();
-    let version = json!({"type": ["integer", "string"]});
+    let version = json!({"oneOf": [{"type": "integer"}, {"type": "string"}]});
     vs["200"] = ok(
         "nearest visible records and the vector index watermark",
         json!({
@@ -428,7 +482,7 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
         json!({"type": "object", "properties": {
         "path": {"type": "string"}, "type": {"type": "string"}, "key": {"type": "object"}, "fields": {"type": "object"}, "layout": {"type": "string"},
         "children": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "object"}}},
-        "nodes": {"type": "array", "items": {"type": "object"}}, "next": {"type": ["string", "null"]}, "version": {"type": ["integer", "string"]}}}),
+        "nodes": {"type": "array", "items": {"type": "object"}}, "next": {"type": ["string", "null"]}, "version": {"type": "string"}}}),
     );
     paths.insert("/v1/dli/{path}".into(), json!({"get": {"operationId": "dli_read", "summary": "DL/I databases, read only: a segment (DBD/SEG/key/...; tree=true: it and every segment under it in hierarchic sequence) or a listing of a segment type under its parent (limit, after). Fields by the DBD's FIELD statements typed by TYPE= (C text, P decimal, H and F binary integers, X and others bytes; a value that is not of its type as x: and hexadecimal), as the caller's view PSB is sensitive to them (SENSEG, SENFLD, ROWS, MASK). The server holds the databases' stores exclusively while it runs", "security": read,
         "parameters": [{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "tree", "in": "query", "required": false, "schema": {"type": "boolean"}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 1000}}, {"name": "after", "in": "query", "required": false, "schema": {"type": "string"}}],
@@ -436,7 +490,7 @@ fn native(paths: &mut serde_json::Map<String, Value>, schemas: &mut serde_json::
     let mut er = errors();
     er["200"] = ok(
         "erased",
-        json!({"type": "object", "properties": {"aggregate": {"type": "string"}, "subject": {"type": "string"}, "nodes_deleted": {"type": "integer"}, "key_destroyed": {"type": "boolean"}, "version": {"type": ["integer", "string"]}}}),
+        json!({"type": "object", "properties": {"aggregate": {"type": "string"}, "subject": {"type": "string"}, "nodes_deleted": {"type": "integer"}, "key_destroyed": {"type": "boolean"}, "version": {"type": "string"}}}),
     );
     er["202"] = json!({"description": "confirmation required: another principal with the admin profile confirms it at input_required.confirm.params.url (POST /v1/admin/confirmations/{nonce}), then the request is repeated with request_state", "content": {"application/json": {"schema": {"type": "object", "properties": {"input_required": {"type": "object"}, "request_state": {"type": "string"}}}}}});
     paths.insert("/v1/admin/aggregates/erase".into(), json!({"post": {"operationId": "aggregate_erase", "summary": "Native aggregates: erase a data subject (the aggregate's subject = the root key): the record is deleted and its key destroyed, so its data in the store and in backups made after the erasure can no longer be decrypted (a backup of the keys taken earlier still holds the key until it is destroyed). Needs the confirmation of another principal with the admin profile (202, then repeat with request_state)", "security": [{"oauth2": ["oliviadb.admin"]}, {"apiKey": []}],

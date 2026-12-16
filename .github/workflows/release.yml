@@ -78,6 +78,9 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          # Only a private or fork build may stay unsigned (and says so, UNSIGNED.txt in the archive);
+          # in the public repository missing signing secrets fail the release.
+          OLIVIADB_UNSIGNED_OK: ${{ github.repository != 'OliviaDB/oliviadb' && '1' || '' }}
         run: |
           name="oliviadb-${TAG}-${TARGET}"
           mkdir -p "dist/$name"
@@ -88,6 +91,12 @@ jobs:
             if [ -f "$f" ]; then cp "$f" "dist/$name/"; fi
           done
           cp open/crates/oliviadb-dli-ffi/include/oliviadb_dli.h LICENSE LICENSE.md NOTICE THIRD_PARTY.md README.md "dist/$name/"
+          # No debug info in what ships (profile.release in Cargo.toml; OliviaDB/oliviadb#274): an
+          # ELF file `file` reports "with debug_info" fails the build, and so does one over 60 MB.
+          for f in "dist/$name"/*; do
+            if file -b "$f" | grep -q 'with debug_info'; then echo "::error::$f carries debug info"; exit 1; fi
+            if [ "$(wc -c < "$f")" -gt 62914560 ]; then echo "::error::$f is over 60 MB"; exit 1; fi
+          done
           # macOS: relocatable libraries, so programs linked against the archive's copies find
           # them by their own run path (build.rs of oliviadb-dli-lib and oliviadb-dli-jni).
           for f in "dist/$name"/*.dylib; do
@@ -127,12 +136,14 @@ jobs:
           [ "$n" -eq 6 ] || { echo "::error::$n binary archives, not 6"; exit 1; }
           if [ -n "$(find dist -type f -empty)" ]; then echo "::error::empty files in dist: $(find dist -type f -empty)"; exit 1; fi
           if [ -n "$(find dist -mindepth 1 ! -name 'oliviadb-*.tar.gz')" ]; then echo "::error::files that are not archives in dist"; exit 1; fi
-      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          path: .
-          format: spdx-json
-          output-file: dist/oliviadb-${{ github.ref_name }}.spdx.json
-          upload-artifact: false
+      # The SBOM describes what the archives ship (OliviaDB/oliviadb#281): per archive, the
+      # dependency graph of the packages its binaries are built from (cargo tree for the
+      # archive's target, no dev-dependencies, nothing of the fuzz workspace), the registry
+      # checksums of Cargo.lock, and the SHA-256 of each binary. Not a scan of the source tree.
+      - name: SBOM of the built archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 -I tools/release-sbom.py --dist dist --tag "$TAG" --output "dist/oliviadb-$TAG.spdx.json"
       - name: Checksums
         run: |
           cd dist

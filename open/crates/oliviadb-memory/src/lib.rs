@@ -13,6 +13,11 @@ pub mod format;
 pub mod gsync;
 pub mod key;
 pub(crate) mod lockorder;
+
+/// How many lock-order breaches this process survived (release builds; see `lockorder`): a bug to report, exported as `oliviadb_lock_order_breaches_total`.
+pub fn lock_order_breaches() -> u64 {
+    lockorder::breaches()
+}
 pub mod memory;
 pub mod model;
 pub mod operational;
@@ -27,4 +32,6 @@ pub use memory::{
     Config, FeedbackReport, MemError, Memory, OUTCOME_UNKNOWN, ReplicationGate, RerankMix, SummaryMode, Weights, canonical_attr, iso, parse_time, scope_label,
 };
 pub use model::*;
+/// Locks that survive a panic (`oliviadb_core::sync`), for the crates that use this one.
+pub use oliviadb_core::sync;
 pub use policy::{MaskHow, Op, Policy, Predicate};

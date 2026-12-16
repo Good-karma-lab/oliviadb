@@ -53,14 +53,40 @@ public class Evolve {
                 eq(c.accounts().stream().map(x -> x.number() + "/" + x.balance() + "/" + x.memo()).toList(),
                         List.of("A1/100.00/moved", "A2/0.00/n2"), "after");
             }
-            // The same builder call compiles against both versions. The added memo uses the
-            // string type default on the newer version (spec/schema.md 4.5).
-            var oldNew = com.oliviadb.gen.bank.Account.newNode("A-3").currency("EUR").build();
-            var nextNew = Account.newNode("A-3").currency("EUR").build();
+            // The same builder call compiles against both versions. A required field is never
+            // filled with its type's default (OliviaDB/oliviadb#248): the call that sets every field
+            // of the older version builds there, and is refused by the newer one for the added memo.
+            var oldNew = com.oliviadb.gen.bank.Account.newNode("A-3")
+                    .currency("EUR")
+                    .balance(new BigDecimal("5.00"))
+                    .status(com.oliviadb.gen.bank.AccountStatus.OPEN)
+                    .build();
             eq(List.of(oldNew.number(), oldNew.currency(), oldNew.balance()),
-                    List.of(nextNew.number(), nextNew.currency(), nextNew.balance()), "same named builder");
+                    List.of("A-3", "EUR", new BigDecimal("5.00")), "older builder");
+            try {
+                Account.newNode("A-3")
+                        .currency("EUR")
+                        .balance(new BigDecimal("5.00"))
+                        .status(AccountStatus.OPEN)
+                        .build();
+                throw new AssertionError("the added memo was filled with a default");
+            } catch (IllegalStateException e) {
+                eq(e.getMessage(), "missing required field memo", "the missing field is named");
+            }
+            try {
+                Account.newNode("A-3").currency("EUR").build();
+                throw new AssertionError("required fields were filled with defaults");
+            } catch (IllegalStateException e) {
+                eq(e.getMessage(), "missing required fields balance, status, memo", "every missing field is named");
+            }
+            var nextNew = Account.newNode("A-3")
+                    .currency("EUR")
+                    .balance(new BigDecimal("5.00"))
+                    .status(AccountStatus.OPEN)
+                    .memo("")
+                    .build();
             eq(List.of(nextNew.memo(), nextNew.balance(), nextNew.status()),
-                    List.of("", new BigDecimal("0.00"), AccountStatus.OPEN), "schema defaults");
+                    List.of("", new BigDecimal("5.00"), AccountStatus.OPEN), "next builder");
             try {
                 com.oliviadb.gen.bank.Customer.newNode("C8").build();
                 throw new AssertionError("an insert needs a chosen variant");

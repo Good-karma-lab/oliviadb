@@ -31,7 +31,8 @@ page, and the HTTP ones use the shelf of [HTTP examples](http-examples.md).
 
 A tree read (`?tree=true`) returns a record with its subtree, at most
 **1000 nodes** below the requested node (the node itself is not counted), not per listing; a bigger tree is cut at 1000 and its
-`next` member names each listing that was stopped, with the position to continue from. Children that grow with time (entries of
+`next` member names each listing that was stopped, with the position to continue from (the typed
+clients then report `is_tree` false: a list in a cut tree is not complete). Children that grow with time (entries of
 an account, notes of a customer) pass that limit in production although every test passed.
 Design for it:
 

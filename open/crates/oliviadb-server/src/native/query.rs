@@ -111,6 +111,11 @@ impl Native {
                 if matches!(val, Json::Obj(_) | Json::Arr(_)) || (matches!(val, Json::Null) && !matches!(*cmp, "eq" | "ne")) {
                     return Err(inv(format!("where {f}: a value, or an object of eq, ne, gt, ge, lt, le with values")).with("field", f.clone()));
                 }
+                // A value that is not valid for the field (`"banana"` for a date) is refused
+                // here, whether or not a node is examined.
+                if !matches!(val, Json::Null) {
+                    cmp_holds(&info.ty, val, "eq", val).map_err(|e| inv(format!("where {f}: {e}")).with("field", f.clone()))?;
+                }
                 conds.push(Cond { field: f.clone(), cmp, want: val.clone(), ty: info.ty.clone() });
                 Ok(())
             };
@@ -173,7 +178,10 @@ impl Aggregate {
                     }
                     _ => unreachable!("checked when the aggregate was parsed"),
                 };
-                self.sum = self.sum.checked_add(x).ok_or_else(|| {
+                // 38 digits (docs/queries.md): the i128 range is wider (39 digits), so a sum of
+                // 10^38 or more is refused too (#277).
+                const LIMIT: i128 = 10i128.pow(38);
+                self.sum = self.sum.checked_add(x).filter(|s| s.unsigned_abs() < LIMIT as u128).ok_or_else(|| {
                     inv(format!("aggregate overflow: the sum of {} does not fit 38 digits; ask for a smaller range (limit, after, to)", self.field))
                         .with("field", self.field.clone())
                 })?;

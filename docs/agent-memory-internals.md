@@ -71,7 +71,13 @@ memory at open.
 * **FEEDBACK**: refs the agent used (given, or cited in its answer; a ref counts only if
   the answer contains it) gain utility (bounded); on failure unused items lose a little;
   the channels that ranked used items gain weight (bounded, normalized), weights are
-  versioned per tenant.
+  versioned per principal. Utility and weights belong to the principal that sent the
+  feedback: they change what that principal recalls next and nothing another principal of
+  the tenant recalls, so a principal cannot lift an item, or push down another's private
+  memory, for the others. A principal credits an item once per hour (the same item named in
+  a later pack inside the hour counts for nothing and `credited` says so). The done marker
+  of the pack, the utilities, the credit times and the weights are one commit, so a crash
+  leaves all of it or none.
 * **CONSOLIDATE**: utility decays, contradictions between active claims are counted, tree
   history older than the window is released. It never rewrites, summarises or deletes an
   episode: earlier versions cooled old unused episodes (body replaced by its summary), which
@@ -322,7 +328,7 @@ and `delete`. The body may run more than once, so it must be repeatable and do n
 outside the transaction; its writes commit together once nothing it read has changed;
 the search index and the group commit follow the commit. The tool `state_update`
 (REST `POST /v1/state/update`) is such a transaction with a fixed body: operations on one
-document (`inc` at a JSON pointer, exact for integers; `set`; `remove`; `merge` of
+document (`inc` at a JSON pointer, which starts with `/` or is empty for the root: any other path is 422, exact for integers; `set`; `remove`; `merge` of
 top-level fields), for hot counters and shared tallies that several agents change at
 once; it answers the new value as the caller may see it, its version, the attempts and
 whether it went pessimistic. An operation that needs to traverse or increment an existing

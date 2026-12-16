@@ -94,7 +94,8 @@ business records, see the separate [Spring Boot integration](spring.md).
   | --- | --- |
   | LangGraph (`OliviaDBSaver`) | A channel value, a pending write, a checkpoint or its metadata over 256 K characters of base64 is split into pieces in the `parts` namespace of the thread; the document that names them is written last. |
   | Vercel AI SDK (`saveChat`) | A chat over 256 K characters of JSON is split by messages into pieces next to the chat document, replaced as a whole. One message over 1 MiB is refused with the server's 413. |
-  | Other adapters | One document per value, message or item: a single item over 1 MiB is refused with 413 (the Python client raises `OliviaDbError` with status 413, not `OutcomeUnknownError`, also for a body of several MiB). |
+  | LangChain4j (`OliviaDbChatMemoryStore`) | The whole chat is one document, written by every `updateMessages` call: a chat whose messages together pass 1 MiB (about 1,200 messages of 1,000 characters) is refused with 413 and is not split. |
+  | Other adapters | One document per value, message or item (the Spring AI repository, one per message): a single item over 1 MiB is refused with 413 (the Python client raises `OliviaDbError` with status 413, not `OutcomeUnknownError`, also for a body of several MiB). |
 
 * The AI SDK middleware (`withOliviaDbMemory`) remembers each exchange of `generateText` and of
   `streamText`; a stream that ends with an error part, or that the caller cancels, is not remembered.

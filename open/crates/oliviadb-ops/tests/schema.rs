@@ -48,7 +48,8 @@ fn check_fmt_and_profile_check() {
     let bank = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../spec/schema/examples/bank.olv");
     let (c, o) = oliviadb(&["schema", "check", bank]);
     assert_eq!(c, 0, "{o}");
-    assert!(o.ends_with("ok, 2 aggregates, 2 indexes, 3 profiles\n"), "{o}");
+    // The spec's example leaves its keyed child `Txn` without `unique` or `duplicate`: warned of (issue 247).
+    assert!(o.lines().next().unwrap().ends_with("ok, 2 aggregates, 2 indexes, 3 profiles"), "{o}");
     let bad = d.join("bad.olv");
     std::fs::write(&bad, "schema s version 1\naggregate A {\n  key k string(3)\n}\n").unwrap();
     let (c, o) = oliviadb(&["schema", "check", p(&bad)]);
@@ -240,11 +241,13 @@ profile boss for service "boss" {
         "index line_by_qty: unique async does not check uniqueness",
         "profile loader: insert Doc fields(...) has no effect",
         "profile loader: except Doc.id has no effect",
+        "Doc/Line: a keyed child type with neither `unique` nor `duplicate`",
     ] {
         assert!(o.contains(want), "{want} in\n{o}");
     }
     let (c, o) = oliviadb(&["profile", "check", p(&f)]);
     assert_eq!(c, 0, "{o}");
+    assert!(o.contains("warning: 6:3: Doc/Line: a keyed child type with neither"), "{o}");
     assert!(o.contains("scope loader: txn scope cross on (Doc)\n"), "{o}");
     assert!(o.contains("scope agent: txn scope cross max 3 records\n"), "{o}");
     assert!(o.contains("approve boss: approve proposals of agent\n"), "{o}");
@@ -283,6 +286,67 @@ profile app for service "app" {
     let cfg = std::fs::read_to_string(out.join("com/oliviadb/gen/shop/app/ShopRepositories.java")).unwrap();
     assert!(cfg.contains("AggregateMapping<Shelf, String> shelfMapping()"), "{cfg}");
 
+    // Every root has a repository: nothing is said about one that is left out.
+    assert!(!o.contains("--spring: no repository"), "{o}");
+
     let (c, o) = oliviadb(&["codegen", p(&f), "--lang", "rust", "--profile", "app", "--spring", "--out", p(&d.join("rs"))]);
     assert_eq!(c, 3, "{o}");
+}
+
+/// Issue 253: `--spring` names each root it writes no repository for, with the reason, and still
+/// exits 0 and writes the other files.
+#[test]
+fn codegen_spring_says_which_root_has_no_repository_and_why() {
+    let d = tmp("spring-skip");
+    let f = d.join("shop.olv");
+    std::fs::write(
+        &f,
+        r#"schema shop version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+}
+profile app for service "app" {
+  get Shelf/{id}
+  list Shelf limit 100
+  insert Shelf
+  update Shelf/{id} fields(label)
+}
+"#,
+    )
+    .unwrap();
+    let out = d.join("java");
+    let (c, o) = oliviadb(&["codegen", p(&f), "--lang", "java", "--profile", "app", "--spring", "--out", p(&out)]);
+    assert_eq!(c, 0, "{o}");
+    assert!(o.lines().any(|l| l == "--spring: no repository for Shelf: the profile has no `delete` grant on it"), "{o}");
+    assert!(!out.join("com/oliviadb/gen/shop/app/ShelfRepository.java").exists());
+    assert!(out.join("com/oliviadb/gen/shop/app/Shelf.java").exists());
+    // Without the option nothing is said.
+    let (c, o) = oliviadb(&["codegen", p(&f), "--lang", "java", "--profile", "app", "--out", p(&d.join("plain"))]);
+    assert_eq!(c, 0, "{o}");
+    assert!(!o.contains("--spring"), "{o}");
+}
+
+/// Issue 247: a keyed child type that says `unique` or `duplicate` has no warning; one that says
+/// neither does, for `schema check` and for `profile check`.
+#[test]
+fn a_keyed_child_with_neither_unique_nor_duplicate_is_warned_of_and_one_that_says_is_not() {
+    let d = tmp("twins");
+    let f = d.join("t.olv");
+    let body = |c1: &str, c2: &str| {
+        format!(
+            "schema t version 1\naggregate Party {{\n  key id: string(4)\n  1 name: string(8)\n  child Entry [posted: timestamp desc, seq: int32] {c1} {{ 1 amount: decimal(18,2) }}\n  child Memo [no: int32] {c2} {{ 1 text: string(8) }}\n}}\n"
+        )
+    };
+    std::fs::write(&f, body("", "unique")).unwrap();
+    for cmd in ["schema", "profile"] {
+        let (c, o) = oliviadb(&[cmd, "check", p(&f)]);
+        assert_eq!(c, 0, "{o}");
+        assert!(o.contains("Party/Entry: a keyed child type with neither `unique` nor `duplicate`"), "{cmd}: {o}");
+        assert!(!o.contains("Party/Memo: a keyed child"), "{cmd}: {o}");
+    }
+    std::fs::write(&f, body("unique", "duplicate")).unwrap();
+    let (c, o) = oliviadb(&["schema", "check", p(&f)]);
+    assert_eq!(c, 0, "{o}");
+    assert!(!o.contains("keyed child type with neither"), "{o}");
 }

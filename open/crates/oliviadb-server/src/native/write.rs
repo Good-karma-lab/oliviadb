@@ -443,6 +443,25 @@ impl Native {
         Ok((agg, steps, list))
     }
 
+    /// A node's stored bytes when its record is one the caller's `rows` rule admits, else None.
+    #[allow(clippy::too_many_arguments)]
+    fn shown_to(
+        &self,
+        v: &View,
+        tx: &mut dyn Transaction,
+        agg: &Agg,
+        tenant: &str,
+        k: &[u8],
+        ty: &TypeInfo,
+        stored: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Problem> {
+        let Some(s) = stored else { return Ok(None) };
+        Ok(match self.open_value(tx, agg, tenant, k, &s, true)? {
+            Opened::Fields(f, _) if self.admits(v, ty, &f) => Some(s),
+            _ => None,
+        })
+    }
+
     /// Whether a decision shows a field unmasked: what a caller may learn the value of.
     pub(super) fn field_shown(v: &View, agg: &Agg, ty: &TypeInfo, d: &Decision, f: &str) -> bool {
         !(d.fields.as_ref().is_some_and(|x| !x.iter().any(|n| n == f)) || d.except.iter().any(|e| e == f) || Native::mask_of(v, agg, ty, f).is_some())
@@ -502,7 +521,12 @@ impl Native {
             }
             let then =
                 tx.get_at(&k, since)?.ok_or_else(|| Problem::new(410, "gone", format!("unchanged {path}: version {since} is older than the versions kept")))?;
-            if tx.get(&k)? != then {
+            let now = tx.get(&k)?;
+            // The precondition is about the node as the caller sees it: a record the `rows`
+            // rule hides is as a record that is not there (it did not change, whatever its
+            // stored bytes did), as the answer to `check` for it is 404.
+            let (then, now) = (self.shown_to(v, tx, agg, &tenant, &k, ty, then)?, self.shown_to(v, tx, agg, &tenant, &k, ty, now)?);
+            if now != then {
                 return Err(Problem::new(412, "precondition-failed", format!("{path} changed since version {since}")));
             }
             b.results.push(json!({"op": "unchanged", "path": path}));
@@ -609,6 +633,18 @@ impl Native {
             "insert" => {
                 if old.is_some() {
                     return Err(Problem::new(409, "conflict", format!("{path}: the node exists")));
+                }
+                // `string(n)` is at most n bytes of UTF-8 (docs/schema-language.md), for a key
+                // part as for a field (#255). Only a new node is checked: keys written before
+                // the check stay readable, updatable and deletable.
+                for (part, kv) in ty.key.iter().zip(&steps[n - 1].key) {
+                    if let (oliviadb_schema::ir::Type::String { len, .. }, oliviadb_core::typedkey::KeyValue::Str(s)) = (&part.ty, kv)
+                        && s.len() > *len as usize
+                    {
+                        return Err(inv(format!("{}.{}: {} bytes of UTF-8, at most {len}", ty.name, part.name, s.len()))
+                            .with("field", part.name.clone())
+                            .with("limit", *len as u64));
+                    }
                 }
                 o.fields.clone().unwrap()
             }

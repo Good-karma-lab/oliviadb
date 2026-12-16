@@ -74,6 +74,15 @@ impl P<'_> {
                     loop {
                         let Some(&x) = self.c.get(self.i) else { return Err("2201B:invalid regular expression: brackets [] not balanced".into()) };
                         self.i += 1;
+                        // PostgreSQL manual, 9.7.3.2 "Bracket Expressions": `[:class:]`, `[.coll.]`
+                        // and `[=equiv=]` are special inside brackets, and (9.7.3.1) a backslash
+                        // starts an escape in an ARE bracket expression. Neither is implemented.
+                        if x == '[' && matches!(self.c.get(self.i), Some(':' | '.' | '=')) {
+                            return Err(format!("0A000:regular expression bracket construct [{}...{}] is not supported", self.c[self.i], self.c[self.i]));
+                        }
+                        if x == '\\' {
+                            return Err("0A000:regular expression escape inside a bracket expression is not supported".into());
+                        }
                         if x == ']' && !first {
                             break;
                         }
@@ -92,7 +101,38 @@ impl P<'_> {
                     self.i += 1;
                     match x {
                         'd' => Node::Class(vec![('0', '9')], false),
-                        'w' | 's' | 'D' | 'W' | 'S' | 'b' | 'B' => return Err(format!("0A000:regular expression class \\{x} is not supported")),
+                        // PostgreSQL manual, 9.7.3.1 "Regular Expression Escapes", Table 9.20 to
+                        // 9.24: these are valid escapes (character entry, class shorthand,
+                        // constraint, back reference) that this engine does not implement.
+                        'a'
+                        | 'b'
+                        | 'B'
+                        | 'c'
+                        | 'D'
+                        | 'e'
+                        | 'f'
+                        | 'm'
+                        | 'M'
+                        | 'n'
+                        | 'r'
+                        | 's'
+                        | 'S'
+                        | 't'
+                        | 'u'
+                        | 'U'
+                        | 'v'
+                        | 'w'
+                        | 'W'
+                        | 'x'
+                        | 'y'
+                        | 'Y'
+                        | 'Z'
+                        | 'A'
+                        | '0'..='9' => return Err(format!("0A000:regular expression escape \\{x} is not supported")),
+                        // "A \ followed by an alphanumeric character but not constituting a
+                        // valid escape is an error in AREs" (same section).
+                        x if x.is_alphanumeric() => return Err(format!("2201B:invalid regular expression: invalid escape \\ sequence \\{x}")),
+                        // "\k where k is non-alphanumeric matches that character".
                         x => Node::Char(x),
                     }
                 }
@@ -302,6 +342,22 @@ mod tests {
         assert!(!m("a[^0-9]b", "a1b"));
         assert!(m("^(udb1)$", "udb1"));
         assert!(m("x?y", "y"));
+        assert!(m("a\\.b", "a.b"));
+        assert!(!m("a\\.b", "axb"));
+        assert!(m("\\d+", "x12"));
+    }
+
+    #[test]
+    fn unparsable_syntax_is_refused_not_misread() {
+        // PostgreSQL manual, 9.7.3 (POSIX regular expressions): each of these means
+        // something this engine does not implement; none may be read as a literal.
+        let code = |p: &str| Regex::new(p).err().map(|e| e[..5].to_string());
+        for p in ["(a)\\1", "[[:digit:]]", "[[.a.]]", "[[=a=]]", "\\ya\\y", "a\\tb", "\\x41", "\\Aa", "a\\Z", "[\\d]", "\\w", "\\s", "\\m"] {
+            assert_eq!(code(p).as_deref(), Some("0A000"), "{p}");
+        }
+        // an alphanumeric after a backslash that is no escape: invalid (2201B)
+        assert_eq!(code("\\q").as_deref(), Some("2201B"));
+        assert_eq!(code("\\i").as_deref(), Some("2201B"));
     }
 
     #[test]

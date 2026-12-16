@@ -30,6 +30,7 @@ use crate::text::{Bm25, Embedder, TextMasker, VecIndex, apply_mask, cosine, unit
 use oliviadb_core::clock::Clock;
 use oliviadb_core::otx::{OTx, TxDb};
 pub use oliviadb_core::otx::{TxPolicy, TxReport};
+use oliviadb_core::sync::{MutexExt, RwLockExt};
 use oliviadb_core::vfs::OsVfs;
 use oliviadb_core::{Db, Options};
 use serde_json::{Value, json};
@@ -61,6 +62,24 @@ pub fn team_scope(team: &str) -> String {
 /// A scope more than one principal reads: the tenant's or a team's.
 fn is_shared_scope(scope: &str) -> bool {
     scope == TENANT_SCOPE || scope.starts_with(TEAM_SCOPE_PREFIX)
+}
+
+/// The namespace of the swarm's task claims (`swarm/claims` and everything under it). It is
+/// written only by the swarm operations (`StateStore::transact_claims`), never by a plain
+/// state write, and read only from the team's and the tenant's scope: a private item of the
+/// same name must not shadow the claim.
+pub fn is_claims_ns(ns: &[String]) -> bool {
+    ns.len() >= 2 && ns[0] == "swarm" && ns[1] == "claims"
+}
+
+/// A private item in the claims namespace (written before it was reserved) is not a claim.
+fn hide_private_claims(mut p: Page<Item>) -> Page<Item> {
+    p.items.retain(|i| !(is_claims_ns(&i.namespace) && i.visibility == "private"));
+    p
+}
+
+fn claims_refused(ns: &[String]) -> StateError {
+    StateError::Forbidden(format!("{}: the namespace swarm/claims is written only by swarm_claim, swarm_heartbeat and swarm_release", ns.join("/")))
 }
 
 /// The scopes a caller reads, in the order of precedence: its own, its teams' (sorted,
@@ -430,7 +449,7 @@ impl StateView<'_> {
     }
 
     pub fn search_page(&self, s: &Search, after: Option<&str>) -> Result<Page<Item>> {
-        self.store.search_in(self, s, after)
+        Ok(hide_private_claims(self.store.search_in(self, s, after)?))
     }
 }
 
@@ -655,7 +674,7 @@ impl StateStore {
 
     /// Run `f` on the store's tree (replication: syncing, history, commit taps, limits).
     pub fn with_tree<R>(&self, f: impl FnOnce(&mut Db) -> R) -> R {
-        f(&mut self.db.lock().unwrap())
+        f(&mut self.db.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Read native data (keys under [`NATIVE`] and the registry): `f` gets the tree and
@@ -786,7 +805,7 @@ impl StateStore {
     }
 
     fn rebuild(&self) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut it = db.iter(u64::MAX);
         it.seek(b"s")?;
         let mut all = vec![];
@@ -904,13 +923,13 @@ impl StateStore {
             unit(&mut v);
             Some((terms, v))
         };
-        let mut sp = self.spaces.write().unwrap();
+        let mut sp = self.spaces.write_ok();
         let s = sp.entry((tenant.to_string(), scope.to_string())).or_default();
         if let Some(id) = s.ids.remove(k) {
             Self::remove_index(s, id);
         }
         let Some((terms, v)) = prepared else { return };
-        let mut n = self.next.lock().unwrap();
+        let mut n = self.next.lock_ok();
         *n += 1;
         let id = *n;
         {
@@ -936,7 +955,7 @@ impl StateStore {
     }
 
     fn unindex(&self, tenant: &str, scope: &str, k: &[u8]) {
-        let mut sp = self.spaces.write().unwrap();
+        let mut sp = self.spaces.write_ok();
         if let Some(s) = sp.get_mut(&(tenant.to_string(), scope.to_string()))
             && let Some(id) = s.ids.remove(k)
         {
@@ -993,6 +1012,9 @@ impl StateStore {
         ns.iter().try_for_each(|c| check_part(c, "namespace component"))?;
         check_part(key, "key")?;
         check_part(tenant, "tenant")?;
+        if is_claims_ns(ns) {
+            return Err(claims_refused(ns));
+        }
         // The vector before any lock (an embedder that is a service answers in its time).
         let emb = self.emb_for(&value, opt)?;
         if opt.team.is_some() {
@@ -1098,9 +1120,10 @@ impl StateStore {
     }
 
     fn get_in(&self, tenant: &str, scopes: &[&str], ns: &[String], key: &str) -> Result<Option<Item>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.now();
-        for &scope in scopes {
+        let claims = is_claims_ns(ns);
+        for &scope in scopes.iter().filter(|s| !claims || is_shared_scope(s)) {
             let k = item_key(tenant, scope, ns, key);
             if let Some(v) = db.get(&k, Self::read_ts(&db, scope))? {
                 let ver = Self::version_of(&db, &k)?;
@@ -1131,6 +1154,31 @@ impl StateStore {
         principal: &str,
         teams: &[String],
         policy: TxPolicy,
+        body: impl FnMut(&mut StateTx) -> Result<R>,
+    ) -> Result<(R, TxReport)> {
+        self.transact_inner(tenant, principal, teams, policy, false, body)
+    }
+
+    /// [`StateStore::transact_as`] for the swarm operations: the only transaction that may
+    /// write the namespace `swarm/claims` ([`is_claims_ns`]).
+    pub fn transact_claims<R>(
+        &self,
+        tenant: &str,
+        principal: &str,
+        teams: &[String],
+        policy: TxPolicy,
+        body: impl FnMut(&mut StateTx) -> Result<R>,
+    ) -> Result<(R, TxReport)> {
+        self.transact_inner(tenant, principal, teams, policy, true, body)
+    }
+
+    fn transact_inner<R>(
+        &self,
+        tenant: &str,
+        principal: &str,
+        teams: &[String],
+        policy: TxPolicy,
+        claims_ok: bool,
         mut body: impl FnMut(&mut StateTx) -> Result<R>,
     ) -> Result<(R, TxReport)> {
         self.admit()?;
@@ -1139,7 +1187,7 @@ impl StateStore {
         let mut failed: Option<StateError> = None;
         let mut effects: Vec<(String, Vec<u8>, Option<Rec>)> = vec![];
         let r = self.db.transact(policy, |otx| {
-            let mut st = StateTx { store: self, tx: otx, tenant, principal, teams, now: self.now(), effects: vec![], seen: Default::default() };
+            let mut st = StateTx { store: self, tx: otx, tenant, principal, teams, now: self.now(), effects: vec![], claims_ok, seen: Default::default() };
             match body(&mut st) {
                 Ok(r) => {
                     effects = std::mem::take(&mut st.effects);
@@ -1179,6 +1227,9 @@ impl StateStore {
 
     fn delete_in(&self, tenant: &str, principal: &str, scopes: &[&str], ns: &[String], key: &str) -> Result<bool> {
         self.admit()?;
+        if is_claims_ns(ns) {
+            return Err(claims_refused(ns));
+        }
         let ks: Vec<Vec<u8>> = scopes.iter().map(|sc| item_key(tenant, sc, ns, key)).collect();
         let mut db = self.db.lock_for_write(&ks.iter().map(Vec::as_slice).collect::<Vec<_>>(), WRITE_LOCK_WAIT)?;
         for &scope in scopes {
@@ -1215,6 +1266,11 @@ impl StateStore {
     /// deletes it (this call does) or the store is compacted.
     pub fn delete_prefix_counted(&self, tenant: &str, principal: &str, prefix: &[String], tenant_too: bool) -> Result<(usize, usize)> {
         self.admit()?;
+        // A prefix that reaches the claims is not deleted in the tenant's scope (the caller's own
+        // scope may be cleaned: nothing of the claims is stored there any more).
+        if tenant_too && (is_claims_ns(prefix) || (prefix.len() < 2 && prefix.iter().zip(["swarm", "claims"]).all(|(a, b)| a == b))) {
+            return Err(claims_refused(prefix));
+        }
         let now = self.now();
         let mut expired = 0;
         let mut n = 0;
@@ -1223,7 +1279,7 @@ impl StateStore {
             let mut p = scope_prefix(tenant, scope);
             p.extend(ns_bytes(prefix));
             let found: Vec<(Vec<u8>, bool)> = {
-                let db = self.db.lock().unwrap();
+                let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 let mut it = db.iter(u64::MAX);
                 it.seek(&p)?;
                 let mut v = vec![];
@@ -1283,7 +1339,7 @@ impl StateStore {
         p.extend_from_slice(tenant.as_bytes());
         p.push(SEP);
         let all: Vec<(Vec<u8>, Vec<u8>)> = {
-            let db = self.db.lock().unwrap();
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let mut it = db.iter(u64::MAX);
             it.seek(&p)?;
             let mut v = vec![];
@@ -1379,7 +1435,7 @@ impl StateStore {
     /// A tenant-visible item as this node holds it, newer than what replication lets
     /// readers see included (replication checks: is it here at all?).
     pub fn get_held(&self, tenant: &str, ns: &[String], key: &str) -> Result<Option<Item>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let k = item_key(tenant, TENANT_SCOPE, ns, key);
         match db.get(&k, u64::MAX)? {
             Some(v) => {
@@ -1442,14 +1498,15 @@ impl StateStore {
     }
 
     fn list_n(&self, tenant: &str, scopes: &[&str], ns: &[String], after: Option<&str>, limit: usize, reverse: bool) -> Result<Vec<Item>> {
-        let db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.now();
         let mut merged: BTreeMap<String, Item> = BTreeMap::new();
         // Each scope gives its first `limit` live items after `after` (forward: read from just
         // after it, stopping at `limit`), or its last `limit` before it (reverse: read from the
         // namespace's start, keeping only the last `limit`): the page of the two merged is
         // among them, and no more than `limit` items per scope are held at a time.
-        for &scope in scopes {
+        let claims = is_claims_ns(ns);
+        for &scope in scopes.iter().filter(|s| !claims || is_shared_scope(s)) {
             let mut p = scope_prefix(tenant, scope);
             p.extend(ns_bytes(ns));
             p.push(KEY_MARK);
@@ -1561,7 +1618,7 @@ impl StateStore {
         // component holds, and items follow with byte 1), so each scope gives its first
         // `want` namespaces after the cursor in order and the page is among them.
         let want = offset + limit + 1;
-        let db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = std::collections::BTreeSet::new();
         for scope in &read_scopes(principal, teams, false) {
             let sp = scope_prefix(tenant, scope);
@@ -1626,7 +1683,7 @@ impl StateStore {
     /// score then stored key, the cursor holding the last score and key: an item whose
     /// score changes between pages (the index changed) may move across the cursor.
     pub fn search_page(&self, tenant: &str, principal: &str, s: &Search, after: Option<&str>) -> Result<Page<Item>> {
-        self.search_in(&StateView { store: self, tenant, principal, teams: &[], private_only: false, projection: None }, s, after)
+        Ok(hide_private_claims(self.search_in(&StateView { store: self, tenant, principal, teams: &[], private_only: false, projection: None }, s, after)?))
     }
 
     /// The raw index is not safe for a masked caller: even a score or order can reveal
@@ -1643,7 +1700,7 @@ impl StateStore {
         for scope in &view.scopes() {
             let records = {
                 let mut records = vec![];
-                let db = self.db.lock().unwrap();
+                let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 let mut p = scope_prefix(view.tenant, scope);
                 p.extend_from_slice(prefix);
                 let mut it = db.iter(Self::read_ts(&db, scope));
@@ -1771,7 +1828,7 @@ impl StateStore {
                 _ => None,
             };
             {
-                let sp = self.spaces.read().unwrap();
+                let sp = self.spaces.read_ok();
                 for scope in &view.scopes() {
                     let Some(space) = sp.get(&(tenant.to_string(), scope.to_string())) else { continue };
                     let spre = scope_prefix(tenant, scope);
@@ -1829,7 +1886,7 @@ impl StateStore {
                 let sc = f32::from_bits(*bits);
                 cands.retain(|(ck, cs)| cs.total_cmp(&sc).is_lt() || (cs.total_cmp(&sc).is_eq() && ck > k));
             }
-            let db = self.db.lock().unwrap();
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             for (k, sc) in cands {
                 if out.len() >= want {
                     break;
@@ -1846,7 +1903,7 @@ impl StateStore {
             }
         } else {
             // In key order per scope, reading only as far as the page needs.
-            let db = self.db.lock().unwrap();
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             'scopes: for (si, scope) in view.scopes().iter().enumerate() {
                 let si = si as u32;
                 let mut p = scope_prefix(tenant, scope);
@@ -1897,6 +1954,8 @@ pub struct StateTx<'s, 'a, 'b> {
     teams: &'s [String],
     now: u64,
     effects: Vec<(String, Vec<u8>, Option<Rec>)>,
+    /// The transaction of the swarm operations: the only one that writes `swarm/claims`.
+    claims_ok: bool,
     /// What [`StateTx::get`] read of a key in this attempt (its live record, its version), so
     /// that a [`StateTx::put`] of the same key (the read-modify-write of an update) does not
     /// read and open it again. An entry goes when the attempt writes or deletes its key.
@@ -1917,7 +1976,10 @@ impl StateTx<'_, '_, '_> {
 
     /// An item (the principal's own first, then its teams', else the tenant's).
     pub fn get(&mut self, ns: &[String], key: &str) -> Result<Option<Item>> {
-        let scopes = read_scopes(self.principal, self.teams, false);
+        let mut scopes = read_scopes(self.principal, self.teams, false);
+        if is_claims_ns(ns) {
+            scopes.retain(|s| is_shared_scope(s));
+        }
         self.get_scopes(&scopes, ns, key)
     }
 
@@ -1958,6 +2020,9 @@ impl StateTx<'_, '_, '_> {
     pub fn put(&mut self, ns: &[String], key: &str, value: Value, opt: &Put) -> Result<u64> {
         ns.iter().try_for_each(|c| check_part(c, "namespace component"))?;
         check_part(key, "key")?;
+        if is_claims_ns(ns) && !self.claims_ok {
+            return Err(claims_refused(ns));
+        }
         let scope = match (&opt.team, opt.tenant_visible) {
             (Some(_), true) => return Err(StateError::Invalid("an item is visible to the tenant or to a team, not both".into())),
             (Some(t), false) => self.member_scope(t)?,
@@ -1999,6 +2064,9 @@ impl StateTx<'_, '_, '_> {
 
     /// Delete an item (own first, else the tenant's); whether there was one.
     pub fn delete(&mut self, ns: &[String], key: &str) -> Result<bool> {
+        if is_claims_ns(ns) && !self.claims_ok {
+            return Err(claims_refused(ns));
+        }
         for scope in &read_scopes(self.principal, self.teams, false) {
             let k = item_key(self.tenant, scope, ns, key);
             if let Some(raw) = self.tx.get(&k)? {
@@ -2054,6 +2122,11 @@ pub fn apply_update_with(doc: Option<Value>, ops: &[Value], create_parents: bool
     let mut d = doc.unwrap_or_else(|| json!({}));
     for op in ops {
         let path = op["path"].as_str().unwrap_or("");
+        // RFC 6901 section 3: a non-empty JSON pointer starts with `/`. Without it the path
+        // used to parse to no parts and a `set` replaced the whole document (#273).
+        if matches!(op["op"].as_str(), Some("inc" | "set" | "remove")) && !path.is_empty() && !path.starts_with('/') {
+            return Err(format!("{path:?}: a path is a JSON pointer and starts with `/` (for example \"/{path}\")"));
+        }
         let parts: Vec<String> = path.split('/').skip(1).map(|p| p.replace("~1", "/").replace("~0", "~")).collect();
         match op["op"].as_str() {
             Some("inc") => {

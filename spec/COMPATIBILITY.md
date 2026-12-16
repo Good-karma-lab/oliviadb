@@ -7,9 +7,10 @@ commit (`spec.pin` in the core; the core's check fails when the copy differs fro
 
 | spec | core (server, C ABI) | network API | C ABI | oliviadb-java | oliviadb-python | oliviadb-js | oliviadb-rust |
 |---|---|---|---|---|---|---|---|
-| 0.5.2 (this commit) | 0.5.2 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.5.2 | 0.5.2 | 0.5.2 | 0.5.2 |
-| 0.5.1 | 0.5.1 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.5.1 | 0.5.1 | 0.5.1 | 0.5.1 |
-| 0.5.0 | 0.5.0 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.5.0 | 0.5.0 | 0.5.0 | 0.5.0 |
+| 0.5.4 (this commit) | 0.5.4 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.4 | 0.5.4 | 0.5.4 | 0.5.4 |
+| 0.5.2 | 0.5.2 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.2 | 0.5.2 | 0.5.2 | 0.5.2 |
+| 0.5.1 | 0.5.1 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.1 | 0.5.1 | 0.5.1 | 0.5.1 |
+| 0.5.0 | 0.5.0 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.0 | 0.5.0 | 0.5.0 | 0.5.0 |
 | 0.4.0 | 0.4.0 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.4.0 | 0.4.0 | 0.4.0 | 0.4.0 |
 | 0.3.0 | 0.3.0 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.3.0 | 0.3.0 | 0.3.0 | 0.3.0 |
 | 0.2.3 | 0.2.3 | v1 (`oliviadb-api.openapi.json`) | 16 | 0.2.3 | 0.2.3 | 0.2.3 | 0.2.3 |
@@ -39,6 +40,14 @@ Rules:
 * `oliviadb-java` 0.1.2 can send the key parts of an insert of a node whose key has several
   parts out of their declared order (`path-keys.md`, "Composite keys"), and the server refuses
   the insert with 422; typed Java code whose types have such keys needs 0.1.3 or later.
+* C ABI 18 adds `oliviadb_call_group_sync` for client mode only: a group of ISRTs, one REPL or
+  one DLET closed by a commit point in the same request, which needs the native protocol
+  capability `dli_call_group=2` (`dli-programs.md` 3.7). C ABI 19 adds `oliviadb_call_reads` for
+  client mode only: independent GU, GN or GNP calls through distinct database PCBs in one
+  request, which needs the capability `dli_call_reads=1` (`dli-programs.md` 2.4 and 3.8). Both
+  keep every older entry point's behaviour, and a call to either of them on a server that did
+  not offer its capability is refused before anything is sent. Cores 0.5.0, 0.5.1, 0.5.2 and 0.5.4
+  return 19 from `oliviadb_abi_version` (the `spec` rows of 0.5.0 and 0.5.1 said 16 until 0.5.4).
 * C ABI 17 adds `oliviadb_call_group` for client mode only, and the optional native
   protocol capability `dli_call_group` (DL/I programs §3.7). All older calls keep their
   synchronous status and behavior.

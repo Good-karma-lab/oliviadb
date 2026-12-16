@@ -27,10 +27,14 @@ step "citation lint"
 python3 tools/dli-citations.py --stale
 step "spec pin"
 sh tools/check-spec-pin.sh
+step "macOS signing script"
+sh tools/macos/test-sign-notarize.sh
 step "image entrypoint"
 python3 tools/docker-entrypoint-test.py
 step "release smoke scripts"
 bash tools/release-smoke/selftest.sh
+step "release sbom"
+python3 tools/release-sbom.py --check
 step "open dependencies"
 sh tools/check-open-deps.sh
 if [ "${1:-}" = "--docker" ]; then

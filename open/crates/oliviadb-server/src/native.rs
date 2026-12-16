@@ -240,6 +240,34 @@ fn register(tx: &mut dyn Transaction, l: &Layout, source: &oliviadb_core::layout
     Ok(n)
 }
 
+/// The schema an offline step (`oliviadb schema apply`, `oliviadb migrate`) deployed in this
+/// tree, against the configured one: the server must not start on an older schema file than the
+/// one the store was moved to, nor on one that breaks what the step deployed (#291;
+/// docs/migrations.md). `None` when no offline step wrote one.
+fn check_offline_deployed(offline: Option<&[u8]>, configured: &Schema) -> Result<(), String> {
+    let Some(b) = offline else { return Ok(()) };
+    let text = std::str::from_utf8(b).map_err(|_| "the schema deployed by an offline step is not UTF-8".to_string())?;
+    let old = oliviadb_schema::canon::parse_json(text).map_err(|e| format!("the schema deployed by an offline step: {e}"))?;
+    let hint =
+        "a schema step of `oliviadb migrate` or `oliviadb schema apply` moved the store to it; start the server with that schema file (docs/migrations.md)";
+    if old.name == configured.name && configured.version < old.version {
+        return Err(format!("schema {} version {} is older than the deployed version {}: {hint}", configured.name, configured.version, old.version));
+    }
+    let p = oliviadb_schema::plan::plan(&old, configured);
+    let refused: Vec<String> = p.changes.iter().filter(|c| c.breaking && c.what != "schema").map(|c| format!("{}: {}", c.what, c.change)).collect();
+    if !refused.is_empty() {
+        return Err(format!(
+            "schema {} version {} cannot replace the deployed schema {} version {}: {hint}\n{}",
+            configured.name,
+            configured.version,
+            old.name,
+            old.version,
+            refused.join("\n")
+        ));
+    }
+    Ok(())
+}
+
 /// The schema this server deploys over what its data was written with (`spec/schema.md` 4.5,
 /// "Schema evolution checks"): node types already deployed keep the codes their keys were
 /// written with, a new type takes a free code between its siblings', and a change the stored
@@ -301,6 +329,14 @@ pub(crate) fn sv(j: &Json) -> Value {
 }
 
 /// A version or other integer above 2^53 - 1 as a string (`docs/network-api.md`).
+/// Whether the wall-clock time a version stands for (`milliseconds since 1970 << 16`, the
+/// counter in the low 16 bits) has been reached on this node: a read as of such a version is
+/// answerable, by the newest state when nothing was committed since.
+pub(crate) fn version_is_past(v: u64) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    (v >> 16) <= now
+}
+
 pub(crate) fn big(v: u64) -> Value {
     if v < (1 << 53) { json!(v) } else { json!(v.to_string()) }
 }
@@ -520,12 +556,14 @@ impl Native {
             Some(store) => store.read(&mut |src, _| f(src)),
             None => mem.state.native_read(|db, _| f(&mut Snap { db, txn: Txn::new(u64::MAX) })),
         };
-        let mut recorded = None;
+        let (mut recorded, mut offline) = (None, None);
         metadata(&mut |src| {
             recorded = src.get(&rk(b"deployed", b""))?;
+            offline = src.get(&oliviadb_dli::registry::deployed_schema_key())?;
             Ok(())
         })
         .map_err(|e| format!("deployed schema: {}", e.detail))?;
+        check_offline_deployed(offline.as_deref(), schema)?;
         let schema = &deployed_schema(recorded.as_deref(), schema)?;
         let deployed = oliviadb_schema::canon::canonical(schema).into_bytes();
         let deployed_recorded = std::sync::atomic::AtomicBool::new(recorded.as_deref() == Some(&deployed[..]));
@@ -729,6 +767,9 @@ impl Native {
         }
         self.mem.state.native_read(|db, visible| {
             let ts = match as_of {
+                // A moment that has passed with no commit since is answered with the newest state
+                // (that is the state at that moment); only a moment still to come is not visible.
+                Some(a) if a > visible && version_is_past(a) => visible,
                 Some(a) if a > visible => {
                     return Err(Problem::new(412, "not-yet-visible", format!("as_of {a} is newer than the newest version this node serves ({visible})")));
                 }
@@ -1832,16 +1873,17 @@ impl Native {
         let ns = agg.ns(&tenant).len();
         let ps: Vec<PStep> = steps.iter().map(|s| PStep { ty: s.ty, key: Some(s.key.clone()), ord: None }).collect();
         let mut types: Vec<usize> = agg.types[ty].children.clone();
-        types.sort_by(|a, b| agg.types[*a].name.cmp(&agg.types[*b].name));
-        let mut kids = Vec::new();
-        let mut any = false;
+        // The listings are read in key order (the order of the child types' codes, which is the
+        // native protocol's order of nodes), so that a tree cut at the limit keeps the same nodes
+        // as the native tree read; the answer's members stay in the order of the names.
+        types.sort_by_key(|c| agg.core.types[*c].code);
+        let mut lists: Vec<(String, Vec<u8>)> = Vec::new();
         for c in types {
             let cd = v.guard.check(&agg.guard_path(&ps, Some(c)), &Access::List { limit: None });
             if !cd.allowed {
                 continue;
             }
-            kids.push(if any { b',' } else { b'{' });
-            any = true;
+            let mut kids = Vec::new();
             write_str(&mut kids, &agg.types[c].name);
             kids.extend_from_slice(b":[");
             let base = agg.level_prefix(&tenant, steps, c, &[])?;
@@ -1880,6 +1922,14 @@ impl Native {
                 }
             }
             kids.push(b']');
+            lists.push((agg.types[c].name.clone(), kids));
+        }
+        lists.sort_by(|a, b| a.0.cmp(&b.0));
+        let any = !lists.is_empty();
+        let mut kids = Vec::new();
+        for (i, (_, l)) in lists.iter().enumerate() {
+            kids.push(if i == 0 { b'{' } else { b',' });
+            kids.extend_from_slice(l);
         }
         if any {
             kids.push(b'}');
@@ -2091,6 +2141,14 @@ impl Native {
         body.push(op);
         body.extend_from_slice(&id[..16]);
         crate::wire::put_lp(&mut body, parent.as_bytes());
+        // An erased record has no node to carry its identity (no descriptor, no component), so
+        // it follows the parent: the node's path, its type and its key as JSON text, as the
+        // HTTP record's `path`, `type` and `node_key` (spec native-protocol.md 6.2).
+        if body[0] & 4 != 0 {
+            crate::wire::put_lp(&mut body, agg.path_text(&steps).as_bytes());
+            crate::wire::put_lp(&mut body, ty.name.as_bytes());
+            crate::wire::put_lp(&mut body, agg.key_obj(steps.last().unwrap()).to_string().as_bytes());
+        }
         for (shown, stored, at) in [(before.is_some(), &b, version - 1), (after.is_some(), &a, version)] {
             if let (true, Some(s)) = (shown, stored) {
                 let mut src = Snap { db, txn: Txn::new(at) };

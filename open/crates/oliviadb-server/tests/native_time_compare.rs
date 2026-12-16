@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `where` and `check` compare `timestamp` and `date` fields as instants and days (RFC 3339
+//! 5.6 date-time, with any fraction and offset), not as text, and refuse a value that is not
+//! one with 422 (Refs OliviaDB/oliviadb#305). The expected rows follow from the instants
+//! written here.
+
+mod common;
+
+use common::T;
+use serde_json::{Value, json};
+
+const SCHEMA: &str = r#"schema t version 1
+aggregate Acct {
+  key id: string(4)
+  1 name: string(10)
+  child Posting [seq: int64] unique {
+    1 posted: timestamp
+    2 day: date
+  }
+}
+profile app for service "svc" {
+  consistency strong, as_of allowed
+  get Acct/{id}
+  get Acct/{id}/Posting/{seq}
+  insert Acct
+  insert Acct/{id}/Posting
+  update Acct/{id}/Posting/{seq} fields(day)
+  list Acct/{id}/Posting limit 200
+}
+"#;
+
+fn setup(name: &str) -> T {
+    let t = T::with_schema(name, SCHEMA);
+    t.ok("POST", "/v1/aggregates/Acct/A1", json!({"fields": {"name": "x"}}));
+    // seq 1..=3 before 15:03:06Z (two with a fraction), seq 4..=5 after it.
+    for (seq, at) in [
+        (1, "2026-12-15T15:03:05.311754Z"),
+        (2, "2026-12-15T15:03:05.900000Z"),
+        (3, "2026-12-15T15:03:05Z"),
+        (4, "2026-12-15T15:03:06.220000Z"),
+        (5, "2026-12-15T15:03:07Z"),
+    ] {
+        t.ok("POST", &format!("/v1/aggregates/Acct/A1/Posting/{seq}"), json!({"fields": {"posted": at, "day": "2026-12-15"}}));
+    }
+    t
+}
+
+fn seqs(v: &Value) -> Vec<i64> {
+    v["nodes"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap().rsplit('/').next().unwrap().parse().unwrap()).collect()
+}
+
+fn list(t: &T, w: Value) -> Result<Vec<i64>, oliviadb_server::Problem> {
+    t.run("GET", &format!("/v1/aggregates/Acct/A1/Posting?where={w}"), Value::Null).map(|v| seqs(&v))
+}
+
+#[test]
+fn where_compares_timestamps_as_instants() {
+    let t = setup("tc-where");
+    // As text "...05Z" sorts after "...05.311754Z" and "...06.22Z" sorts before "...06Z"'s upper bound.
+    assert_eq!(list(&t, json!({"posted": {"ge": "2026-12-15T15:03:05Z", "lt": "2026-12-15T15:03:06Z"}})).unwrap(), vec![1, 2, 3]);
+    // The same instant with an offset.
+    assert_eq!(list(&t, json!({"posted": {"lt": "2026-12-15T16:03:06+01:00"}})).unwrap(), vec![1, 2, 3]);
+    assert_eq!(list(&t, json!({"posted": {"gt": "2026-12-15T15:03:05.5Z", "le": "2026-12-15T16:03:07+01:00"}})).unwrap(), vec![2, 4, 5]);
+    assert_eq!(list(&t, json!({"posted": "2026-12-15T15:03:05.000Z"})).unwrap(), vec![3]);
+}
+
+#[test]
+fn where_refuses_a_value_that_is_not_a_time_or_a_date() {
+    let t = setup("tc-where-bad");
+    for w in [json!({"posted": {"lt": "banana"}}), json!({"day": {"ge": "banana"}}), json!({"day": "2026-13-40"})] {
+        let e = list(&t, w.clone()).unwrap_err();
+        assert_eq!(e.status, 422, "{w}: {}", e.detail);
+    }
+    assert_eq!(list(&t, json!({"day": {"ge": "2026-12-15"}})).unwrap().len(), 5);
+}
+
+#[test]
+fn check_compares_timestamps_as_instants_and_refuses_a_bad_value_with_422() {
+    let t = setup("tc-check");
+    let check = |field: &str, cond: Value| t.txn(json!([{"op": "check", "path": "Acct/A1/Posting/1", "where": {field: cond}}]));
+    // 15:03:05.311754Z is not ge 15:03:06Z, and is ge 15:03:05Z (as text it would be the other way).
+    assert!(check("posted", json!({"ge": "2026-12-15T15:03:05Z"})).is_ok());
+    assert_eq!(check("posted", json!({"ge": "2026-12-15T15:03:06Z"})).unwrap_err().status, 412);
+    assert!(check("posted", json!({"lt": "2026-12-15T16:03:06+01:00"})).is_ok());
+    assert_eq!(check("day", json!({"ge": "banana"})).unwrap_err().status, 422);
+    assert_eq!(check("posted", json!({"ge": "banana"})).unwrap_err().status, 422);
+}
+
+/// Refs OliviaDB/oliviadb#312: a moment that has passed with no commit since is answered with
+/// the newest state; only a moment still to come is 412 `not-yet-visible`. A version is
+/// `milliseconds since 1970 << 16` with a counter below (docs/network-api.md).
+#[test]
+fn as_of_a_time_after_the_last_commit_answers_the_newest_state() {
+    let t = setup("tc-asof");
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let latest = t.ok("GET", "/v1/aggregates/Acct/A1", Value::Null)["version"].clone();
+    // The last commit is a few milliseconds old and nothing was written since: the state at "now".
+    let at_now = (now_ms << 16) | 0xFFFF;
+    let r = t.ok("GET", &format!("/v1/aggregates/Acct/A1/Posting/5?as_of={at_now}"), Value::Null);
+    assert_eq!(r["fields"]["day"], "2026-12-15", "{r}");
+    let r = t.ok("GET", &format!("/v1/aggregates/Acct/A1?as_of={at_now}"), Value::Null);
+    assert_eq!(r["version"], latest, "{r}");
+    // A time an hour ahead has not happened: not visible yet.
+    let ahead = ((now_ms + 3_600_000) << 16) | 0xFFFF;
+    let e = t.run("GET", &format!("/v1/aggregates/Acct/A1?as_of={ahead}"), Value::Null).unwrap_err();
+    assert_eq!((e.status, e.kind), (412, "not-yet-visible"), "{}", e.detail);
+}

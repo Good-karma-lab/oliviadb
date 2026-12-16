@@ -27,6 +27,12 @@ def run(db: Db, id: str) -> None:
     db.update(Person.key(id), Person.Patch(phone=None, tier=None))
     p = db.get(Person.key(id))
     assert (p.phone, p.tier, p.name) == (None, None, "Ann"), p
+    # Issue 256: a put of a node that exists writes the whole node: None clears an optional field.
+    db.update(Person.key(id), Person.Patch(phone="777", note="keep?", age=9))
+    w = db.put(Person.all(), Person.New(id=id, name="Ann2", phone=None, note="n"))
+    assert w.op == "update", w
+    p = db.get(Person.key(id))
+    assert (p.name, p.phone, p.note, p.age, p.tier) == ("Ann2", None, "n", None, None), p
 
 
 def main() -> None:

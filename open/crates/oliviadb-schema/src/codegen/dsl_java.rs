@@ -697,7 +697,7 @@ impl W<'_> {
                 q(&n.tpath)
             ));
             b.push_str(&format!(
-                "\n    /** Every {{@code {name}}} node's path ({{@code *}} for its key): what a watch names. */\n    public static {name}Path any() {{\n        return new {name}Path(Path.root({}).level(\"*\"));\n    }}\n",
+                "\n    /** Every {{@code {name}}} node ({{@code *}} for its key): a pattern, which only a watch takes (not a {{@code get}}, an {{@code update}} or a {{@code delete}}). */\n    public static {name}Pattern any() {{\n        return new {name}Pattern(Path.root({}).level(\"*\"));\n    }}\n",
                 q(&n.tpath)
             ));
             if let Some(s) = self.m.searches.iter().find(|s| s.root == i) {
@@ -778,10 +778,14 @@ impl W<'_> {
             nc.push(format!("{} {}", self.decl_ty(&n, k, t, false), id(k)));
         }
         for f in &n.new_fields {
-            nc.push(format!("{}{} {}", self.annotations(f, &wty(self, f)), wty(self, f), id(&f.name)));
+            nc.push(format!("{}{} {}", self.annotations(f, &wty(self, f)), Self::nullness(wty(self, f), f.optional), id(&f.name)));
         }
         if self.bound_key(&n).is_some() {
-            let fields = n.new_fields.iter().map(|f| format!("{}{} {}", self.annotations(f, &wty(self, f)), wty(self, f), id(&f.name))).collect::<Vec<_>>();
+            let fields = n
+                .new_fields
+                .iter()
+                .map(|f| format!("{}{} {}", self.annotations(f, &wty(self, f)), Self::nullness(wty(self, f), f.optional), id(&f.name)))
+                .collect::<Vec<_>>();
             b.push_str(&format!(
                 "\n    /** The fields of a new node whose key is bound by the transaction. */\n    public record NewFields({}) {{}}\n",
                 fields.join(", ")
@@ -796,8 +800,9 @@ impl W<'_> {
         self.paths(i);
     }
 
-    /// Named writes over the same New value representation. Keys and a chosen variant
-    /// case have no implicit value; ordinary fields use schema.md 4.5 type defaults.
+    /// Named writes over the same New value representation. Keys, a chosen variant case and
+    /// every required field have no implicit value: `build()` refuses what was not set. An
+    /// optional field not set is absent.
     fn new_builder(&self, n: &DNode, suffix: &str, b: &mut String) {
         let keys = n.key.iter().map(|(name, ty)| (id(name), self.decl_ty(n, name, ty, false))).collect::<Vec<_>>();
         let key_names = keys.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
@@ -814,10 +819,20 @@ impl W<'_> {
             let name = id(&field.name);
             let variant = n.new_variants.iter().any(|v| v.field == field.name);
             let ty = if variant { format!("{}{suffix}", self.enum_name(n, &field.name)) } else { self.decl_ty(n, &field.name, &field.ty, field.optional) };
-            // An optional field not set is absent (null), not its type's default.
-            let initial = if variant || field.optional { String::new() } else { format!(" = {}", self.scalar_default(n, field)) };
-            b.push_str(&format!("        private {ty} {name}{initial};\n"));
+            // No field has an initial value: an optional field not set is absent (null), and a
+            // required one is tracked in `unset` until its setter runs, so `build()` refuses it. A
+            // default (the first enum member, an empty Ref, "", 0) would post a wrong value
+            // silently (OliviaDB/oliviadb#248).
+            b.push_str(&format!("        private {} {name};\n", Self::nullness(ty.clone(), field.optional)));
             fields.push((name, ty, variant, field.name.as_str()));
+        }
+        let required: Vec<&str> =
+            n.new_fields.iter().filter(|f| !f.optional && !n.new_variants.iter().any(|v| v.field == f.name)).map(|f| f.name.as_str()).collect();
+        if !required.is_empty() {
+            b.push_str(&format!(
+                "        /** The required fields not set yet, by name. */\n        private final java.util.Set<String> unset = new java.util.LinkedHashSet<>(java.util.List.of({}));\n",
+                required.iter().map(|r| q(r)).collect::<Vec<_>>().join(", ")
+            ));
         }
         b.push_str(&format!("\n        private NewBuilder({signature}) {{\n"));
         for (name, ty) in &keys {
@@ -836,8 +851,10 @@ impl W<'_> {
             } else {
                 format!("Objects.requireNonNull(value, {})", q(wire))
             };
+            let nullable_ty = Self::nullness(ty.clone(), optional);
+            let mark = if required.contains(wire) { format!("            unset.remove({});\n", q(wire)) } else { String::new() };
             b.push_str(&format!(
-                "\n        public NewBuilder {name}({ty} value) {{\n            this.{name} = {value};\n            return this;\n        }}\n"
+                "\n        public NewBuilder {name}({nullable_ty} value) {{\n            this.{name} = {value};\n{mark}            return this;\n        }}\n"
             ));
         }
         b.push_str("\n        /** Build the immutable insert value. Choose each variant explicitly. */\n        public New build() {\n");
@@ -847,28 +864,14 @@ impl W<'_> {
                 b.push_str(&format!("            if (this.{name} == null) {{\n                throw new IllegalStateException({message});\n            }}\n"));
             }
         }
+        if !required.is_empty() {
+            b.push_str(
+                "            if (!unset.isEmpty()) {\n                throw new IllegalStateException(\"missing required field\" + (unset.size() == 1 ? \" \" : \"s \") + String.join(\", \", unset));\n            }\n",
+            );
+        }
         let values =
             key_names.into_iter().chain(fields.iter().map(|(name, _, _, _)| name.as_str())).map(|name| format!("this.{name}")).collect::<Vec<_>>().join(", ");
         b.push_str(&format!("            return new New({values});\n        }}\n    }}\n"));
-    }
-
-    fn scalar_default(&self, n: &DNode, f: &DField) -> String {
-        match &f.ty {
-            Type::String { .. } | Type::Text => q(""),
-            Type::Bytes(n) => format!("new byte[{n}]"),
-            Type::Int { bits, signed } => match int_kind(*bits, *signed) {
-                32 => "0".into(),
-                64 => "0L".into(),
-                _ => "BigInteger.ZERO".into(),
-            },
-            Type::Decimal { scale, .. } => format!("BigDecimal.ZERO.setScale({scale})"),
-            Type::Date => "LocalDate.ofEpochDay(0)".into(),
-            Type::Timestamp => "Instant.EPOCH".into(),
-            Type::Bool => "false".into(),
-            Type::Float64 => "0.0".into(),
-            Type::Enum(members) => format!("{}.{}", self.enum_name(n, &f.name), member(&members[0].name)),
-            Type::Ref { .. } => "new Ref<>(\"\")".into(),
-        }
     }
 
     fn can_check(n: &DNode) -> bool {
@@ -1035,10 +1038,40 @@ impl W<'_> {
         if watch.is_some() {
             cifs.push(format!("CanWatch<{name}Change>"));
         }
+        // Patterns: a path with `*` for the key of any level; only a watch takes one (it is no
+        // NodePath or CollPath, so a get, update, delete or listing of it does not compile).
+        let wif = if watch.is_some() { format!(" implements CanWatch<{name}Change>") } else { String::new() };
+        let wmeth = watch.as_ref().map(|(_, m)| m.as_str()).unwrap_or("");
+        let mut pb = format!(
+            "/** The {{@code {t}}} nodes whose key at this level is any ({{@code *}}): a watch's path, nothing else takes it. */\npublic record {name}Pattern(Path path){wif} {{\n    public {name}Pattern {{\n        path.requireType({tq}, true);\n    }}\n{wmeth}",
+            t = n.tpath,
+            tq = q(&n.tpath)
+        );
+        for c in n.children.clone() {
+            let cn = self.m.nodes[c].clone();
+            let ty = cn.tpath.rsplit('/').next().unwrap().to_string();
+            pb.push_str(&format!(
+                "\n    public {}PatternColl {}() {{\n        return new {}PatternColl(path.child({}));\n    }}\n",
+                cn.name,
+                id(&self.m.plural_of(&cn)),
+                cn.name,
+                q(&ty)
+            ));
+        }
+        pb.push_str("}\n");
+        self.file(&format!("{name}Pattern"), pb);
+        self.file(
+            &format!("{name}PatternColl"),
+            format!(
+                "/** The {{@code {t}}} nodes under any parent at the levels above that are {{@code *}}: a watch's path. */\npublic record {name}PatternColl(Path path){wif} {{\n    public {name}PatternColl {{\n        path.requireType({tq}, false);\n    }}\n\n    /** Any node of the type ({{@code *}} for its key). */\n    public {name}Pattern any() {{\n        return new {name}Pattern(path.level(\"*\"));\n    }}\n{wmeth}}}\n",
+                t = n.tpath,
+                tq = q(&n.tpath)
+            ),
+        );
         self.file(
             &format!("{name}Coll"),
             format!(
-                "/** The {{@code {}}} nodes under one parent{}. {} */\npublic record {name}Coll(Path path) implements {} {{\n    public {name}Coll {{\n        path.requireType({}, false);\n    }}\n\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n{}{}}}\n",
+                "/** The {{@code {}}} nodes under one parent{}. {} */\npublic record {name}Coll(Path path) implements {} {{\n    public {name}Coll {{\n        path.requireType({}, false);\n    }}\n\n    /** Any node of the type under this parent ({{@code *}} for its key): a pattern, which only a watch takes. */\n    public {name}Pattern any() {{\n        return new {name}Pattern(path.level(\"*\"));\n    }}\n\n    @Override\n    public ModelType<{name}> type() {{\n        return {name}.TYPE;\n    }}\n{}{}}}\n",
                 n.tpath,
                 if n.parent.is_none() { " (the aggregate's roots)" } else { "" },
                 self.grants(&n, false),
@@ -1121,6 +1154,42 @@ impl W<'_> {
         self.files.push((path, format!("{HEADER}package {};\n\n{}{body}", self.package, imp_block)));
     }
 
+    /// The statements of `AggregateMapping.withChildren` for the children the model of `node`
+    /// holds (`var`): one insert per child under `path` (the typed path of the node, or `None`
+    /// when a child of it cannot be addressed), then its own children. A child type the profile
+    /// cannot insert in the form it was read (no insert grant, a key the transaction binds,
+    /// fields that differ) is refused when the model holds any, never dropped
+    /// (OliviaDB/oliviadb#250).
+    fn child_inserts(&self, node: &DNode, var: &str, path: Option<String>, depth: usize, out: &mut String) {
+        let pad = " ".repeat(20 + 4 * depth);
+        for &c in &node.tree_children {
+            let cn = self.m.nodes[c].clone();
+            let prop = id(&self.m.plural_of(&cn));
+            let writable = path.is_some()
+                && cn.insert
+                && self.bound_key(&cn).is_none()
+                && !new_differs(&cn)
+                && cn.new_fields.iter().all(|nf| cn.fields.iter().any(|rf| rf.name == nf.name && !rf.masked && rf.required == !nf.optional));
+            if !writable {
+                out.push_str(&format!("{pad}AggregateMapping.refuseChildren({}, {var}.{prop}());\n", q(&cn.tpath)));
+                continue;
+            }
+            let path = path.clone().unwrap();
+            let v = format!("c{}", depth + 1);
+            let mut args: Vec<String> = cn.key.iter().map(|(k, _)| format!("{v}.{}()", id(k))).collect();
+            args.extend(cn.new_fields.iter().map(|f| format!("{v}.{}()", id(&f.name))));
+            out.push_str(&format!("{pad}for ({} {v} : {var}.{prop}()) {{\n", cn.name));
+            out.push_str(&format!("{pad}    t.insert({path}.{prop}(), new {}.New({}));\n", cn.name, args.join(", ")));
+            let ty = cn.tpath.rsplit('/').next().unwrap().to_string();
+            let node_path = (!cn.twin && !cn.unkeyed).then(|| {
+                let keys: Vec<String> = cn.key.iter().map(|(k, _)| format!("{v}.{}()", id(k))).collect();
+                format!("{path}.{}({})", id(&ty), keys.join(", "))
+            });
+            self.child_inserts(&cn, &v, node_path, depth + 1, out);
+            out.push_str(&format!("{pad}}}\n"));
+        }
+    }
+
     fn spring_repositories(&mut self) {
         let mut beans = String::new();
         let mut cfg_imports: Vec<&str> = vec![
@@ -1130,11 +1199,7 @@ impl W<'_> {
         ];
         for i in 0..self.m.nodes.len() {
             let n = self.m.nodes[i].clone();
-            if n.parent.is_some() || n.unkeyed || n.twin || n.key.len() != 1 || !n.get || !n.list || !n.delete || !n.can_put() || new_differs(&n) {
-                continue;
-            }
-            let readable_new = n.new_fields.iter().all(|nf| n.fields.iter().any(|rf| rf.name == nf.name && !rf.masked && rf.required == !nf.optional));
-            if !readable_new {
+            if n.parent.is_some() || spring_skip(&n).is_some() {
                 continue;
             }
             let (k_name, k_ty) = &n.key[0];
@@ -1208,8 +1273,13 @@ impl W<'_> {
             } else {
                 ""
             };
+            let children_line = {
+                let mut body = String::new();
+                self.child_inserts(&n, "m", Some(format!("{}.key(m.{key_prop}())", n.name)), 0, &mut body);
+                if body.is_empty() { String::new() } else { format!("\n                .withChildren((t, m) -> {{\n{body}                }})") }
+            };
             beans.push_str(&format!(
-                "\n    @Bean\n    public AggregateMapping<{}, {id_ty}> {}Mapping() {{\n        return AggregateMapping.of(\n                        {}.class,\n                        {id_ty}.class,\n                        {},\n                        {}::{key_prop},\n                        {}::key,\n                        {}.all(),\n                        m -> new {}.New({})){range_line}{idx_bindings};\n    }}\n",
+                "\n    @Bean\n    public AggregateMapping<{}, {id_ty}> {}Mapping() {{\n        return AggregateMapping.of(\n                        {}.class,\n                        {id_ty}.class,\n                        {},\n                        {}::{key_prop},\n                        {}::key,\n                        {}.all(),\n                        m -> new {}.New({})){range_line}{children_line}{idx_bindings};\n    }}\n",
                 n.name,
                 camel(&n.name),
                 n.name,
@@ -1235,6 +1305,44 @@ impl W<'_> {
             self.file_with_imports(&cfg_name, cfg_imports, cfg_body);
         }
     }
+}
+
+/// Why `--spring` writes no repository for a root, or `None` when it writes one. The reasons
+/// are the conditions `spring_repositories` needs; a root the profile does not show at all is
+/// not in the model and has no line (OliviaDB/oliviadb#253).
+fn spring_skip(n: &DNode) -> Option<String> {
+    let why = if n.unkeyed {
+        "it has no key".to_string()
+    } else if n.twin {
+        "it is a twin (the key is not unique), which the repository cannot address".to_string()
+    } else if n.key.len() != 1 {
+        format!("its key has {} parts, and a repository takes a one-part id", n.key.len())
+    } else if !n.get {
+        "the profile has no `get` grant on it".to_string()
+    } else if !n.list {
+        "the profile has no `list` grant on it".to_string()
+    } else if !n.insert {
+        "the profile has no `insert` grant on it".to_string()
+    } else if !n.delete {
+        "the profile has no `delete` grant on it".to_string()
+    } else if n.update.is_none() {
+        "the profile has no `update` grant on it".to_string()
+    } else if !n.can_put() {
+        "its `update` grant does not cover every field of an insert, so `save` cannot write the node".to_string()
+    } else if new_differs(n) {
+        "the insert and the reads give a variant different cases".to_string()
+    } else if !n.new_fields.iter().all(|nf| n.fields.iter().any(|rf| rf.name == nf.name && !rf.masked && rf.required == !nf.optional)) {
+        "a field of an insert is masked or not read back as it is written".to_string()
+    } else {
+        return None;
+    };
+    Some(why)
+}
+
+/// One line per root `--spring` writes no repository for, with the reason
+/// (OliviaDB/oliviadb#253).
+pub fn spring_notes(m: &Dsl) -> Vec<String> {
+    m.nodes.iter().filter(|n| n.parent.is_none()).filter_map(|n| spring_skip(n).map(|why| format!("--spring: no repository for {}: {why}", n.tpath))).collect()
 }
 
 /// `List.of(a, b)`, one element per line at `ind` spaces when there are any.
@@ -1334,16 +1442,22 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
         w.file("Index", ix);
     }
     let db = format!("{}Db", pascal(&m.schema));
+    let layouts = m.nodes.iter().map(|n| format!("            java.util.Map.entry({}, {})", q(&n.tpath), q(&n.layout))).collect::<Vec<_>>().join(",\n");
+    // The constants the Spring Boot starter's schema check reads from the class it is given
+    // (`db-class`): the same on every generated Db class, so that the check runs whichever is used
+    // (OliviaDB/oliviadb#271).
+    let constants = format!(
+        "    /** The schema's name and version the code was generated from. */\n    public static final String SCHEMA = {};\n\n    public static final int VERSION = {};\n\n    /** The layout id of each node type the code reads and writes, by its path ({{@code Customer/Account}}): the Spring Boot starter compares them with the server's catalog at startup. */\n    public static final java.util.Map<String, String> LAYOUTS = java.util.Map.ofEntries(\n{layouts});\n",
+        q(&m.schema),
+        m.version
+    );
     w.file(
         &db,
         format!(
-            "/** Schema {{@code {}}} version {}{}: the typed database. */\npublic class {db} extends Db {{\n    /** The schema's name and version the code was generated from. */\n    public static final String SCHEMA = {};\n\n    public static final int VERSION = {};\n\n    /** The layout id of each node type the code reads and writes, by its path ({{@code Customer/Account}}): the Spring Boot starter compares them with the server's catalog at startup. */\n    public static final java.util.Map<String, String> LAYOUTS = java.util.Map.ofEntries(\n{});\n\n    /** The release of the generator and the runtime interface the code was written for. */\n    public static final String GENERATOR = {};\n\n    public static final int RUNTIME_ABI = ModelType.requireRuntime(GENERATOR, {RUNTIME_ABI});\n\n    public {db}(OliviaDbClient client) {{\n        super(client);\n    }}\n\n    public {db}(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
+            "/** Schema {{@code {}}} version {}{}: the typed database. */\npublic class {db} extends Db {{\n{constants}\n    /** The release of the generator and the runtime interface the code was written for. */\n    public static final String GENERATOR = {};\n\n    public static final int RUNTIME_ABI = ModelType.requireRuntime(GENERATOR, {RUNTIME_ABI});\n\n    public {db}(OliviaDbClient client) {{\n        super(client);\n    }}\n\n    public {db}(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
             m.schema,
             m.version,
             m.profile.as_ref().map(|p| format!(", profile {{@code {p}}}")).unwrap_or_default(),
-            q(&m.schema),
-            m.version,
-            m.nodes.iter().map(|n| format!("            java.util.Map.entry({}, {})", q(&n.tpath), q(&n.layout))).collect::<Vec<_>>().join(",\n"),
             q(GENERATOR)
         ),
     );
@@ -1353,7 +1467,7 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
         w.file(
             &format!("{}HttpDb", pascal(&m.schema)),
             format!(
-                "/** Schema {{@code {}}}: the typed database over HTTP; {{@code watch(..).send()}} reads a batch of changes. */\npublic class {}HttpDb extends HttpDb {{\n    public {}HttpDb(OliviaDbClient client) {{\n        super(client);\n    }}\n}}\n",
+                "/** Schema {{@code {}}}: the typed database over HTTP; {{@code watch(..).send()}} reads a batch of changes. */\npublic class {}HttpDb extends HttpDb {{\n{constants}\n    public {}HttpDb(OliviaDbClient client) {{\n        super(client);\n    }}\n}}\n",
                 m.schema,
                 pascal(&m.schema),
                 pascal(&m.schema)
@@ -1362,7 +1476,7 @@ pub fn render(m: &Dsl, package: Option<&str>) -> Vec<(String, String)> {
         w.file(
             &format!("{}NativeDb", pascal(&m.schema)),
             format!(
-                "/** Schema {{@code {}}}: the typed database over the native protocol; {{@code watch(..).stream()}} delivers changes as they come. */\npublic class {}NativeDb extends NativeDb {{\n    public {}NativeDb(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
+                "/** Schema {{@code {}}}: the typed database over the native protocol; {{@code watch(..).stream()}} delivers changes as they come. */\npublic class {}NativeDb extends NativeDb {{\n{constants}\n    public {}NativeDb(NativeTransport client) {{\n        super(client);\n    }}\n}}\n",
                 m.schema,
                 pascal(&m.schema),
                 pascal(&m.schema)

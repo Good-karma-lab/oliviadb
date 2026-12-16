@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class Posting {
     static void run(BankDb db, String id) {
         var account = Ledger.key(id);
-        db.insert(Ledger.all(), Ledger.newNode(id).status(LedgerStatus.OPEN).build());
+        db.insert(Ledger.all(), Ledger.newNode(id).status(LedgerStatus.OPEN).nextSeq(0L).build());
         var done = db.txnValue(t -> {
             t.check(account, w -> w.status(LedgerStatus.OPEN));
             var seq = t.updateAs(account, p -> p.addNextSeq(1), Ledger.Added.NEXT_SEQ);

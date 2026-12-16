@@ -75,7 +75,12 @@ impl AgentPsb {
             other.push('\n');
             cont = !line.starts_with('*') && line.chars().nth(71).is_some_and(|c| c != ' ');
         }
-        let psb = Psb::parse(&psb_src).map_err(|e| e.to_string())?;
+        // The split hides a PSBGEN that a column-72 continuation of a ROWS, MASK or PDATA line swallowed:
+        // the hint is made from the whole source (#149).
+        let psb = Psb::parse(&psb_src).map_err(|e| {
+            let hint = if e.msg.contains("no PSBGEN statement") { oliviadb_dli::asm::continuation_hint(src) } else { String::new() };
+            format!("{e}{hint}")
+        })?;
         let mut a = AgentPsb { psb, rows: vec![], masks: vec![], pdata: vec![] };
         for s in statements(&ext_src).map_err(|e| e.to_string())? {
             let psb_name = a.psb.name.clone();

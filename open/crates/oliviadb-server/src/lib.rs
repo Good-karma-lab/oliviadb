@@ -65,6 +65,7 @@ use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Request, Response};
 use oliviadb_mcp::{Core, Server};
+use oliviadb_memory::sync::MutexExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -219,7 +220,7 @@ struct TxnMetrics {
 impl App {
     /// Count a committed transaction of `records` records with its report.
     pub(crate) fn count_txn(&self, records: usize, rep: &oliviadb_core::otx::TxReport) {
-        let mut m = self.metrics.txn.lock().unwrap();
+        let mut m = self.metrics.txn.lock_ok();
         let i = usize::from(records > 1);
         m.commits[i] += 1;
         m.attempts[i] += u64::from(rep.attempts);
@@ -231,7 +232,7 @@ impl App {
 
     /// Count a transaction refused by a scope, a bound or a limit.
     pub(crate) fn count_txn_refused(&self, status: u16) {
-        *self.metrics.txn.lock().unwrap().refused.entry(status).or_insert(0) += 1;
+        *self.metrics.txn.lock_ok().refused.entry(status).or_insert(0) += 1;
     }
 
     /// Whether an audit sink is configured.
@@ -242,7 +243,7 @@ impl App {
     /// The audit entry of a committed transaction that wrote several records.
     pub(crate) fn audit_txn(&self, entry: Value) {
         if let Some(a) = &self.audit {
-            let mut w = a.lock().unwrap();
+            let mut w = a.lock_ok();
             self.audit_health.write(&mut **w, &entry);
         }
     }
@@ -267,8 +268,18 @@ fn now_ms() -> u64 {
 
 impl AuditHealth {
     /// Write one line and flush it; a failure is counted and told (rate limited).
+    ///
+    /// The line is built in memory and handed over in one `write_all`, so a full volume cuts
+    /// it at most once; after a failure the next entry starts on a new line, so the cut one
+    /// (an unparsable fragment) is not glued to a good entry (#282).
     fn write(&self, w: &mut dyn std::io::Write, line: &dyn std::fmt::Display) -> bool {
-        match writeln!(w, "{line}").and_then(|()| w.flush()) {
+        let mut buf = String::new();
+        if self.failing.load(Ordering::Relaxed) {
+            buf.push('\n');
+        }
+        buf.push_str(&line.to_string());
+        buf.push('\n');
+        match w.write_all(buf.as_bytes()).and_then(|()| w.flush()) {
             Ok(()) => {
                 self.failing.store(false, Ordering::Relaxed);
                 true
@@ -378,7 +389,7 @@ struct StreamSlot {
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        let mut o = self.open.lock().unwrap();
+        let mut o = self.open.lock_ok();
         if let Some(n) = o.get_mut(&self.who) {
             *n -= 1;
             if *n == 0 {
@@ -388,11 +399,40 @@ impl Drop for StreamSlot {
     }
 }
 
+/// The credential a long-lived connection or stream authenticated with, checked again as it
+/// goes on: a key that expired or was removed by a reload, a token past its `exp` (or whose
+/// signing key left the key set), ends the connection or stream with 401 as a new request
+/// would get. The check runs at most every `RECHECK` (a token's signature is verified each
+/// time).
+#[derive(Debug, Clone)]
+pub struct Credential {
+    header: String,
+    last: std::time::Instant,
+}
+
+impl Credential {
+    const RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// The credential as the `Authorization` header value.
+    pub fn new(header: String) -> Credential {
+        Credential { header, last: std::time::Instant::now() }
+    }
+
+    /// Whether the credential still authenticates now (at most every `RECHECK`).
+    pub fn check(&mut self, app: &App) -> Result<(), auth::Unauthorized> {
+        if self.last.elapsed() < Self::RECHECK {
+            return Ok(());
+        }
+        self.last = std::time::Instant::now();
+        app.authenticate(Some(&self.header)).map(|_| ())
+    }
+}
+
 impl App {
     /// A place for one more event stream of `caller`, or 429.
     fn stream_slot(&self, caller: &Caller) -> Result<StreamSlot, Problem> {
         let who = format!("{}/{}", caller.identity.tenant, caller.identity.principal);
-        let mut o = self.open_streams.lock().unwrap();
+        let mut o = self.open_streams.lock_ok();
         let total: usize = o.values().sum();
         if total >= self.streams.max_total {
             return Err(Problem::new(429, "too-many-requests", format!("{total} event streams are open on this server (at most {})", self.streams.max_total)));
@@ -486,8 +526,9 @@ impl App {
     }
 
     /// Replace the API keys with those of the configuration file, without a restart: a key
-    /// removed is refused from the next request on (a session already open on the native,
-    /// Redis or SQL listener keeps its identity until it closes), a key added is accepted.
+    /// removed is refused from the next request on, also on a native or Redis connection or
+    /// a change stream already open (they check their credential again, see [`Credential`]);
+    /// a session of the SQL listener keeps its identity until it closes. A key added is accepted.
     /// The file is read and checked first; when it does not load, the keys stay as they were.
     /// Everything else in the file (listeners, schema, `mcp_data` ...) is read at start only.
     /// A configured JWKS URL is fetched again at once. One audit line records the reload:
@@ -551,7 +592,7 @@ impl App {
             let now = now_ms();
             let last = h.last_probe_ms.load(Ordering::Relaxed);
             if now.saturating_sub(last) >= 1000 && h.last_probe_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                let mut w = a.lock().unwrap();
+                let mut w = a.lock_ok();
                 if h.write(&mut **w, &json!({"ts_ms": now, "protocol": "audit", "method": "PROBE", "path": "audit", "status": 200})) {
                     return Ok(());
                 }
@@ -595,7 +636,7 @@ impl App {
         let health = self.audit_health.clone();
         Arc::new(move |v: &Value| match &audit {
             Some(a) => {
-                let mut w = a.lock().unwrap();
+                let mut w = a.lock_ok();
                 health.write(&mut **w, v);
             }
             None => crate::elog!("{v}"),
@@ -789,9 +830,30 @@ fn model_status(app: &App) -> Value {
         .model_health()
         .into_iter()
         .filter(|(_, h)| h.consecutive_failures >= 3)
-        .map(|(role, h)| json!({"model": role, "id": h.model, "consecutive_failures": h.consecutive_failures, "last_error": h.last_error}))
+        .map(|(role, h)| json!({"model": role, "id": h.model, "consecutive_failures": h.consecutive_failures}))
         .collect();
     if failing.is_empty() { json!({"status": "ok"}) } else { json!({"status": "ok", "models_failing": failing}) }
+}
+
+/// The `traceparent` of a request as the audit line and the answer carry it: only a value of the
+/// size and characters the W3C Trace Context header has (version 00 is 55 characters; a later
+/// version may add fields, so up to 128), else none. An unauthenticated caller must not make a line
+/// of the audit log as long as a header can be.
+fn loggable_traceparent(v: &str) -> Option<String> {
+    (v.len() <= 128 && v.bytes().all(|b| (0x21..0x7f).contains(&b))).then(|| v.to_string())
+}
+
+#[cfg(test)]
+mod traceparent_tests {
+    use super::loggable_traceparent;
+
+    #[test]
+    fn only_a_traceparent_of_header_size_is_logged() {
+        let ok = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert_eq!(loggable_traceparent(ok).as_deref(), Some(ok));
+        assert_eq!(loggable_traceparent(&"a".repeat(7000)), None);
+        assert_eq!(loggable_traceparent("00-a b"), None);
+    }
 }
 
 pub(crate) fn full(b: impl Into<Bytes>) -> Body {
@@ -824,7 +886,12 @@ fn raw_json_response(status: u16, b: Vec<u8>, extra: &[(&str, String)]) -> Respo
 /// The `WWW-Authenticate` challenges of a 401: the schemes the server accepts (`Token` and
 /// `Bearer` both carry an API key, `Bearer` an OAuth access token) and, when OAuth is
 /// configured, the URL of the protected resource metadata (RFC 9728, section 5.1).
-fn challenges(app: &App) -> Vec<(&'static str, String)> {
+///
+/// A 401 on the MCP endpoint (`/mcp`) names the document suffixed with that path, whatever the
+/// audience's own path is: RFC 9728 section 3.3 makes the metadata's `resource` the URL the
+/// well-known URI was formed from, and an MCP client compares it with the endpoint it called
+/// (#273).
+fn challenges(app: &App, request_path: &str) -> Vec<(&'static str, String)> {
     let mut bearer = "Bearer realm=\"oliviadb\"".to_string();
     if let Some(j) = &app.auth.jwt {
         // The resource identifier is the audience: its origin hosts the metadata, at the
@@ -832,7 +899,13 @@ fn challenges(app: &App) -> Vec<(&'static str, String)> {
         let rest = j.audience.split_once("://").map_or(j.audience.as_str(), |x| x.1);
         let (scheme, host_path) = (j.audience.split_once("://").map_or("https", |x| x.0), rest);
         let (host, path) = host_path.split_once('/').map_or((host_path, ""), |(h, p)| (h, p));
-        let suffix = if path.is_empty() { String::new() } else { format!("/{path}") };
+        let suffix = if request_path == "/mcp" {
+            "/mcp".to_string()
+        } else if path.is_empty() {
+            String::new()
+        } else {
+            format!("/{path}")
+        };
         bearer.push_str(&format!(", resource_metadata=\"{scheme}://{host}/.well-known/oauth-protected-resource{suffix}\""));
     }
     vec![("www-authenticate", bearer), ("www-authenticate", "Token realm=\"oliviadb\"".to_string())]
@@ -853,6 +926,59 @@ fn problem(p: &Problem) -> Response<Body> {
         extra.push(("connection", "close".to_string()));
     }
     json_response(p.status, &p.json(), &extra)
+}
+
+/// A client generated from the OpenAPI document sends the `{path}` parameter of
+/// `/v1/aggregates/{path}` (and `/v1/dli/{path}`) as one value, percent-encoding its slashes:
+/// `Customer%2FB0001%2FAccount%2F1`. The first segment of a path is an aggregate (or database)
+/// name, which has no slash, so a `%2F` there can only be such an encoded path: it is decoded
+/// once, and the result is the path a client that writes the slashes would have sent (a key
+/// part keeps its own encoding: `a%2Fb` becomes `a%252Fb` in the generated form and `a%2Fb`
+/// here). Any other path is returned as it is.
+pub(crate) fn fold_encoded_path(path: &str) -> String {
+    for prefix in ["/v1/aggregates/", "/v1/dli/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let first = rest.split('/').next().unwrap_or("");
+            if first.contains("%2F") || first.contains("%2f") {
+                let b = rest.as_bytes();
+                let mut out = Vec::with_capacity(b.len());
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'%'
+                        && i + 2 < b.len()
+                        && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+                    {
+                        out.push(v);
+                        i += 3;
+                    } else {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+                if let Ok(s) = String::from_utf8(out) {
+                    return format!("{prefix}{s}");
+                }
+            }
+        }
+    }
+    path.to_string()
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::fold_encoded_path;
+
+    /// Refs OliviaDB/oliviadb#313: a generated client sends `{path}` as one encoded value.
+    #[test]
+    fn a_path_a_generated_client_encodes_as_one_value_is_the_path_with_slashes() {
+        assert_eq!(fold_encoded_path("/v1/aggregates/Customer%2FB0001"), "/v1/aggregates/Customer/B0001");
+        assert_eq!(fold_encoded_path("/v1/aggregates/Customer%2fB0001%2FAccount%2F1"), "/v1/aggregates/Customer/B0001/Account/1");
+        // A key part with a slash of its own is encoded twice in that form, once in the plain form.
+        assert_eq!(fold_encoded_path("/v1/aggregates/Customer%2Fa%252Fb"), "/v1/aggregates/Customer/a%2Fb");
+        assert_eq!(fold_encoded_path("/v1/aggregates/Customer/a%2Fb"), "/v1/aggregates/Customer/a%2Fb");
+        assert_eq!(fold_encoded_path("/v1/dli/DB%2FSEG%2Fk"), "/v1/dli/DB/SEG/k");
+        assert_eq!(fold_encoded_path("/v1/lookup/ix"), "/v1/lookup/ix");
+    }
 }
 
 /// Percent-decoding of a query component (`+` is a space).
@@ -1190,7 +1316,7 @@ pub(crate) fn audit_line(app: &App, protocol: &str, caller: Option<&Caller>, met
                 o.insert(k, v);
             }
         }
-        let mut w = a.lock().unwrap();
+        let mut w = a.lock_ok();
         app.audit_health.write(&mut **w, &line);
     }
 }
@@ -1262,6 +1388,7 @@ fn key_metrics(app: &App, t: &mut String) {
             let _ = writeln!(t, "oliviadb_api_key_expires_in_seconds{{key=\"{}\"}} {}", auth::key_label(k).replace(['\\', '"', '\n'], "_"), e / 1000 - now);
         }
     }
+    let _ = writeln!(t, "# TYPE oliviadb_lock_order_breaches_total counter\noliviadb_lock_order_breaches_total {}", oliviadb_memory::lock_order_breaches());
     use std::sync::atomic::Ordering::Relaxed;
     let _ = writeln!(t, "# TYPE oliviadb_api_key_reloads_total counter");
     let _ = writeln!(t, "oliviadb_api_key_reloads_total{{result=\"ok\"}} {}", app.key_reloads.load(Relaxed));
@@ -1353,12 +1480,16 @@ fn route_label(path: &str) -> String {
 }
 
 /// Serve one HTTP request.
-/// 429 `rate-limited` with `Retry-After` (whole seconds, at least 1): `who` names the limit.
+/// 429 `rate-limited`. `Retry-After` is whole seconds, at least 1 (RFC 9110 10.2.3, the only
+/// form it has); the exact wait, which for a token bucket is usually a few milliseconds, is in
+/// the `retry-after-ms` header and the problem's `retry_after_ms`, for clients that can sleep
+/// that long instead of a whole second. `who` names the limit.
 fn rate_limited(who: &str, wait: std::time::Duration) -> Response<Body> {
     let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-    let mut p = Problem::new(429, "rate-limited", format!("too many requests {who} (http_limits); retry after {secs} s"));
+    let ms = (wait.as_secs_f64() * 1000.0).ceil().max(1.0) as u64;
+    let mut p = Problem::new(429, "rate-limited", format!("too many requests {who} (http_limits); retry after {ms} ms")).with("retry_after_ms", ms);
     p.retryable = true;
-    json_response(429, &p.json(), &[("retry-after", secs.to_string())])
+    json_response(429, &p.json(), &[("retry-after", secs.to_string()), ("retry-after-ms", ms.to_string())])
 }
 
 /// Admission to the blocking pool shared by HTTP and native requests (spec server-limits.md 8).
@@ -1387,7 +1518,7 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Response<Bo
     // Every answer says its content type is not to be guessed (the console's files already do).
     r.headers_mut().entry("x-content-type-options").or_insert(hyper::header::HeaderValue::from_static("nosniff"));
     app.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-    *app.metrics.by_route.lock().unwrap().entry((route_label(&path), r.status().as_u16())).or_insert(0) += 1;
+    *app.metrics.by_route.lock_ok().entry((route_label(&path), r.status().as_u16())).or_insert(0) += 1;
     observation.finish(r.status().as_u16());
     Ok(r)
 }
@@ -1406,7 +1537,7 @@ fn shutting_down() -> Response<Body> {
 
 async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliviadb_observe::Request) -> Response<Body> {
     let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    let path = fold_encoded_path(req.uri().path());
     // Once the server drains every request but the liveness probe is refused (the asks that
     // start work are also refused where they run, `handle_sync`).
     if app.drain.draining() && path != "/healthz" {
@@ -1424,6 +1555,12 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
             };
         }
         ("GET", "/readyz") => {
+            // `audit_fail: closed` with a log that cannot be written refuses every request: the
+            // node is not ready either (the gate also probes the log, so it recovers when the
+            // log can be written again; #282).
+            if let Err(p) = app.audit_gate() {
+                return json_response(503, &p.json(), &[("retry-after", "5".to_string())]);
+            }
             return match app.core.memory().frozen() {
                 Some(why) => {
                     let mut p = Problem::new(503, "unavailable", format!("not ready: writes are frozen ({why}); fix the storage and restart"));
@@ -1486,7 +1623,7 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
             None => problem(&Problem::new(404, "not-found", "OAuth is not configured on this server: it accepts API keys (Authorization: Token <key>)")),
         };
     }
-    let trace = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).map(String::from);
+    let trace = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).and_then(loggable_traceparent);
     let caller = match app.authenticate(req.headers().get("authorization").and_then(|v| v.to_str().ok())) {
         Ok(c) => c,
         Err(e) => {
@@ -1501,7 +1638,7 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
             let hint = app.auth.key_hint_of(&app.api_keys(), req.headers().get("authorization").and_then(|v| v.to_str().ok()));
             audit_line(app, "http", None, &method, &path, 401, trace.as_deref(), json!({"key": hint}));
             let p = Problem::new(401, "unauthorized", e.0);
-            return json_response(401, &p.json(), &challenges(app));
+            return json_response(401, &p.json(), &challenges(app, &path));
         }
     };
     // audit_fail: "closed": no request is served while the audit log cannot be written (the
@@ -1536,7 +1673,8 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
         && let Some(id) = path.strip_prefix("/v1/watches/").and_then(|r| r.strip_suffix("/events"))
     {
         let last = req.headers().get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
-        let r = watch_stream(app.clone(), caller.clone(), id.to_string(), last, observation.scope()).await;
+        let cred = Credential::new(req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+        let r = watch_stream(app.clone(), caller.clone(), cred, id.to_string(), last, observation.scope()).await;
         audit(app, Some(&caller), &method, &path, r.status().as_u16(), trace.as_deref());
         return r;
     }
@@ -1551,7 +1689,8 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
         let last = req.headers().get("last-event-id").and_then(|v| v.to_str().ok()).map(String::from);
         let from = last.or(from).unwrap_or_else(|| "now".into());
         let sse = req.headers().get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"));
-        let r = changes(app.clone(), caller.clone(), paths, from, limit, sse, observation.scope()).await;
+        let cred = Credential::new(req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+        let r = changes(app.clone(), caller.clone(), cred, paths, from, limit, sse, observation.scope()).await;
         audit(app, Some(&caller), &method, &path, r.status().as_u16(), trace.as_deref());
         return r;
     }
@@ -1659,7 +1798,7 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
 
 /// `GET /v1/watches/{id}/events`: server-sent events, one per change the watch saw
 /// (`id:` its position, so a client resumes with `Last-Event-ID`), a comment every 15 s.
-async fn watch_stream(app: Arc<App>, caller: Caller, id: String, last: Option<usize>, scope: oliviadb_observe::Scope) -> Response<Body> {
+async fn watch_stream(app: Arc<App>, caller: Caller, mut cred: Credential, id: String, last: Option<usize>, scope: oliviadb_observe::Scope) -> Response<Body> {
     let slot = match app.stream_slot(&caller) {
         Ok(s) => s,
         Err(p) => return problem(&p),
@@ -1714,7 +1853,7 @@ async fn watch_stream(app: Arc<App>, caller: Caller, id: String, last: Option<us
                 }
                 beat = tokio::time::Instant::now();
             }
-            if !wait_for_change(&mut changes, &tx, beat).await {
+            if !wait_for_change(&mut changes, &tx, beat, &mut cred, &app).await {
                 return;
             }
         }
@@ -1727,21 +1866,48 @@ async fn watch_stream(app: Arc<App>, caller: Caller, id: String, last: Option<us
 const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Until the notifier says something may have changed, or the keep-alive after `beat` is due;
-/// false when the client is gone (or the notifier ended).
+/// false when the client is gone (or the notifier ended) or when the stream's credential no
+/// longer authenticates (the stream then gets one `error` event with the 401 problem first).
 async fn wait_for_change(
     changes: &mut tokio::sync::watch::Receiver<u64>,
     tx: &tokio::sync::mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     beat: tokio::time::Instant,
+    cred: &mut Credential,
+    app: &App,
 ) -> bool {
-    tokio::select! {
-        r = changes.changed() => r.is_ok(),
-        _ = tokio::time::sleep_until(beat + KEEP_ALIVE) => true,
-        _ = tx.closed() => false,
+    loop {
+        let go = tokio::select! {
+            r = changes.changed() => Some(r.is_ok()),
+            _ = tokio::time::sleep_until(beat + KEEP_ALIVE) => Some(true),
+            _ = tx.closed() => Some(false),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => None,
+        };
+        if go == Some(false) {
+            return false;
+        }
+        if let Err(e) = cred.check(app) {
+            let p = Problem::new(401, "unauthorized", e.0);
+            let _ = tx.send(Ok(Frame::data(Bytes::from(format!("event: error\ndata: {}\n\n", p.json()))))).await;
+            return false;
+        }
+        if go.is_some() {
+            return true;
+        }
     }
 }
 
 /// `GET /v1/changes` ([`cdc`]): a JSON batch, or server-sent events that go on.
-async fn changes(app: Arc<App>, caller: Caller, paths: Vec<String>, from: String, limit: usize, sse: bool, scope: oliviadb_observe::Scope) -> Response<Body> {
+#[allow(clippy::too_many_arguments)]
+async fn changes(
+    app: Arc<App>,
+    caller: Caller,
+    mut cred: Credential,
+    paths: Vec<String>,
+    from: String,
+    limit: usize,
+    sse: bool,
+    scope: oliviadb_observe::Scope,
+) -> Response<Body> {
     let slot = if sse {
         match app.stream_slot(&caller) {
             Ok(s) => Some(s),
@@ -1782,7 +1948,7 @@ async fn changes(app: Arc<App>, caller: Caller, paths: Vec<String>, from: String
                 }
                 beat = tokio::time::Instant::now();
             }
-            if !wait_for_change(&mut changes, &tx, beat).await {
+            if !wait_for_change(&mut changes, &tx, beat, &mut cred, &app).await {
                 return;
             }
             app.metrics.stream_polls.fetch_add(1, Ordering::Relaxed);

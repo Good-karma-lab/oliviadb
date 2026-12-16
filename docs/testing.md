@@ -30,7 +30,7 @@ ephemeral server also runs without Docker: see [An ephemeral server](#an-ephemer
 
 ## What you need
 
-Docker (or a compatible daemon) and an image of the server, `ghcr.io/oliviadb/oliviadb:0.5.2`
+Docker (or a compatible daemon) and an image of the server, `ghcr.io/oliviadb/oliviadb:0.5.4`
 or one you built ([Docker](docker.md)). The libraries below run the image's `oliviadb-server`
 with a configuration of their own, so the image's start variables (`OLIVIADB_*`) do not apply.
 
@@ -48,7 +48,7 @@ a client of each protocol per principal, `restartWith(schema)`, `cli(...)` and `
 
 ```java
 @Container
-static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2")
+static OliviaDbContainer db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4")
         .withSchema(Path.of("src/main/resources/ledger.olv"))
         .withKey("teller", Map.of())                       // principal, attributes
         .withKey("support", Map.of("branch", "B1"));
@@ -78,6 +78,10 @@ void postsAnEntry() {
   `session.loadNdjson(...)`, or `OliviaDbFixtures.loadNdjson(httpClient, ...)` seeds through
   `POST /v1/txn` (one JSON operation per line, skipping blank lines and `#` comments) in atomic
   batches of 16 operations by default (or an explicit batch size matching `txn scope cross max N`).
+  Under the default `txn scope aggregate` a transaction may write one aggregate record, so a batch of
+  several roots is refused (403, nothing applied) and the loaders of every client, and the in-process
+  `Session::load_ndjson`, then send it again as one transaction for each run of operations on the same root (give the fixture grouped by
+  root to keep the batches full).
 * **Spring Boot `@ServiceConnection`.** With `oliviadb-spring-boot-starter` and
   `spring-boot-testcontainers`, annotating an `OliviaDbContainer` field or `@Bean` with
   `@ServiceConnection` wires `OliviaDbConnectionDetails` (native address, HTTPS URL, CA file,
@@ -94,7 +98,7 @@ from oliviadb.testing import OliviaDbContainer
 class LedgerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", schema="ledger.olv",
+        cls.db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4", schema="ledger.olv",
                                    keys={"teller": {}, "support": {"branch": "B1"}}).start()
 
     @classmethod
@@ -122,7 +126,7 @@ with session.http() as http, session.connect() as native: ...
 ```ts
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4", { schema: "ledger.olv" });
 db.addKey("teller");
 db.addKey("support", { attrs: { branch: "B1" } });
 await db.start();
@@ -146,13 +150,13 @@ usable where only `fetch` exists.
 
 ```toml
 [dev-dependencies]
-oliviadb = { version = "0.4", features = ["testing"] }
+oliviadb = { version = "0.5", features = ["testing"] }
 ```
 
 ```rust
 use oliviadb::testing::OliviaDbContainer;
 
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv");
 db.add_key("teller")?;
 db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
 db.start()?;                       // keys are configuration: give them before start
@@ -328,9 +332,11 @@ assertEquals(0, db.cli("schema", "check", "/data/schema.olv").getExitCode());
   }
   ```
 
-  It is applied in transactions of 16 lines (the records a `txn scope cross` without `max`
-  allows), so the profile of the session needs `txn scope cross` to seed more than one record,
-  and a refused batch is an error that names its first line and applies none of it.
+  It is applied in transactions of 16 lines, and a refused transaction is an error that names its first
+  line and applies none of it. Under the default `txn scope aggregate` a batch of several roots is
+  refused (403, nothing applied) and is sent again as one transaction for each run of operations on the
+  same root, as the loaders of the clients do; a profile with `txn scope cross` takes the batch whole
+  (the records a `txn scope cross` without `max` allows).
 * **Java, Python and JavaScript have no in-process mode.** The aggregates' store lives in the
   server process, with the access profiles, the keys and the audit log, and there is no second
   implementation of them to link into other languages: a binding would put the whole server

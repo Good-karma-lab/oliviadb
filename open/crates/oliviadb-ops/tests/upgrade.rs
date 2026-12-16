@@ -178,3 +178,20 @@ fn the_upgrade_command_backs_up_then_raises_and_wants_a_decision() {
     assert!(text.contains("nothing to upgrade"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue 296: a directory of a higher format is not "nothing to upgrade" with exit 0: the command
+/// refuses it as the server does, naming the format and who wrote it, and changes nothing.
+#[test]
+fn a_directory_of_a_higher_format_is_an_error_not_nothing_to_upgrade() {
+    let root = tmp("higher");
+    let dir = old_dir(&root, Some(r#"{"oliviadb_format":3,"written_by":"0.6.0","features":[]}"#));
+    let d = dir.to_str().unwrap();
+    let argv: Vec<String> = ["upgrade", "--server-dir", d, "--no-backup"].iter().map(|s| s.to_string()).collect();
+    let mut out = vec![];
+    let code = oliviadb_ops::cli::run(&argv, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert_ne!(code, 0, "{text}");
+    assert!(!text.contains("nothing to upgrade"), "{text}");
+    assert_eq!(level(&dir), Some(3), "the mark is untouched");
+    let _ = std::fs::remove_dir_all(&root);
+}

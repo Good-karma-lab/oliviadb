@@ -177,10 +177,10 @@ fn recall_budget_levels_of_detail_and_time() {
     let delta = m.recall(&Recall { already: refs, valid_at: Some(moved + 1), ..q("Eve location", 200) }).unwrap();
     assert!(delta.items.iter().all(|i| !now.items.iter().any(|j| j.r#ref == i.r#ref)));
     // Feedback: the cited item gains utility, the channels that found it gain weight.
-    let w0 = m.weights("acme").version;
+    let w0 = m.weights("acme", "agent-a").version;
     let cited = format!("She lives in Lyon [{}].", now.items[0].r#ref);
     assert_eq!(m.feedback("acme", now.id, &[], Some(&cited), Outcome::Success).unwrap(), 1);
-    assert!(m.weights("acme").version > w0);
+    assert!(m.weights("acme", "agent-a").version > w0);
     // Consolidation never replaces the log: no episode is cooled and every text stays.
     let before = m.episodes(&Viewer { tenant: "acme".into(), principal: "agent-a".into(), teams: vec![] }, "agent-a", None);
     let rep = m.consolidate("acme", 5 * DAY).unwrap();

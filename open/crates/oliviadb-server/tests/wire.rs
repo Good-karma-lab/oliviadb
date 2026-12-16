@@ -43,6 +43,7 @@ profile w for service "svc" {
   watch Doc/**
   get Person/{id}
   insert Person
+  watch Person/**
 }
 profile few for service "svc-few" {
   rows Doc where title = $user.keep
@@ -52,12 +53,16 @@ profile few for service "svc-few" {
 "#;
 
 fn app(name: &str) -> Arc<App> {
-    let d = std::env::temp_dir().join(format!("oliviadb-wire-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    Arc::new(build_app(&d))
+    app_with(name, SCHEMA)
 }
 
-fn build_app(d: &std::path::Path) -> App {
+fn app_with(name: &str, schema: &str) -> Arc<App> {
+    let d = std::env::temp_dir().join(format!("oliviadb-wire-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    Arc::new(build_app(&d, schema))
+}
+
+fn build_app(d: &std::path::Path, schema: &str) -> App {
     let mem = Arc::new(Memory::open(Config::new(d, oliviadb_testkit::key("master-4"))).unwrap());
     let key = ApiKey {
         id: None,
@@ -82,7 +87,7 @@ fn build_app(d: &std::path::Path) -> App {
     };
     let auth = AuthConfig { jwt: None, api_keys: vec![key, few, more("k-admin", "operator", Profile::Admin), more("k-memory", "svc", Profile::Memory)] };
     App::new(Core::new(mem), auth, Arc::new(MemoryOnly))
-        .with_profiles(AccessProfiles::new(oliviadb_schema::load(SCHEMA).unwrap(), false).unwrap())
+        .with_profiles(AccessProfiles::new(oliviadb_schema::load(schema).unwrap(), false).unwrap())
         .with_native_data()
         .unwrap()
 }
@@ -279,7 +284,7 @@ async fn layout_and_admin_routes_apply_the_http_rights_and_audit() {
     }
     let dir = StoreDir(dir);
     let audit_path = dir.0.join("audit.jsonl");
-    let app = Arc::new(build_app(&dir.0).with_audit(Box::new(std::fs::File::create_new(&audit_path).unwrap())));
+    let app = Arc::new(build_app(&dir.0, SCHEMA).with_audit(Box::new(std::fs::File::create_new(&audit_path).unwrap())));
     let a = start(app.clone(), Limits::default()).await;
     let mut reader = Client::ready(a).await;
     let mut admin = Client::ready_as(a, "k-admin").await;
@@ -338,6 +343,48 @@ async fn layout_and_admin_routes_apply_the_http_rights_and_audit() {
             );
         }
     }
+}
+
+/// Refs OliviaDB/oliviadb#308: the change of an erased subject is a CHANGE frame the client can
+/// decode (spec native-protocol.md 6.2: the erased flag and the node's identity, no before or
+/// after), the same record as the HTTP stream's, so that a consumer resuming from a position
+/// before the erasure gets past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_erased_subjects_change_is_a_frame_with_its_identity_and_no_node() {
+    let app = app("erased-change");
+    let a = start(app.clone(), Limits::default()).await;
+    let mut reader = Client::ready(a).await;
+    let mut admin = Client::ready_as(a, "k-admin").await;
+    reader.request(1, route::WRITE, "Person/P1", &[("method", "POST")], br#"{"fields":{"name":"Maya"}}"#).await;
+    assert_eq!(answer(&reader.recv().await.unwrap()).0, 201);
+    let erase = br#"{"aggregate":"Person","subject":"P1"}"#;
+    let asked = admin.json_request(route::AGG_ERASE_SUBJECT, "", erase, 202).await;
+    let state = asked["request_state"].as_str().unwrap();
+    app.core.confirm(state.strip_prefix("ae_").unwrap(), "t", "second-operator").unwrap();
+    let erase = format!(r#"{{"aggregate":"Person","subject":"P1","request_state":"{state}"}}"#);
+    admin.json_request(route::AGG_ERASE_SUBJECT, "", erase.as_bytes(), 200).await;
+    // Resubscribe from the start: the insert (its node is unreadable now) is not shown, the erasure is.
+    reader.request(60, route::CHANGES, "", &[("path", "Person/*"), ("from", "start")], b"").await;
+    let mut held = HashMap::new();
+    let rec = loop {
+        let f = reader.recv().await.unwrap();
+        match (f.stream, f.op) {
+            (60, op::DESCRIBE) => {
+                let (id, d) = oliviadb_server::native::rows::decode::describe(&f.body);
+                held.insert(id, d);
+            }
+            (60, op::CHANGE) => break oliviadb_server::native::rows::decode::change(&f.body, &held),
+            (60, o) => panic!("frame {o}: {f:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        (rec["op"].as_str(), rec["erased"].as_bool(), rec["path"].as_str(), rec["type"].as_str()),
+        (Some("delete"), Some(true), Some("Person/P1"), Some("Person")),
+        "{rec}"
+    );
+    assert_eq!(rec["node_key"], json!({"id": "P1"}), "{rec}");
+    assert!(rec.get("before").is_none() && rec.get("after").is_none(), "{rec}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -845,6 +892,54 @@ async fn a_tree_over_the_node_limit_is_cut_in_rows_with_its_next() {
     assert_eq!(st, 200);
     let plain: Value = serde_json::from_slice(&plain).unwrap();
     assert_eq!(got["next"], json!({"Doc/D1/Line": plain["next"]}));
+}
+
+/// Issue 266: a tree cut at 1000 nodes keeps the same nodes over HTTP and over the native
+/// protocol. Nodes come in key order (spec native-protocol.md section 6, "depth"), which is the
+/// order of the child types' codes (the order they are declared in), not of their names: `Note`
+/// is declared before `Account`, so its 1000 nodes come first and `Account` is the listing the
+/// limit stopped before its first child (`next` the empty text) on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_cut_at_the_limit_keeps_the_same_nodes_over_http_and_native() {
+    let schema = r#"schema c version 1
+aggregate Customer {
+  key id: string(4)
+  1 name: string(20)
+  child Note [n: int32] { 1 text: string(10) }
+  child Account [n: int32] { 1 bal: int32 }
+}
+profile w for service "svc" {
+  get Customer/{id}/**
+  list Customer/{id}/Note
+  list Customer/{id}/Account
+  insert Customer
+  insert Customer/{id}/Note
+  insert Customer/{id}/Account
+}
+"#;
+    let app = app_with("cut-same", schema);
+    let a = start(app.clone(), Limits::default()).await;
+    let mut c = Client::ready(a).await;
+    let mut ops = vec![json!({"op": "insert", "path": "Customer/C1", "fields": {"name": "n"}})];
+    for n in 0..1100 {
+        ops.push(json!({"op": "insert", "path": format!("Customer/C1/Note/{n}"), "fields": {"text": "t"}}));
+    }
+    ops.push(json!({"op": "insert", "path": "Customer/C1/Account/1", "fields": {"bal": 1}}));
+    c.request(1, route::TXN, "", &[], json!({"ops": ops}).to_string().as_bytes()).await;
+    let (st, b) = answer(&c.recv().await.unwrap());
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    c.request(3, route::GET, "Customer/C1", &[("tree", "true")], b"").await;
+    let frames = c.result(3).await;
+    let native = oliviadb_server::native::rows::decode::answer(&frames, &mut HashMap::new(), false);
+    let (st, h) = http(&app, "GET", "/v1/aggregates/Customer/C1", &[("tree", "true")], b"");
+    assert_eq!(st, 200);
+    let http_tree: Value = serde_json::from_slice(&h).unwrap();
+    for (what, v) in [("native", &native), ("http", &http_tree)] {
+        assert_eq!(v["children"]["Note"].as_array().unwrap().len(), 1000, "{what}");
+        assert_eq!(v["children"]["Account"].as_array().unwrap().len(), 0, "{what}");
+        assert_eq!(v["next"]["Customer/C1/Account"], json!(""), "{what}: the listing the limit stopped before its first child");
+    }
+    assert_eq!(native["next"], http_tree["next"]);
 }
 
 /// A descriptor is sent before any frame that uses it, on whichever stream the frame is (spec

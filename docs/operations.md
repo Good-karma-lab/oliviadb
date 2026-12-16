@@ -169,7 +169,7 @@ tree memory/durable: 0 tables, 0 blocks, 25 entries, last version 11772914822656
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.2, format 2
+format: written by 0.5.4, format 2
 result: clean
 ```
 
@@ -371,6 +371,23 @@ go under `NEW/memory`; inspect `NEW/RECOVERY.json` for the mapped DL/I tree
 ordinals under `NEW/dli` and point the server configuration at those trees.
 The procedure is for single-node storage and does not restore cluster control state.
 
+**What recovery point you get.** `pitr begin`, `pitr archive` and `pitr end` open the trees
+themselves, so they cannot run while a server or program holds them: the log archive is sealed
+with the server stopped. A restore reaches the last seal, not any moment before a failure: the
+recovery point objective is the interval between the maintenance windows in which you seal
+(commits made after the last seal are in the live logs only, and are lost with the disk).
+Seal as often as that objective needs; there is no online seal through a running server.
+
+Two messages to read correctly:
+
+* `pitr verify` answers `store N differs from the reference at version V` (exit code 3) when the
+  restored store and the reference differ. The reference must be a stopped copy of the store as
+  it was at the cut `V`; a reference taken **later** than the cut, such as the live directory of
+  a server that kept running, always differs. The message does not say which side is newer.
+* `pitr archive` after `pitr end` fails with the operating system's error for the missing
+  `RETAIN-WAL` marker in the tree (`No such file or directory`): `pitr end` turned WAL
+  retention off, so begin again with `pitr begin` before the next archive.
+
 Allow disk space for **all** WAL writes since the baseline, not just the data
 that is still live. That includes offline sorted loads (`oliviadb load` in its
 default or `--sorted` mode): while WAL retention is active, a sorted bulk load
@@ -551,6 +568,10 @@ if key | oliviadb bulk load --native-socket bulk.sock --job again --format parqu
 key | oliviadb bulk export --native-socket bulk.sock --kind aggregate --path Book --format ndjson --out out-json
 grep -q '"isbn":"[*]*2719"' out-json/part-000000.ndjson
 ```
+
+`--path` names one listing (`Book`, or `Customer/C1/Account` for the children of one parent). A path with a
+wildcard (`Customer/*/Account`) is refused with 400: it used to export nothing and report the export complete.
+Export each parent's listing, or read whole aggregates with `oliviadb export --tree`.
 
 Each command prints one JSON report with the record count and the time it took. Run an
 export command again with the same `--out` and it reports `fetched_now: 0`: the manifest
@@ -871,9 +892,13 @@ old key: 401
 A reload reads the file and checks it first: a file that does not load (invalid JSON, two keys with
 one `id`, an `expires` that is not a timestamp) is refused (`POST` answers 422; `SIGHUP` logs
 `refused, the keys stay as they were`) and the keys stay as they were, so a half-written file
-never locks callers out. A key removed is refused from the next HTTP request on; a session
-already authenticated on the native, Redis or SQL listener keeps its identity until it closes
-(restart the server to end those at once). Only `api_keys` is read again; listeners, schema,
+never locks callers out. A key removed is refused from the next request on, on every protocol: a native or Redis
+connection that authenticated with it before is answered 401 (native `P12`, Redis `NOAUTH`) and
+closed, and its native change streams and HTTP event streams end with the same 401 (a final
+`ERROR` frame, an `error` event); the check is repeated every quarter of a second. The same
+holds for a key that reaches its `expires`, and for a token past its `exp` (plus the 60 s leeway) or
+whose signing key left the key set. A session of the SQL listener keeps its identity until it
+closes (restart the server to end those at once). Only `api_keys` is read again; listeners, schema,
 `mcp_data` and the rest need a restart. A key sent wrongly is answered 401 after a growing pause
 per address.
 
@@ -888,6 +913,12 @@ force) and `oliviadb_api_key_reloads_total{result="ok|refused"}`. Alert before a
 example on `oliviadb_api_key_expires_in_seconds < 14 * 86400`. At start and at each reload the
 server also warns on standard error, naming by `id` the keys that expire within 14 days or
 already have.
+
+**Lock order.** Memory takes its three locks in a fixed order (recall index, durable tree, session
+tree). A call that would take one out of order is a bug that could deadlock; a debug build panics
+there, a release build does not crash the thread (a panic under a lock would poison it for the
+other calls) but counts it in `oliviadb_lock_order_breaches_total` and logs the first one on standard
+error. The counter is 0 on a healthy node: alert on any increase and report it.
 
 **A rotation that ends by itself.** Give each key an `id` and the old one an `expires`
 (RFC 3339): `{"id": "2026-q3", "sha256": "…", "expires": "2026-12-31T00:00:00Z", …}` beside
@@ -953,6 +984,10 @@ moment a write failed until the log can be written again, for deployments where 
 `/metrics` and `GET /v1/admin/stats` stay readable. While closed, one request a second
 writes a probe line (`"protocol": "audit"`, `"method": "PROBE"`) to see whether the log works again. The request
 whose line failed was already served, and its line is lost. `"audit_fail": "closed"` needs `audit_log`.
+Under `"closed"`, `GET /readyz` is 503 (`audit-unavailable`, retryable) from the first failed write until the log can
+be written again, so a load balancer takes the node out; it probes the log like a request does. Each entry is
+written with one `write` call; when a write fails, the next entry starts on a new line, so a line cut by a full
+volume stays one unparsable fragment and is not glued to the entry after it.
 
 | `protocol` | What a line is |
 |---|---|
@@ -1042,8 +1077,8 @@ a tenant declared an attribute `many`). A version that does not know the level o
 refuses to start on the directory and names the version to use:
 
 ```text
-data/memory was written by 0.5.2 (format 3); this is 0.5.0 (format 2) and does not know that
-format: start 0.5.2 or a newer version, or restore the backup taken before the upgrade
+data/memory was written by 0.5.4 (format 3); this is 0.5.0 (format 2) and does not know that
+format: start 0.5.4 or a newer version, or restore the backup taken before the upgrade
 ```
 
 From 0.5.0 the level is 2: a version that opens a directory written at a lower level (or by

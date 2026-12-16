@@ -56,7 +56,7 @@ fn setup(name: &str) -> T {
         // seq 7 is hidden by the rows rule and holds the extremes; seq 1 and 2 hold the largest decimals.
         let mut f = json!({"amount": format!("{}.25", i - 5), "qty": if i == 7 { 1000 } else { i * i }, "secret": "99.00",
             "show": if i == 7 { "n" } else { "y" }, "pinned": i % 2 == 0, "opened": format!("2026-{:02}-15", i), "ratio": i as f64 / 2.0,
-            "big": if i <= 2 { "90000000000000000000000000000000000000" } else { "1" }, "body": format!("b{}", 10 - i)});
+            "big": match i { 1 => "90000000000000000000000000000000000000", 2 => "30000000000000000000000000000000000000", _ => "1" }, "body": format!("b{}", 10 - i)});
         if i % 3 == 0 {
             f["weight"] = json!(format!("{i}.50"));
         }
@@ -160,7 +160,11 @@ fn a_masked_hidden_or_unsuitable_field_is_refused() {
 #[test]
 fn a_sum_that_does_not_fit_is_an_error_not_a_wrapped_number() {
     let t = setup("agg-overflow");
-    // decimal(38,0): two nodes of 9e37 add up to 1.8e38, above 2^127 - 1 (about 1.7e38).
+    // decimal(38,0): 9e37 and 3e37 add up to 1.2e38: inside i128 (about 1.7e38), but 39 digits,
+    // which a numeric(38) client cannot take (issue 277).
+    let (s, d) = status(&t, "aggregate=sum:big&limit=2");
+    assert_eq!(s, 422, "{d}");
+    assert!(d.contains("does not fit 38 digits"), "{d}");
     let (s, d) = status(&t, "aggregate=sum:big&limit=50");
     assert_eq!(s, 422);
     assert!(d.contains("aggregate overflow"), "{d}");

@@ -889,6 +889,29 @@ pub fn normalize(q: &str) -> String {
             "SELECT table_catalog AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name AS \"TABLE_NAME\", column_name AS \"COLUMN_NAME\", ordinal_position AS \"KEY_SEQ\", constraint_name AS \"PK_NAME\" FROM information_schema.key_column_usage WHERE {w} ORDER BY table_name, constraint_name, ordinal_position"
         );
     }
+    // pgJDBC's type cache (`getTypeInfo` at connect): `typinput = 'array_in'::regproc` says a
+    // type is an array. The projection has no `typinput` column and no array types in
+    // `pg_type` (`typelem` is 0 everywhere), so the condition is the one `typelem`/`typlen`
+    // describe (PostgreSQL 16, 53.65 "pg_type": typelem, typlen = -1 for varlena arrays).
+    let array_in = "typinput OPERATOR(pg_catalog.=) 'pg_catalog.array_in'::regproc";
+    if flat.contains(array_in) {
+        return flat.replace(array_in, "(typelem <> 0 AND typlen = -1)");
+    }
+    // pgJDBC's getBestRowIdentifier: the columns of the table's primary key (the driver expands
+    // the key array with `_pg_expandarray` and `(i.keys).x`, which the projection does not
+    // have). Same columns, taken from the primary key constraint of `key_column_usage`.
+    if flat.contains("(i.keys).x") && flat.contains("i.indisprimary") && flat.starts_with("SELECT a.attname, a.atttypid, atttypmod FROM") {
+        let mut w = "true".to_string();
+        if let Some(p) = param_after("n.nspname OPERATOR(pg_catalog.=)").filter(|p| !p.is_empty()) {
+            w += &format!(" AND n.nspname = {p}");
+        }
+        if let Some(p) = param_after("ct.relname OPERATOR(pg_catalog.=)").filter(|p| !p.is_empty()) {
+            w += &format!(" AND ct.relname = {p}");
+        }
+        return format!(
+            "SELECT a.attname, a.atttypid, a.atttypmod FROM pg_catalog.pg_class ct JOIN pg_catalog.pg_attribute a ON ct.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON ct.relnamespace = n.oid WHERE {w} AND a.attname IN (SELECT k.column_name FROM information_schema.key_column_usage k WHERE k.table_schema = n.nspname AND k.table_name = ct.relname AND k.constraint_name LIKE '%\\_pkey') ORDER BY a.attnum"
+        );
+    }
     let pre = "IN (SELECT pg_catalog.pg_partition_ancestors('";
     if let Some(a) = flat.find(pre) {
         let rest = &flat[a + pre.len()..];

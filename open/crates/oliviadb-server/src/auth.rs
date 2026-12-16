@@ -65,6 +65,9 @@ pub struct JwtConfig {
     pub jwks_cache: JwksCache,
     /// The issuer's key set fetched from a URL, instead of `jwks_file`.
     pub jwks_remote: Option<std::sync::Arc<RemoteJwks>>,
+    /// The teams an operator with `memory_audit` may state for a principal that has no API key
+    /// (`crate::memory_view`); none listed: none may be stated.
+    pub view_teams: Vec<String>,
 }
 
 /// The keys last read from [`JwtConfig::jwks_file`], shared by the clones of a configuration.
@@ -300,6 +303,15 @@ fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Whether a tenant and a principal can name storage without overlapping another's: native keys are
+/// `NATIVE tenant 0 aggregate 0 ...` and memory keys use the control bytes 0 and 1 as separators, so a
+/// name that holds them (a JWT claim, an `api_keys` entry) could be read as part of another tenant's
+/// prefix. The memory crate's own check is used, so the rule is the same everywhere
+/// (`StateStore::validate_identity`: non-empty, without bytes 0 and 1).
+pub fn check_identity(tenant: &str, principal: &str) -> Result<(), String> {
+    oliviadb_memory::state::StateStore::validate_identity(tenant, principal).map_err(|e| e.to_string())
+}
+
 /// Whether two digests are equal, in time that does not depend on where they differ: the
 /// bytes are folded together with no early exit (`ring`'s own constant-time comparison is
 /// deprecated for use outside `ring`).
@@ -522,6 +534,7 @@ impl JwtConfig {
                 None,
             ),
         };
+        check_identity(&tenant, &principal).map_err(|e| Unauthorized(format!("token: {e}")))?;
         let mut scopes: Vec<String> = cl["scope"].as_str().map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
         if let Some(v) = cl["scp"].as_array() {
             scopes.extend(v.iter().filter_map(|x| x.as_str().map(String::from)));

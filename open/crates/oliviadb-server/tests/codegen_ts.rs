@@ -185,6 +185,48 @@ fn typed_typescript_code_of_optional_fields() {
     eprint!("{}", String::from_utf8_lossy(&o.stdout));
 }
 
+/// OliviaDB/oliviadb#270: the generated JSON Schemas accept what the server accepts (`null` for an
+/// optional field, a 64-bit integer as a string) and refuse what it refuses, checked with ajv
+/// (the SDK workspace's own `node_modules`; skipped without it, unless OLIVIADB_REQUIRE_CLIENTS=1).
+#[test]
+fn typed_typescript_json_schemas_accept_the_values_the_server_accepts() {
+    const LEDGER: &str = r#"schema ledger version 1
+aggregate Account {
+  key id: string(8)
+  1 name: string(20)
+  2 balance: decimal(9,2)
+  3 nickname: string(12) optional
+  4 visits: int64 optional
+  5 tries: uint32 optional
+  6 age: int32 optional
+  7 tier: enum { gold = "gold", basic = "basic" } optional
+}
+"#;
+    let Some((sdk, _tsc_bin)) = js_sdk() else { return };
+    let ajv = sdk.join("../node_modules/ajv/package.json");
+    if !ajv.is_file() {
+        assert!(std::env::var("OLIVIADB_REQUIRE_CLIENTS").as_deref() != Ok("1"), "OLIVIADB_REQUIRE_CLIENTS=1 and ajv is not at {}", ajv.display());
+        eprintln!("ajv is not at {}: the generated JSON Schemas are NOT tested", ajv.display());
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oliviadb-ts-jsonschema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules/@olivia-db")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&sdk, dir.join("node_modules/@olivia-db/client")).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\": \"module\", \"private\": true}\n").unwrap();
+    generate(LEDGER, None, &dir, "ledger.ts");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dsl/json_schema.mjs"), dir.join("prog_json_schema.mjs")).unwrap();
+    // `require` of ajv resolves from the SDK workspace (`createRequire` of a file there).
+    let from = sdk.join("../package.json");
+    let o = Command::new("node").arg("prog_json_schema.mjs").arg(&from).current_dir(&dir).output().unwrap();
+    ok(&o, "node prog_json_schema.mjs");
+    eprint!("{}", String::from_utf8_lossy(&o.stdout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn typed_typescript_code_of_sum_min_and_max() {
     let Some((sdk, tsc_bin)) = js_sdk() else { return };

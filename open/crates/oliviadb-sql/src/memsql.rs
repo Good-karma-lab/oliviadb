@@ -26,7 +26,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_RESULT_ROWS: usize = 1000;
 
 fn col(name: &str, ty: SqlType, not_null: bool) -> Column {
-    Column { name: name.into(), ty, src: ColSrc::Field(name.into()), attr: None, mask: None, pdata: false, not_null }
+    Column { name: name.into(), ty, src: ColSrc::Field(name.into()), attr: None, mask: None, pdata: false, not_null, enum_members: vec![] }
 }
 
 fn table(oid: u32, name: &str, columns: Vec<Column>) -> Table {

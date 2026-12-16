@@ -263,6 +263,13 @@ fn bind_key(program: &str, dbd: &str, segment: &str) -> Vec<u8> {
     key(&[b"bind/", program.as_bytes(), &[0], dbd.as_bytes(), &[0], segment.as_bytes()])
 }
 
+/// The key, in a tree that holds the layout registry, of the schema deployed with
+/// `oliviadb schema apply` and `oliviadb migrate` (what [`System::deployed_schema`] reads).
+/// A server that serves native aggregates from the tree reads it at its start (#291).
+pub fn deployed_schema_key() -> Vec<u8> {
+    key(&[b"schema"])
+}
+
 impl System {
     /// Keep the layout registry in a tree of its own (an HA node's replicated layout
     /// class) instead of the stores' catalogs.

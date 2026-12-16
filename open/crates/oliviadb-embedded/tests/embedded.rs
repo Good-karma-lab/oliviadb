@@ -71,6 +71,34 @@ fn an_ndjson_fixture_seeds_through_the_profile() {
     assert!(s.load_ndjson("{oops\n").unwrap_err().contains("fixture line 1"));
 }
 
+/// OliviaDB/oliviadb#269: the default `txn scope aggregate` refuses a transaction that writes two
+/// aggregate records (403, nothing applied), so a fixture of several roots was refused whole.
+#[test]
+fn a_multi_root_fixture_loads_under_txn_scope_aggregate() {
+    let schema = SCHEMA.replace("  txn scope cross\n", "");
+    let e = Embedded::open(&schema).unwrap();
+    let s = e.fresh_tenant("svc");
+    // The refusal the loader answers: a transaction of two roots is 403.
+    let two = [
+        json!({"op":"insert","path":"Account/A1","fields":{"balance":"1.00","status":"open","owner":"Ada"}}),
+        json!({"op":"insert","path":"Account/A2","fields":{"balance":"2.00","status":"open","owner":"Ada"}}),
+    ];
+    assert_eq!(s.txn(two.to_vec()).unwrap_err().status, 403);
+    assert_eq!(s.get("/v1/aggregates/Account/A1").unwrap_err().status, 404, "nothing was applied");
+    let mut text = String::new();
+    for i in 0..40 {
+        text.push_str(&format!(
+            "{{\"op\":\"insert\",\"path\":\"Account/R{i:02}\",\"fields\":{{\"balance\":\"{i}.00\",\"status\":\"open\",\"owner\":\"Ada\"}}}}\n"
+        ));
+    }
+    assert_eq!(s.load_ndjson(&text).unwrap(), 40);
+    assert_eq!(s.get("/v1/aggregates/Account/R00").unwrap()["fields"]["balance"], "0.00");
+    assert_eq!(s.get("/v1/aggregates/Account/R39").unwrap()["fields"]["balance"], "39.00");
+    // A refusal that is not about roots still names the first line of its transaction.
+    let bad = s.load_ndjson("{\"op\":\"insert\",\"path\":\"Account/Z1\",\"fields\":{\"balance\":\"1.00\",\"status\":\"nope\",\"owner\":\"x\"}}\n").unwrap_err();
+    assert!(bad.contains("fixture lines from 1") && bad.contains("422"), "{bad}");
+}
+
 const OPTIONAL: &str = r#"schema people version 1
 aggregate Person {
   key id: string(8)

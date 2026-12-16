@@ -78,8 +78,11 @@ It prints three answers (your versions and layout id differ):
 * `/healthz` needs no key: it answers as soon as the server is up.
 * In `/v1/aggregates/Shelf/first`, `Shelf` is the aggregate type of the schema and `first` the
   record's key. A child is addressed below its parent: `Shelf/first/Book/9780000000017`.
-* `POST` creates the record (201; 409 when it exists), `GET` reads it, `PATCH` changes fields, `PUT` writes the whole node (an insert when it does not exist, 201; an
-  update when it does, 200; each under its own grant, as `put` in `POST /v1/txn`),
+* `POST` creates the record (201; 409 when it exists), `GET` reads it, `PATCH` changes fields, `PUT` is an insert when the node does not exist (201; every required field must be in the body) and an
+  update when it does (200; each under its own grant, as `put` in `POST /v1/txn`). The update **merges**, as `PATCH`
+  does: fields the body leaves out keep their values (an optional field is cleared by sending `null`, not by leaving
+  it out), and only the fields in the body are checked against the `update` grant. The same body can therefore be 422
+  (a required field missing) when the node does not exist and 200 when it does,
   `DELETE` removes it with everything below it.
 * The answer names the record (`path`, `key`), its `fields`, the `layout` the fields were
   decoded with, and the `version` it was read at (a transaction time; pass it as `?as_of=` to
@@ -186,6 +189,19 @@ under agent PSBs. Contract: [`spec/oliviadb-api.openapi.json`](spec/oliviadb-api
 the MCP tools' arguments and responses their structured results (a test fails when the file is
 stale).
 
+**Generated clients.** The document passes `openapi-generator validate` and generates clients
+(Go, TypeScript, Python and Java were tried with openapi-generator 7) without errors. The `{path}`
+of `/v1/aggregates/{path}` has slashes (`Customer/B0001/Account/1`); a generated client
+percent-encodes the whole value (`Customer%2FB0001%2FAccount%2F1`), and the server accepts that,
+as well as the plain form (a key part that has a slash of its own is encoded first, `a%2Fb`, and
+then with the whole value, as `a%252Fb`). `POST /v1/txn` has typed operations (`TxnOp`, one schema
+per `op`, discriminated by `op`) and results (`TxnResult`: `op`, `path`, `deleted`, `values` of an
+`add`, `value` of a `read`). Versions are decimal strings in answers (an integer up to 2^53 - 1
+would be a number: no real version is that small, they are the commit time in milliseconds
+shifted left by 16 bits). The document is the same for every database: it carries no domain
+types; a client that wants them is generated from the schema (`oliviadb generate`, [typed
+clients](typed-clients.md)).
+
 ### One implementation, two transports
 
 Each request is authenticated, becomes a session of the caller's identity over the
@@ -254,8 +270,8 @@ The clients take every node's URL (`OliviaDbClient(["https://a:8443", "https://b
 Errors: `application/problem+json` (RFC 9457) with `retryable`; 401 unauthenticated, 403
 tool not granted or confirmation missing, 404 not found or not visible (the same), 409
 version conflict, 412 not yet visible, 413 body over 1 MiB, 422 invalid, 429 over the
-quota or the request rate (`rate-limited`: by default 1 000 requests a second from one
-address and 500 of one caller, `http_limits` in `spec/server-limits.md` 8), 503 unavailable
+quota or the request rate (`rate-limited`: by default 20 000 requests a second from one
+address and 10 000 of one caller, `retry-after-ms` gives the exact wait, `http_limits` in `spec/server-limits.md` 8), 503 unavailable
 (or `busy`: more requests in work than `http_limits.max_blocking`), 504 outcome unknown. Data responses carry `Cache-Control: private,
 no-store`.
 
@@ -464,7 +480,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   limit), `after` (the `next` of the previous page, or the key of any node of the listing), `prefix` (the first key parts), `to`
   (through these first key parts: the listing ends before the first node whose first key
   parts sort after them in listing order, so `after` and `to` together read a key range, a
-  week of transactions for instance). `?as_of=<version>` reads as of a version when the profile says `as_of allowed`.
+  week of transactions for instance). `?as_of=<version>` reads as of a version when the profile says `as_of allowed`. A version is the commit time in milliseconds since 1970 shifted left by 16 bits, with a counter in the low bits (`(ms << 16) | 0xFFFF` is the newest version at or before the millisecond `ms`): a version whose time has passed with no commit since is answered with the newest state (the state at that time), and only a version of a time still to come is 412 `not-yet-visible`; a version older than the history kept is 410.
   **`next` is the text of the last key shown**, in the form the path uses for that level
   (key parts separated by commas, percent-encoded; `~<ordinal>` for an ordered twin, such as
   `~04`; `<key>~<ordinal>` for a twin with a key), and `null` when the listing ended. It is a
@@ -510,7 +526,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   second) from the change journal. `GET /v1/lookup/<index>?key=<parts>` (a `lookup
   <index> -> <aggregate>` grant; `key` the first parts, separated by commas) gives the
   nodes, each with its record and the record's root as the caller's `get` grant shows it
-  (records rows hide are left out); for an asynchronous index also `applied_through` (the
+  (records rows hide are left out); a page is 100 hits by default (`limit`, 1 to 1000), and a page that does not end the index has a `next` to send back as `after`: a client that wants every hit follows it until there is none (the typed clients' `lookup` of an index that is not unique does, the Rust one since 0.5.4); for an asynchronous index also `applied_through` (the
   version applied) and `pending` (newer changes not applied yet).
 * **Listing indexes.** `listing index [include (fields)]` on a type (`spec/schema.md` 4.8)
   keeps an entry per node of the type, its key the node's path, in the children's key
@@ -575,8 +591,11 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   to one account with `check` on its status are all accepted,
   `open/crates/oliviadb-server/tests/native_check.rs`). Each field of `where` is a value
   (equal) or one comparison, `{"balance": {"ge": "0.00"}}` with `eq`, `ne`, `gt`, `ge`, `lt`
-  or `le`: numbers by value (a decimal at the field's scale at most), strings, dates and
-  timestamps by their text in the form the node shows them, a boolean, an enum member,
+  or `le`: numbers by value (a decimal at the field's scale at most), strings by their text, dates
+  as days (`YYYY-MM-DD`) and timestamps as instants (RFC 3339 date-time: any fraction of up to
+  nine digits, `Z` or an offset, so `2026-12-15T16:03:06+01:00` is `15:03:06Z`; a bound
+  `...05Z` is before a stored `...05.311754Z`), and a value that is not a date or a timestamp
+  is 422 (also in the `where` of a listing), a boolean, an enum member,
   bytes and a reference only with `eq` and `ne` (422 otherwise). All fields of one `where`
   must hold. A transaction of `check` operations alone writes nothing: it answers `"version": 0`. A check reads the node as the transaction sees it, after the operations before
   it, needs the `get` grant, refuses a field the profile masks or does not show (403: the
@@ -629,7 +648,7 @@ callers' access profiles (`spec/schema.md` 6). Code: `open/crates/oliviadb-serve
   then destroys the key: every copy of the record's data, in history and logs and in backups made after
   the erasure, is unreadable from then on (a backup of the keys taken earlier still holds the key:
   expire such backups on your retention schedule). Reads as of an earlier version find nothing; the change
-  stream reports the record's nodes as deleted with `"erased": true` and no fields.
+  stream reports the record's nodes as deleted with `"erased": true` and no fields, with the node's `path`, `type` and `node_key` (over the native protocol too: the frame has no node to carry them, so they follow `parent`, spec `native-protocol.md` 6.2): a consumer that resumes from a position before the erasure reads this record, takes the position and goes on.
   Index entries hold their parts in clear: the erasure deletes them, their earlier
   versions go with the history window.
 * **History.** Versions are kept for the longest `history` of the served aggregates, at

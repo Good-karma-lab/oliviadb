@@ -54,7 +54,7 @@ pub fn run_export(argv: &[String], out: &mut dyn Write) -> Result<i32, String> {
     let out_file = out_file.ok_or("--out is required")?;
     let key = read_key(key_file)?;
     let mut api = HttpApi::new(&server, &key, ca.as_deref())?;
-    let opts = ExportOptions { aggregate, tree, as_of, page: page.unwrap_or(100), ..ExportOptions::default() };
+    let opts = ExportOptions { aggregate, tree, as_of, page: page.unwrap_or(100), page_explicit: page.is_some(), ..ExportOptions::default() };
     let started = std::time::Instant::now();
     let to_stdout = out_file.as_os_str() == "-";
     let rep = if to_stdout {

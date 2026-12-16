@@ -594,3 +594,73 @@ fn the_first_schema_served_is_deployed_before_any_write() {
     assert!(e.contains("Account.balance") || e.contains("Account"), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Issue 291: after an offline schema step (`oliviadb schema apply`, `oliviadb migrate`) a server
+/// started with the older schema file refuses to start, naming the versions, instead of serving
+/// version 1 over a store at version 2. The record the step writes is the registry's `schema`
+/// (docs/migrations.md); the server compares its file with it.
+#[test]
+fn a_server_refuses_a_schema_file_older_than_an_offline_step_deployed() {
+    let d = std::env::temp_dir().join(format!("oliviadb-server-native-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let v1 = "schema s version 1\naggregate Account {\n  key n: string(8)\n  1 balance: decimal(18,2)\n}\nprofile p for service \"svc\" {\n  get Account/{n}\n  insert Account\n}\n";
+    let v2 = v1.replace("version 1", "version 2").replace("  1 balance: decimal(18,2)\n", "  1 balance: decimal(18,2)\n  2 balance_v2: decimal(18,4)\n");
+    let app = |schema: &str| {
+        let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-7"))).unwrap());
+        App::new(Core::new(mem), AuthConfig { jwt: None, api_keys: vec![] }, Arc::new(MemoryOnly))
+            .with_profiles(AccessProfiles::new(oliviadb_schema::load(schema).unwrap(), false).unwrap())
+            .with_native_data()
+    };
+    drop(app(v1).unwrap());
+    // Server stopped: the offline step moves the store's tree to version 2.
+    let mig = d.join("migrations");
+    std::fs::create_dir_all(&mig).unwrap();
+    std::fs::write(mig.join("V001_balance_v2.olv"), &v2).unwrap();
+    let items = oliviadb_ops::migrate_cmd::read_items(&mig).unwrap();
+    let store = d.join("state");
+    let cfg = oliviadb_ops::migrate_cmd::Config { store: Some(&store), api: None, opts: oliviadb_backfill::Options::default(), allow_breaking: false };
+    let (lines, _) = oliviadb_ops::migrate_cmd::run_items(&items, cfg, &mut |_| {}, None).unwrap();
+    assert_eq!(lines[0].status, "applied");
+    let e = app(v1).err().expect("the old schema file is refused at start");
+    assert!(e.contains("version 1") && e.contains("version 2") && e.contains("older"), "{e}");
+    drop(app(&v2).unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue 255: `string(n)` is at most n bytes of UTF-8 (docs/schema-language.md) for a key part as
+/// for a field: a new node whose key part is longer is 422 with `field` and `limit`, on a root
+/// and on a child; a key of exactly n bytes, and a multi-byte one that fits, are written.
+#[test]
+fn a_string_key_part_longer_than_its_type_is_refused_on_insert() {
+    let d = std::env::temp_dir().join(format!("oliviadb-server-native-keylen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let s = "schema s version 1\naggregate Customer {\n  key id: string(12)\n  1 name: string(40)\n  child Order [ref: string(4)] unique {\n    1 total: decimal(12,2)\n  }\n}\nprofile p for service \"svc\" {\n  get Customer/{id}/**\n  insert Customer\n  insert Customer/{id}/Order\n}\n";
+    let caller = oliviadb_server::auth::Caller {
+        key_id: None,
+        identity: Identity { tenant: "acme".into(), principal: "svc".into(), teams: vec![], profiles: vec![Profile::Read, Profile::Memory] },
+        user: None,
+        attrs: HashMap::new(),
+        method: "api-key",
+    };
+    let mem = Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-7"))).unwrap());
+    let app = App::new(Core::new(mem), AuthConfig { jwt: None, api_keys: vec![] }, Arc::new(MemoryOnly))
+        .with_profiles(AccessProfiles::new(oliviadb_schema::load(s).unwrap(), false).unwrap())
+        .with_native_data()
+        .unwrap();
+    let q = std::collections::BTreeMap::new();
+    let run =
+        |m: &str, p: &str, body: &str| oliviadb_server::native::handle(&app, &caller, m, p, &q, body.as_bytes()).unwrap().map_err(|p| (p.status, p.detail));
+    let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let (st, e) = run("POST", &format!("/v1/aggregates/Customer/{long}"), r#"{"fields": {"name": "k"}}"#).unwrap_err();
+    assert_eq!(st, 422, "{e}");
+    assert!(e.contains("Customer.id") && e.contains("at most 12"), "{e}");
+    run("POST", "/v1/aggregates/Customer/ABCDEFGHIJKL", r#"{"fields": {"name": "k"}}"#).unwrap();
+    let (st, e) = run("POST", "/v1/aggregates/Customer/ABCDEFGHIJKL/Order/12345", r#"{"fields": {"total": "1.00"}}"#).unwrap_err();
+    assert_eq!((st, e.contains("Order.ref")), (422, true), "{e}");
+    run("POST", "/v1/aggregates/Customer/ABCDEFGHIJKL/Order/1234", r#"{"fields": {"total": "1.00"}}"#).unwrap();
+    // Bytes, not characters: four 2-byte characters are 8 bytes.
+    let (st, _) = run("POST", "/v1/aggregates/Customer/%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9", r#"{"fields": {"name": "k"}}"#).unwrap_err();
+    assert_eq!(st, 422);
+    run("POST", "/v1/aggregates/Customer/%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9", r#"{"fields": {"name": "k"}}"#).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

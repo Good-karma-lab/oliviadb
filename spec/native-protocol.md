@@ -319,12 +319,22 @@ request never silently stops short: a range is read to its end by following `nex
 `next` is bound to the range it came from (422 for an `after` outside it).
 
 **`count=true`** answers one JSON object `{"index", "count", "scanned", "next", "version"}`
-instead of the results: `limit` is the number of entries examined (1 to 1000, default 100), `count`
-those among them the caller may see, `scanned` how many were examined, `next` as above (null at
-the end of the range). The count of a longer range is the sum over its pages, which a
+instead of the results: `limit` is the number of hits to count (1 to 1000, default 100), a hit
+being an entry the caller may see; `count` is how many were found, and `scanned` equals `count`:
+the number of entries examined, and where a hidden entry lay, are not told, as they would show
+entries the profile hides. The server still examines at most 10 000 entries for one request,
+skipping hidden ones. `next` is as above (null at the end of the range): it is present when `limit`
+hits were found or the 10 000 were spent, and a `next` that follows an entry the caller was not
+shown is opaque or sealed for the caller and the index (valid until the server restarts), so it
+does not carry the indexed values. The count of a longer range is the sum over its pages, which a
 client reads at one `as_of` version. A count is a JSON answer on the native protocol too (the
 request is the same, the answer is JSON, not ROWS). The caller needs the `lookup` grant, as for the
 results.
+
+A lookup over an index with a field the caller's profile does not show as stored (masked, left out
+by `except` or `fields`, or with no `get` grant) is refused with 403, as `where` and `check` refuse
+such a field, because the value asked for would be confirmed by a hit. This holds for results and
+for `count=true` alike.
 
 ### 4.6 Filters and counts over a listing
 
@@ -638,11 +648,17 @@ are read over HTTP. A CHANGE body is one record of the change stream:
 ```
 change  = cflags:u8  position:str  version:u64  op:u8  id:16 bytes  parent:str  [before]  [after]
 cflags  : bit 0 before present, bit 1 after present, bit 2 erased (the data subject's key is
-          destroyed; then neither is present)
+          destroyed; then neither is present, and the node's identity follows `parent`:
+          path:str  type:str  node_key:str, the HTTP record's `path`, `type` and `node_key`
+          (the key's JSON object as text); the record has no `layout`)
 op      : 1 insert, 2 replace, 3 delete
 before, after = node      ; at depth 0, its own component, the fields as written: the
                           ; descriptor's defaults do not apply to change records
 ```
+
+An erased record is delivered like any other (`op` is 3, delete) and a consumer that resumes
+from a position before the erasure gets past it; it has no `before` or `after`, as the HTTP
+record `"erased": true` has none.
 
 `id` is the record's `key` of the HTTP stream (its 16 bytes, which the HTTP record shows in
 hexadecimal). `parent` is the canonical path of the node's parent. The collection, type, key

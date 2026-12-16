@@ -75,9 +75,9 @@ For a node type `T` (an aggregate root or a child type):
 
 | item | Rust | Java | TypeScript | Python |
 |---|---|---|---|---|
-| model: fields and, for tree reads, child collections | `struct Customer { id, name, .., accounts: Vec<Account>, cards: Vec<Card>, notes: Vec<Note> }` | `record Customer(String id, String name, .., List<Account> accounts, .., Path path)` (the last component is the node's own path, section 4) | `interface Customer { id: string; name: string; ..; accounts?: Account[] }` | `@dataclass(frozen=True) class Customer: id: str; name: str; ..; accounts: list[Account]` |
+| model: fields and, for tree reads, child collections | `struct Customer { id, name, .., accounts: Vec<Account>, cards: Vec<Card>, notes: Vec<Note> }` | `record Customer(String id, String name, .., Children<Account> accounts, .., Path path)` (the last component is the node's own path, section 4) | `interface Customer { id: string; name: string; ..; accounts?: Account[] }` | `@dataclass(frozen=True) class Customer: id: str; name: str; ..; accounts: list[Account]` |
 | key | `CustomerKey { id }` | `Customer.Key(String id)` | `{ id: string }` | `Customer.Key(id=...)` |
-| node path (one node) | `CustomerPath` | `CustomerPath` | `CustomerRef` | `CustomerPath` |
+| node path (one node) | `CustomerPath` | `CustomerPath` | `CustomerPath` | `CustomerPath` |
 | collection path (a type under a parent) | `Coll<Account>` | `AccountColl` | `AccountColl` | `AccountColl` |
 | description the runtime decodes and writes the type by | not generated (derives and impls) | `Customer.TYPE`, a `ModelType` built from `FieldType` descriptors (`FieldType.string(16)`, `FieldType.INT32`, ..): `ModelType.of(name, layoutId).key(..).field(n, name, type).child(..).build(row -> new Customer(..))` | not generated (the module's table) | not generated (the dataclass's table) |
 | patch (fields to set, numbers to add) | `AccountPatch` | `Account.Patch` | `AccountPatch` | `Account.Patch` |
@@ -108,8 +108,10 @@ case's fields with it, as the network API requires.
 TypeScript `T | null`, Python `T | None`. The server sends `null` for an absent field; a member
 that is missing from the answer reads as absent too. A field that an older layout lacks and that
 is optional now reads as absent. `New<T>` takes the optional field as the "maybe" type and
-leaves an absent one out (Java's `newNode(..)` builder leaves an optional field not set absent,
-where it sets a required one to its type's default). A patch tells three things apart for an
+leaves an absent one out (Java's `newNode(..)` builder leaves an optional field not set absent;
+a required field not set is an error: `build()` throws `IllegalStateException` naming each such
+field, and the builder fills no default, no `""`, `0`, epoch or first enum member, as the Rust,
+TypeScript and Python types do not offer a `New` without it). A patch tells three things apart for an
 optional field: leave (not named), set (a value) and **clear**: Rust `AccountPatch::new().clear_nick()`,
 Java `Account.Patch.clearNick()`, TypeScript `{ set: { nick: null } }`, Python
 `Account.Patch(nick=None)` (the patch's fields default to the sentinel `UNSET`, so `None` is a
@@ -170,7 +172,7 @@ does not let the operation change (it does not compile, or for Python is absent)
 the transaction is one `POST /v1/txn`. Reads inside the closure (`t.get`) are sent at once
 and record the version they read; `t.update_checked(node, f)` reads the node, applies `f`
 to the model, and sends the difference with `unchanged since` that version (412 when another
-writer changed it; the SDK retries the closure, by default three times, only on 412).
+writer changed it; the SDK retries the closure, by default three times, only on 412; in Python `with db.txn() as t:` runs its block once and raises the 412, and `db.run_txn(f)` is the form that retries).
 
 A precondition on a value: `t.check(node, where)` (`where`: field and value, or field and one
 of `eq`, `ne`, `gt`, `ge`, `lt`, `le` with a value, built from the node's generated field
@@ -181,8 +183,7 @@ the members `field` and `op` is the answer of a `check`, not a race, and is rais
 A field the profile masks or hides is not offered by the generated `where`; sending it is 403.
 
 A number taken inside the transaction: `t.update(node, patch)` with an `add` returns, besides
-the operation, a **bound value** for each added field (`t.update(account, patch.add_next_seq(1))
-.bind("next_seq")`, spelled alike in the four languages as the SDK's naming allows), which can
+the operation, a **bound value** for each added field (Rust `t.update_as(account, patch.add_next_seq(1), "s", "next_seq")?`, Python `t.update_as(account, patch, "s", "next_seq")`, TypeScript `t.updateAs(account, patch, "s", "nextSeq")`: a name for the value and the field's name as a string, so a wrong field is refused when the transaction runs; Java `t.updateAs(account, p -> p.addNextSeq(1), Ledger.Added.NEXT_SEQ)`: a typed field handle, so a field that cannot be bound does not compile), which can
 be a key part of a later node path of the same closure (`account.child(Entry.key(seq))`). The
 SDK sends `"as"` on the update and `$name` as that path segment (`POST /v1/txn`); the answer of
 the update holds the new values (`values`). No read is made, so no `unchanged` precondition and
@@ -198,7 +199,7 @@ value is a number, a key part of an integer or decimal type.
   `native-protocol.md` 5). The same read therefore gives equal models over both, and the
   layout check is one. Rust's `get(..).rows()` gives the rows themselves, undecoded.
 * **Java runtime interface 2.** Generated Java code names the release of the generator and the
-  runtime interface number it was written for (`ModelType.requireRuntime("0.5.2", 2)`, checked
+  runtime interface number it was written for (`ModelType.requireRuntime("0.5.4", 2)`, checked
   when the generated class loads); a runtime of another interface number refuses it, naming both,
   so code generated by an older `oliviadb` is regenerated, never half-working. Number 2 is the
   shape of this section: descriptors built by `ModelType.of(..)` and `FieldType` (the ten-argument
@@ -262,7 +263,7 @@ let any: oliviadb::Node = db.get_untyped(oliviadb::Path::root("Customer").key(["
 ### Java
 
 ```java
-var db = new BankHttpDb(OliviaDbClient.builder(uri).apiKey(key).build());   // BankNativeDb(NativePool.tcp(..)) for the native protocol
+var db = new BankDb(OliviaDbClient.builder(uri).apiKey(key).build());   // BankHttpDb and BankNativeDb are generated only for a profile that grants a watch (section 2)
 // 1
 Customer c = db.get(Customer.key("42")).tree().send();
 c.accounts().forEach(a -> System.out.println(a.number() + " " + a.balance()));

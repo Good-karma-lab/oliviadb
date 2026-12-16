@@ -7,11 +7,23 @@
 # `codesign --options runtime --timestamp`, `xcrun notarytool submit --wait`. A bare Mach-O
 # cannot be stapled: Gatekeeper fetches the ticket online at first launch.
 # Environment: MACOS_CERT_P12 (base64), MACOS_CERT_PASSWORD, APPLE_API_KEY_P8 (base64),
-# APPLE_API_KEY_ID, APPLE_API_ISSUER_ID, APPLE_TEAM_ID. Without MACOS_CERT_P12 it says so and
-# signs nothing (forks, pull requests); with it every step must succeed.
+# APPLE_API_KEY_ID, APPLE_API_ISSUER_ID, APPLE_TEAM_ID. With MACOS_CERT_P12 every step must
+# succeed. Without it the script FAILS (exit 1): a release must never publish unsigned binaries
+# with a green step. A private or fork build that may stay unsigned says so with
+# OLIVIADB_UNSIGNED_OK=1 (the release workflow sets it everywhere but in the public repository):
+# the script then prints "UNSIGNED BUILD", writes UNSIGNED.txt into DIR (it ends up in the
+# archive) and exits 0.
 set -eu
-DIR=$1
-if [ -z "${MACOS_CERT_P12:-}" ]; then echo "sign-notarize: no certificate configured, binaries stay ad-hoc signed"; exit 0; fi
+DIR=${1:?usage: sign-notarize.sh DIR}
+if [ -z "${MACOS_CERT_P12:-}" ]; then
+  if [ "${OLIVIADB_UNSIGNED_OK:-}" = "1" ]; then
+    echo "sign-notarize: UNSIGNED BUILD: no certificate configured and OLIVIADB_UNSIGNED_OK=1; the binaries stay ad-hoc signed and are not notarised"
+    printf '%s\n' "These macOS binaries are not signed with a Developer ID and not notarised (a private or fork build)." > "$DIR/UNSIGNED.txt"
+    exit 0
+  fi
+  echo "sign-notarize: no certificate configured (MACOS_CERT_P12 is empty): refusing to go on, the binaries would be published unsigned. Set the signing secrets, or OLIVIADB_UNSIGNED_OK=1 for a private or fork build." >&2
+  exit 1
+fi
 : "${MACOS_CERT_PASSWORD:?}" "${APPLE_API_KEY_P8:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER_ID:?}" "${APPLE_TEAM_ID:?}"
 T=$(mktemp -d); KC="$T/sign.keychain-db"; KCPW=$(openssl rand -hex 24)
 trap 'security delete-keychain "$KC" >/dev/null 2>&1 || true; rm -rf "$T"' EXIT

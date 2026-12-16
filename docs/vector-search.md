@@ -54,7 +54,7 @@ profile catalog for service "catalog" {
 paraphrases. For semantic search, configure a [model](models.md) and omit `using lexical`
 (or name the configured model). If the selected model changes, the index is rebuilt.
 
-Using the `catalog` profile, insert `Library/Guide` with no fields and insert
+Using the `catalog` profile, insert `Library/Guide` with an empty `fields` object (`{"fields": {}}`; a body without `fields` is refused with `fields missing`) and insert
 `Library/Guide/Passage/1` with these fields:
 
 ```json

@@ -6,6 +6,20 @@ documents themselves; `COMPATIBILITY.md` maps them to releases.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-16
+
+### Fixed
+
+- `server-limits.md` 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries `retry-after-ms` and `retry_after_ms` with the exact wait. Refs OliviaDB/oliviadb#319.
+- `native-protocol.md` 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after `parent` (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.
+- OpenAPI: `POST /v1/txn` has typed operations (`TxnOp`, one schema per `op`, discriminated by `op`) and results (`TxnResult`: `op`, `path`, `deleted`, `values`, `value`); versions are decimal strings; a schema with two types is a `oneOf` (generators refuse the array form); the `{path}` of `/v1/aggregates/{path}` may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.
+- `native-protocol.md` 4.5 and the OpenAPI: an index lookup in count mode takes `limit` as visible hits (entries the caller may see), `scanned` equals `count`, a `next` that follows an entry the caller was not shown is opaque or sealed, and a lookup on an index over a masked, excluded or not-`get`-granted field is refused with 403. Refs OliviaDB/oliviadb#302.
+- OpenAPI: `memory_feedback` says feedback is per principal and an item is credited once per principal per hour; `swarm_claim` says the claims namespace is written only by the swarm tools. Refs OliviaDB/oliviadb#302, OliviaDB/oliviadb#285.
+- `COMPATIBILITY.md`: C ABI 19 for 0.5.0, 0.5.1 and 0.5.2 (the rows said 16), with rules for ABI 18 and 19. Refs OliviaDB/oliviadb#303.
+- `sdk-dsl.md`: the Java builder refuses an unset required field and fills no default (#248); the generated forms are the ones the code generates (Java `Children<Account>`, the TypeScript node path `CustomerPath`, the bound value of an `add` in each language, `BankDb`); Python `with db.txn()` runs once. Refs OliviaDB/oliviadb#262, OliviaDB/oliviadb#264.
+- `schema.md` 4.5: a regrouped database is unloaded and reloaded with `oliviadb extract` and `oliviadb load` (there is no `oliviadb ims export` or `import`). Refs OliviaDB/oliviadb#290.
+- `schema/examples/bank.olv`: the keyed child `Txn` is declared `duplicate` (its twins are the example's intent: the core's codegen tests read them), which the warning for a keyed child with neither `unique` nor `duplicate` asked for. Refs OliviaDB/oliviadb#247.
+
 ## [0.5.2] - 2026-12-15
 
 No specification change; the compatibility row names the 0.5.2 releases.
@@ -14,6 +28,9 @@ No specification change; the compatibility row names the 0.5.2 releases.
 
 ### Fixed
 
+- `server-limits.md` 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries `retry-after-ms` and `retry_after_ms` with the exact wait. Refs OliviaDB/oliviadb#319.
+- `native-protocol.md` 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after `parent` (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.
+- OpenAPI: `POST /v1/txn` has typed operations (`TxnOp`, one schema per `op`, discriminated by `op`) and results (`TxnResult`: `op`, `path`, `deleted`, `values`, `value`); versions are decimal strings; a schema with two types is a `oneOf` (generators refuse the array form); the `{path}` of `/v1/aggregates/{path}` may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.
 - OpenAPI: the "erase a data subject" summary no longer says that every copy becomes unreadable: the key is destroyed, so the store and later backups cannot be decrypted, while an earlier backup of the keys still holds it. Refs OliviaDB/oliviadb#227
 - OpenAPI: the 200 answer of `GET /v1/aggregates/{path}` accepts the `count` and `aggregate` answers
   (`{count, scanned, next, version[, aggregate]}`), and `NativeNode` has the `next` map of a cut tree. Refs OliviaDB/oliviadb#230.
@@ -111,6 +128,9 @@ No specification change; the compatibility row names the 0.5.2 releases.
 
 ### Fixed
 
+- `server-limits.md` 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries `retry-after-ms` and `retry_after_ms` with the exact wait. Refs OliviaDB/oliviadb#319.
+- `native-protocol.md` 6.2: a CHANGE frame of an erased data subject carries the node's path, type and key after `parent` (it has no node to show them), so that a client can decode it and a consumer resumes past an erasure. Refs OliviaDB/oliviadb#308.
+- OpenAPI: `POST /v1/txn` has typed operations (`TxnOp`, one schema per `op`, discriminated by `op`) and results (`TxnResult`: `op`, `path`, `deleted`, `values`, `value`); versions are decimal strings; a schema with two types is a `oneOf` (generators refuse the array form); the `{path}` of `/v1/aggregates/{path}` may be sent percent-encoded as one value, as generated clients do. Refs OliviaDB/oliviadb#313.
 - `native-protocol.md`: `ROWS` head lists every flag bit and the order of its fields (async state, tokens, cuts).
   Refs OliviaDB/oliviadb#84.
 - `path-keys.md`: a new twin whose ordinal would exceed 1,024 bytes is refused. Refs OliviaDB/oliviadb#126.

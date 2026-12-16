@@ -119,6 +119,9 @@ pub fn read_steps(dir: &Path) -> Result<Vec<Step>, String> {
 pub struct Options {
     /// Nodes examined per page of the listing (1 to 1000).
     pub page: usize,
+    /// Whether `page` was asked for (`--page`): when not, a listing that the profile limits to fewer
+    /// nodes per call is read with that many (#263).
+    pub page_explicit: bool,
     pub dry_run: bool,
     /// Tries of a request that was answered 429/503 or not at all, and the first wait (doubled).
     pub retries: u32,
@@ -133,7 +136,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { page: 100, dry_run: false, retries: 6, backoff: Duration::from_millis(200), contention: 8, concurrency: 1 }
+        Options { page: 100, page_explicit: false, dry_run: false, retries: 6, backoff: Duration::from_millis(200), contention: 8, concurrency: 1 }
     }
 }
 
@@ -167,6 +170,39 @@ pub(crate) fn call_with_retry(api: &mut dyn Api, retries: u32, backoff: Duration
         }
     }
     unreachable!()
+}
+
+/// The node count a 403 names when a listing asked for more than the profile's `list ... limit N`
+/// grants ("profile P: list PATH grants at most N nodes per call"); `None` for any other answer.
+pub(crate) fn grant_limit(e: &ApiError) -> Option<usize> {
+    if e.status != 403 {
+        return None;
+    }
+    let d = e.detail();
+    let rest = d.split("grants at most ").nth(1)?;
+    rest.split_whitespace().next()?.parse().ok().filter(|n| *n >= 1)
+}
+
+/// A listing request at `*page` nodes. When the page size was not asked for (`explicit` false) and
+/// the profile grants fewer nodes per call, the page becomes the grant's limit and the request is
+/// sent again (#263); an explicit `--page` is the caller's to correct.
+pub(crate) fn call_listing(
+    api: &mut dyn Api,
+    retries: u32,
+    backoff: Duration,
+    page: &mut usize,
+    explicit: bool,
+    url: &dyn Fn(usize) -> String,
+) -> Result<Value, ApiError> {
+    loop {
+        match call_with_retry(api, retries, backoff, "GET", &url(*page), None) {
+            Err(e) if !explicit => match grant_limit(&e) {
+                Some(n) if n < *page => *page = n,
+                _ => return Err(e),
+            },
+            r => return r,
+        }
+    }
 }
 
 /// A request with the back-off of the options: 429, 5xx and no answer are sent again.
@@ -311,16 +347,21 @@ impl<'a> Runner<'a> {
             after = Some(r[0].clone());
         }
         loop {
-            let mut q = format!("/v1/aggregates/{list}?limit={}", self.opts.page.clamp(1, 1000));
-            if let Some(a) = &after {
-                q.push_str(&format!("&after={a}"));
-            }
-            let page = match self.call("GET", &q, None) {
+            let (mut size, explicit) = (self.opts.page.clamp(1, 1000), self.opts.page_explicit);
+            let q = |n: usize| {
+                let mut q = format!("/v1/aggregates/{list}?limit={n}");
+                if let Some(a) = &after {
+                    q.push_str(&format!("&after={a}"));
+                }
+                q
+            };
+            let page = match call_listing(self.api, self.opts.retries, self.opts.backoff, &mut size, explicit, &q) {
                 Ok(p) => p,
                 // A parent that was deleted since the position was recorded has no children.
                 Err(e) if e.status == 404 && resume.is_some() && after.is_some() && level > 0 => return Ok(()),
                 Err(e) => return Err(format!("{}: listing {list}: {e}", w.step.name)),
             };
+            self.opts.page = size;
             let nodes = page["nodes"].as_array().cloned().unwrap_or_default();
             if leaf && self.opts.concurrency > 1 && !self.opts.dry_run && nodes.len() > 1 {
                 self.copy_page(w, &nodes)?;
@@ -511,5 +552,35 @@ mod tests {
         assert!(equal_values(&json!("-0.00"), &json!("0")));
         assert!(!equal_values(&json!("12.50"), &json!("12.51")));
         assert!(is_default(&json!("0.00")) && is_default(&json!("")) && is_default(&json!(0)) && !is_default(&json!("0.01")));
+    }
+
+    /// A server that lists at most `max` nodes per call, as a profile `list T limit N` does: more is
+    /// 403 with the grant's message (guard.rs). Issue 263.
+    struct Limited {
+        max: usize,
+        asked: Vec<usize>,
+    }
+    impl Api for Limited {
+        fn call(&mut self, _m: &str, path: &str, _b: Option<&Value>) -> Result<Value, ApiError> {
+            let n: usize = path.split("limit=").nth(1).and_then(|r| r.split('&').next()).unwrap().parse().unwrap();
+            self.asked.push(n);
+            if n > self.max {
+                return Err(ApiError::new(403, format!("profile teller: list Customer grants at most {} nodes per call", self.max)));
+            }
+            Ok(json!({"nodes": [], "version": 1}))
+        }
+    }
+
+    #[test]
+    fn a_default_page_follows_the_grants_limit_and_an_explicit_one_does_not() {
+        let mut a = Limited { max: 50, asked: vec![] };
+        let mut page = 100;
+        let url = |n: usize| format!("/v1/aggregates/Customer?limit={n}");
+        call_listing(&mut a, 0, Duration::ZERO, &mut page, false, &url).unwrap();
+        assert_eq!((page, a.asked.clone()), (50, vec![100, 50]));
+        let mut b = Limited { max: 50, asked: vec![] };
+        let mut page = 100;
+        let e = call_listing(&mut b, 0, Duration::ZERO, &mut page, true, &url).unwrap_err();
+        assert_eq!((e.status, page, b.asked.clone()), (403, 100, vec![100]));
     }
 }

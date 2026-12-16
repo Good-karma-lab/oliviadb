@@ -29,7 +29,7 @@ aggregate Customer {
     2 balance:  decimal(18,2)
     3 status:   enum { open = "O", closed = "C" }
 
-    child Entry [posted: timestamp desc, seq: int32] {   // newest first
+    child Entry [posted: timestamp desc, seq: int32] unique {   // newest first
       1 amount: decimal(18,2)
       2 memo:   text
     }
@@ -187,7 +187,7 @@ aggregate Customer {
     2 balance:  decimal(18,2)
     3 status:   enum { open = "O", closed = "C" }
 
-    child Entry [posted: timestamp desc, seq: int32] {
+    child Entry [posted: timestamp desc, seq: int32] unique {
       1 amount: decimal(18,2)
       2 memo:   text
     }

@@ -482,6 +482,43 @@ fn swarm_claims_give_one_holder_per_lease_and_a_history_per_epoch() {
     assert_eq!(cur["structuredContent"]["value"]["owner"], json!("bob"), "{cur}");
 }
 
+/// The namespace `swarm/claims` is written only by the swarm operations: a state write by any
+/// member of the scope (which would keep the epoch and change the owner) is refused, and a
+/// private item can neither be created there to shadow the shared claim nor change what a
+/// state read shows. The expected behaviour is the one docs/agent-memory.md states for claims
+/// ("changed only by a transaction that read it first", the epoch fences old work).
+#[test]
+fn the_claims_namespace_is_written_only_by_the_swarm_operations() {
+    let e = env("swarm-claims-reserved");
+    let (ann, bob, solo, solo2) = (agent(&e, "ann", &["T"]), agent(&e, "bob", &["T"]), agent(&e, "solo", &[]), agent(&e, "solo2", &[]));
+    let ns = json!(["swarm", "claims"]);
+    call(&ann, "swarm_claim", json!({"task": "build"}));
+    call(&solo, "swarm_claim", json!({"task": "tk", "visibility": "tenant"}));
+    let forged = json!({"owner": "solo2", "epoch": 1, "lease_until_ms": 9_999_999_999_999u64});
+    for (who, tool, args) in [
+        (&solo2, "state_put", json!({"namespace": ns, "key": "tk", "visibility": "tenant", "expected_version": 1, "value": forged})),
+        (&solo2, "state_put", json!({"namespace": ns, "key": "tk", "value": forged})),
+        (&bob, "state_put", json!({"namespace": ns, "key": "build", "value": forged})),
+        (&bob, "state_update", json!({"namespace": ns, "key": "build", "ops": [{"op": "set", "path": "/owner", "value": "bob"}]})),
+        (&bob, "state_update", json!({"namespace": ns, "key": "build", "visibility": "tenant", "ops": [{"op": "set", "path": "/owner", "value": "bob"}]})),
+        (&bob, "state_append", json!({"namespace": ["swarm", "claims", "build", "log"], "value": {"x": 1}})),
+        (&solo2, "state_delete", json!({"namespace": ns, "key": "tk"})),
+        (&solo2, "state_delete", json!({"namespace": ["swarm"], "prefix": true, "tenant": true})),
+    ] {
+        let r = call(who, tool, args.clone());
+        assert_eq!(r["isError"], json!(true), "{tool} {args}: {r}");
+    }
+    // The claims are what the swarm operations made.
+    let h = call(&solo, "swarm_heartbeat", json!({"task": "tk", "epoch": 1, "visibility": "tenant"}));
+    assert_ne!(h["isError"], json!(true), "the holder still extends its lease: {h}");
+    assert_eq!(call(&solo2, "swarm_claim", json!({"task": "tk", "visibility": "tenant"}))["structuredContent"]["owner"], json!("solo"));
+    let seen = call(&bob, "state_get", json!({"namespace": ns, "key": "build"}));
+    assert_eq!((&seen["structuredContent"]["value"]["owner"], &seen["structuredContent"]["visibility"]), (&json!("ann"), &json!("team")), "{seen}");
+    let list = call(&bob, "state_list", json!({"namespace": ns}));
+    let owners: Vec<&Value> = list["structuredContent"]["items"].as_array().unwrap().iter().map(|i| &i["value"]["owner"]).collect();
+    assert_eq!(owners, [&json!("ann"), &json!("solo")], "{list}");
+}
+
 #[test]
 fn swarm_claims_are_visible_to_the_team_and_to_the_tenant_only_when_asked() {
     let e = env("swarm-claims-teams");

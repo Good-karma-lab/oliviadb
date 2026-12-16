@@ -226,9 +226,21 @@ async fn tables_types_and_rows() {
         rows(&mut s, "SELECT customer_id, number, balance, opened, status FROM account ORDER BY number"),
         [t(&["C1", "A1", "100.50", "2026-01-05", "O"]), t(&["C2", "B9", "7.00", "2025-12-31", "C"])]
     );
-    // The codes are what a condition compares with; the member's name matches nothing.
+    // The codes are what a condition compares with; a member's name is taken for its code, and a
+    // text that is neither is refused with 22P02 (PostgreSQL 16, Appendix A, invalid_text_representation:
+    // it matched nothing before, which made a report that looked right and was wrong; #148).
     assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status = 'C'"), [t(&["B9"])]);
-    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status = 'closed'"), Vec::<Vec<Option<String>>>::new());
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status = 'closed'"), [t(&["B9"])]);
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE 'open' = status"), [t(&["A1"])]);
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status IN ('open', 'C') ORDER BY number"), [t(&["A1"]), t(&["B9"])]);
+    assert_eq!(rows(&mut s, "SELECT number FROM account WHERE status <> 'open'"), [t(&["B9"])]);
+    for q in [
+        "SELECT number FROM account WHERE status = 'banana'",
+        "SELECT number FROM account WHERE status IN ('O', 'banana')",
+        "SELECT number FROM account WHERE status = ''",
+    ] {
+        assert!(err(&mut s, q).starts_with("22P02:"), "{q}");
+    }
     // Timestamps in UTC as PostgreSQL writes timestamptz; double precision in its shortest
     // form (1.2e-05, 1e+15); smallint.
     assert_eq!(
@@ -307,6 +319,10 @@ async fn as_of_a_known_history() {
     // reached yet: refused.
     assert_eq!(rows(&mut s, "SELECT count(*) FROM account AS OF TIMESTAMP '2001-01-01 00:00:00'"), [t(&["0"])]);
     assert!(err(&mut s, "SELECT * FROM account AS OF TIMESTAMP '2999-01-01 00:00:00'").starts_with("22023:"));
+    // #312: now, with no commit since the load, is the newest state (the moment has passed), not "not reached yet".
+    let now_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64;
+    let now = oliviadb_schema::codec::timestamp_text(now_us).replace('T', " ").replace('Z', "");
+    assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM account AS OF TIMESTAMP '{now}'")), [t(&["2"])]);
     assert!(err(&mut s, &format!("SELECT * FROM account AS OF VERSION {}", u64::MAX >> 1)).starts_with("22023:"));
     // A source system's time is the DL/I replica's notion.
     assert!(err(&mut s, "SELECT * FROM account AS OF SOURCE 1").starts_with("0A000:"));
@@ -501,6 +517,8 @@ async fn failed_sql_logins_are_audited() {
         let l = lines.iter().find(|l| l["protocol"] == "sql" && l["sql_user"] == user).unwrap_or_else(|| panic!("{user}: {text}"));
         assert_eq!((l["method"].as_str(), l["sqlstate"].as_str(), l["status"].as_u64()), (Some("SQL LOGIN"), Some("28P01"), Some(401)), "{l}");
         assert!(l["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{l}");
+        // Issue 275: a refused login did not authenticate, so it names no principal and no tenant.
+        assert!(l["principal"].is_null() && l["tenant"].is_null(), "{l}");
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -800,6 +818,14 @@ async fn pgjdbc_metadata_calls_answer() {
     assert_eq!(sec("unique indexes"), sec("indexes"));
     assert_eq!(sec("primary keys").len(), 2);
     assert_eq!(sec("imported keys").len(), 1);
+    // getTypeInfo (DBeaver and JDBC tools call it on connect): one row per type, TYPE_NAME first.
+    let types = sec("type info");
+    assert!(types.len() > 5 && types.iter().any(|l| l.starts_with("int8|")) && types.iter().any(|l| l.starts_with("text|")), "{types:?}");
+    // getBestRowIdentifier (a grid opened for editing): the primary key columns, in column order,
+    // JDBC's columns SCOPE|COLUMN_NAME|DATA_TYPE|TYPE_NAME|COLUMN_SIZE|BUFFER_LENGTH|DECIMAL_DIGITS|PSEUDO_COLUMN.
+    let best = sec("best row identifier");
+    assert_eq!(best.len(), 2, "{best:?}");
+    assert!(best[0].starts_with("1|customer_id|") && best[1].starts_with("1|number|"), "{best:?}");
 }
 
 /// Key plans (issue 145): `IN` on a key is one lookup per value (allowed for a `get`-only

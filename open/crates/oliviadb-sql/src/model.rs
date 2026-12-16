@@ -59,6 +59,9 @@ pub struct Column {
     /// Text that passes through the personal-data masker.
     pub pdata: bool,
     pub not_null: bool,
+    /// For an enum column: (member name, stored code) of each member. A comparison with a
+    /// text literal takes the name for its code and refuses a text that is neither.
+    pub enum_members: Vec<(String, String)>,
 }
 
 impl Column {
@@ -257,7 +260,7 @@ pub fn build_for(
                 let mask = p.mask_of(&attr).cloned();
                 let pdata = p.mask_personal_data && matches!(ty, SqlType::Varchar(_) | SqlType::Bpchar(_) | SqlType::Text) && mask.is_none();
                 let ty = if mask.is_some() || pdata { SqlType::Text } else { ty };
-                Some(Column { name, ty, src, attr: Some(attr), mask, pdata, not_null })
+                Some(Column { name, ty, src, attr: Some(attr), mask, pdata, not_null, enum_members: vec![] })
             };
             let mut cols: Vec<Column> = vec![];
             let mut pk = vec![];
@@ -306,6 +309,7 @@ pub fn build_for(
                         mask: None,
                         pdata: false,
                         not_null: true,
+                        enum_members: vec![],
                     });
                 }
             }

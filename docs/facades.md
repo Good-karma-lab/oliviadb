@@ -208,7 +208,7 @@ strings (or inline), replies in RESP2, or RESP3 after `HELLO 3`.
   server serves at that moment; `EXEC` sends, before the writes, an `unchanged` operation
   per watched key (`/v1/txn`: the node's stored value now equals its value at that
   version; 412 otherwise), so the check and the writes commit together. A node absent at
-  `WATCH` and still absent is unchanged. A write that stored the same bytes again is not a
+  `WATCH` and still absent is unchanged; so is one the profile's `rows` hide. A write that stored the same bytes again is not a
   change (sealed data of a data subject is stored with a new nonce, so for it every write
   is). A watched key older than the history kept fails `EXEC` with an error (410).
 * **Errors** carry Redis's prefixes where one fits: `NOAUTH`, `WRONGPASS`, `NOPERM` (the
@@ -224,7 +224,9 @@ They are part of the network API (`docs/network-api.md`), usable over HTTP too:
 * `{"op": "delete", "path", "if_exists": true}`: a missing node deletes nothing (no 404).
 * `{"op": "unchanged", "path", "since": <version>}`: a precondition (needs `get`); 412
   `precondition-failed` when the node's stored value differs from its value at `since`,
-  410 when `since` is older than the history kept.
+  410 when `since` is older than the history kept. The node is judged as the caller sees it: a record
+  the profile's `rows` hide is as a record that is not there (it is unchanged, whatever was
+  written to it), so the answer tells nothing of a record outside the caller's rows.
 
 ### Tests
 

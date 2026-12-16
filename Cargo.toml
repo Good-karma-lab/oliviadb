@@ -30,7 +30,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.4"
 edition = "2024"
 rust-version = "1.99"
 repository = "https://github.com/OliviaDB/oliviadb"
@@ -38,7 +38,11 @@ repository = "https://github.com/OliviaDB/oliviadb"
 [profile.release]
 codegen-units = 1
 lto = "thin"
-debug = 1
+# No debug info in the shipped binaries and JNI libraries (it was 85% of the Linux binaries,
+# OliviaDB/oliviadb#274); the symbol names stay, for panic backtraces. The release workflow
+# fails an ELF file that carries DWARF.
+debug = 0
+strip = "debuginfo"
 
 [profile.bench]
 codegen-units = 1

@@ -29,7 +29,7 @@ aggregate Customer {
     2 balance:  decimal(18,2)
     3 status:   enum { open = "O", closed = "C" }
 
-    child Txn [posted: timestamp desc, seq: int32] {   // newest first
+    child Txn [posted: timestamp desc, seq: int32] unique {   // newest first
       1 amount:   decimal(18,2)
       2 merchant: ref Merchant on delete restrict
       3 memo:     text
@@ -176,6 +176,12 @@ moves, and the rest of the customer stays available to other writers.
 
 Every write is a serializable transaction. Several writes commit together, all or none
 (`POST /v1/txn`, [HTTP API by example](http-examples.md#several-writes-as-one-transaction)).
+A transaction's writer is answered only when its commit is durable, but readers are not held back
+until then: another reader, or a change stream, can see a commit of native aggregates, agent state
+or agent memory in the interval between its being appended and its being synced to the log (a group
+commit interval, a few milliseconds at most). If the server dies in that interval, that commit is
+lost although it was read, and its writer got no answer. See [features](features.md#8-dli)
+for what the DL/I sync point does differently.
 **A transaction may write any records of the database**: a transfer between two customers
 (the debit, the credit and an entry on each account) is one ACID transaction, whichever
 customers they are and wherever their records are stored, on one server, an HA pair or the

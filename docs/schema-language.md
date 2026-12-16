@@ -253,7 +253,7 @@ aggregate Owner {
 
 | Type | Holds |
 |---|---|
-| `string(n)` | text of at most `n` bytes in UTF-8, stored in a fixed width of `n` bytes |
+| `string(n)` | text of at most `n` bytes in UTF-8, stored in a fixed width of `n` bytes. A longer value is 422 (`field`, `limit`), for a field and for a key part of a new node; a key written before the check stays readable and can be updated or deleted |
 | `string(n, COLLATION)` | the same, with a collation that orders it where it is a key part (`ebcdic(37)`: EBCDIC code page 37 order, as imported DL/I databases sort) |
 | `text` | text of any length |
 | `int8`, `int16`, `int32`, `int64` | signed whole numbers of that many bits |
@@ -322,8 +322,12 @@ root's: fields, further children, variants, references.
 * The key is in square brackets, parts separated by commas, each `NAME: TYPE` with an optional
   `desc`. A child's key orders and identifies it among the children of one parent: two
   accounts of different customers may have the same number.
-* **`unique`**: no two children of one parent have the same key. Without it a keyed child
-  allows **duplicates** (`duplicate` says so explicitly).
+* **`unique`**: no two children of one parent have the same key; a second insert of a key is
+  409. Without `unique` a keyed child allows **duplicates** (`duplicate` says so explicitly): a
+  repeated key makes a twin whose path carries an ordinal (`Entry/R1~02`), a retried insert is
+  written twice, and the key alone cannot be read back. Write `unique` for a key that names one
+  node (a ledger entry, an order line); `oliviadb schema check` and `oliviadb profile check`
+  warn of a keyed child that says neither.
 * **`ordered`**, with no key: the children keep the order they were inserted in (IMS: no
   sequence field).
 * A keyed child cannot be `ordered`, and `unique` or `duplicate` need a key.

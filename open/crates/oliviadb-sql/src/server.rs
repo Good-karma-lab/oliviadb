@@ -225,6 +225,19 @@ impl Write for Deadline {
     }
 }
 
+/// Answers a connection over a limit with an ErrorResponse (SQLSTATE 53300) and drops it. The
+/// accept loop calls this, so it must never wait for the peer: the socket is made non-blocking and
+/// the answer (about a hundred bytes) is written once; a peer whose receive window is full, which
+/// reads nothing, gets no answer at all, as a refused native connection does.
+fn refuse(c: TcpStream, message: &str) {
+    let mut out = Out::new();
+    out.error("53300", message, true);
+    let mut c = c;
+    if c.set_nonblocking(true).is_ok() {
+        let _ = out.flush(&mut c);
+    }
+}
+
 fn random_bytes<const N: usize>() -> [u8; N] {
     oliviadb_memory::crypto::random()
 }
@@ -286,11 +299,7 @@ impl Server {
                 Err(_) => continue,
             };
             if let Err(m) = self.admit(ip) {
-                let mut out = Out::new();
-                out.error("53300", &m, true);
-                let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
-                let mut c = c;
-                let _ = out.flush(&mut c);
+                refuse(c, &m);
                 continue;
             }
             let me = self.clone();
@@ -1038,5 +1047,46 @@ mod audit_tests {
         assert_eq!(d("select * from (select * from bank.Customer) t"), ("SELECT".into(), vec!["bank.customer".into()]));
         assert_eq!(d("SET statement_timeout = 5").0, "SET");
         assert_eq!(d("BEGIN").0, "BEGIN");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::Instant;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn a_refusal_reaches_a_peer_that_reads() {
+        let (server, mut client) = pair();
+        refuse(server, "sorry, too many clients already (max_connections 1)");
+        let mut got = vec![];
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got[0], b'E');
+        assert!(String::from_utf8_lossy(&got).contains("53300"));
+    }
+
+    /// The accept loop answers a refusal itself: a peer that never reads (its receive window and
+    /// the socket's send buffer full) must not hold the loop up, not even for the old one-second
+    /// write timeout, or every later connection waits behind it.
+    #[test]
+    fn a_refusal_to_a_peer_that_never_reads_does_not_block_the_accept_loop() {
+        let (server, _client) = pair();
+        server.set_nonblocking(true).unwrap();
+        let chunk = [0u8; 65536];
+        let mut w = &server;
+        while w.write(&chunk).is_ok() {}
+        while w.write(&chunk[..1]).is_ok() {}
+        server.set_nonblocking(false).unwrap();
+        let t = Instant::now();
+        refuse(server, "sorry, too many clients already (max_connections 1)");
+        assert!(t.elapsed() < Duration::from_millis(300), "the refusal waited {:?}", t.elapsed());
     }
 }

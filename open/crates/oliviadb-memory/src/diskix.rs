@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::rindex::{self, Coded, DocEntry, Stats, VecEntry};
+use oliviadb_core::sync::{MutexExt, RwLockExt};
 use std::collections::BTreeMap;
 
 /// In-memory view of a record's document entry (the trees are the truth).
@@ -230,23 +231,23 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Sharded<K, V> {
         &self.shards[(h.finish() >> 60) as usize % SHARDS]
     }
     pub fn get(&self, k: &K) -> Option<V> {
-        self.shard(k).read().unwrap().get(k)
+        self.shard(k).read_ok().get(k)
     }
     pub fn put(&self, k: K, v: V, size: usize) {
-        self.shard(&k).write().unwrap().put(k, v, size)
+        self.shard(&k).write_ok().put(k, v, size)
     }
     pub fn remove(&self, k: &K) {
-        self.shard(k).write().unwrap().remove(k)
+        self.shard(k).write_ok().remove(k)
     }
     /// Change a cached value in place; `f` returns its new size (or `None`: unchanged).
     pub fn update(&self, k: &K, f: impl FnOnce(&mut V) -> Option<usize>) {
-        let mut sh = self.shard(k).write().unwrap();
+        let mut sh = self.shard(k).write_ok();
         if let Some(size) = sh.peek_mut(k).and_then(f) {
             sh.resize(k, size);
         }
     }
     fn bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.read().unwrap().bytes).sum()
+        self.shards.iter().map(|s| s.read_ok().bytes).sum()
     }
 }
 
@@ -264,7 +265,7 @@ pub(super) struct Caches {
     /// (tenant, entity) → the documents mentioning it, in id order.
     mentions: Sharded<(String, String), Arc<Vec<u64>>>,
     /// Learned utility of records (0 for those without one).
-    utility: Sharded<u64, f32>,
+    utility: Sharded<(Arc<str>, u64), f32>,
     /// Per (tenant, masked): every vector of the tenant, or nothing (a search then scans
     /// them).
     vecs: RwLock<Lru<(String, bool), SharedVecs>>,
@@ -288,7 +289,7 @@ impl Caches {
         }
     }
     pub fn resident(&self) -> usize {
-        self.docs.bytes() + self.texts.bytes() + self.posts.bytes() + self.mentions.bytes() + self.utility.bytes() + self.vecs.read().unwrap().bytes
+        self.docs.bytes() + self.texts.bytes() + self.posts.bytes() + self.mentions.bytes() + self.utility.bytes() + self.vecs.read_ok().bytes
     }
 }
 
@@ -666,8 +667,8 @@ impl Memory {
                         Some(v.len() * 16 + 64)
                     });
                 }
-                if let Some(e) = c.vecs.write().unwrap().peek_mut(&(o.tenant.clone(), masked)) {
-                    e.write().unwrap().remove(*id);
+                if let Some(e) = c.vecs.write_ok().peek_mut(&(o.tenant.clone(), masked)) {
+                    e.write_ok().remove(*id);
                 }
             }
         }
@@ -678,9 +679,9 @@ impl Memory {
                     let vk = (n.tenant.clone(), masked);
                     if let Some(coded) = coded {
                         let _phase = oliviadb_observe::phase(oliviadb_observe::Phase::VectorIndex);
-                        let mut vl = c.vecs.write().unwrap();
+                        let mut vl = c.vecs.write_ok();
                         let grown = vl.peek_mut(&vk).map(|e| {
-                            let mut v = e.write().unwrap();
+                            let mut v = e.write_ok();
                             v.add(id, coded.x.clone());
                             vec_bytes(&v)
                         });
@@ -723,9 +724,9 @@ impl Memory {
     }
 
     /// Utilities written by FEEDBACK or CONSOLIDATE (under the index's write lock).
-    pub(super) fn utility_written(&self, idx: &Index, vals: &[(u64, f32)]) {
+    pub(super) fn utility_written(&self, idx: &Index, who: &Arc<str>, vals: &[(u64, f32)]) {
         for (id, u) in vals {
-            idx.cache.utility.put(*id, *u, 24);
+            idx.cache.utility.put((who.clone(), *id), *u, 24);
         }
     }
 
@@ -984,10 +985,10 @@ impl Memory {
     fn vec_index(&self, t: &Trees, idx: &Index, masked: bool) -> Option<Arc<RwLock<VecIndex>>> {
         let vk = (t.tenant.to_string(), masked);
         let cached = |idx: &Index| -> Option<Option<Arc<RwLock<VecIndex>>>> {
-            if let Some(v) = idx.cache.vecs.read().unwrap().get(&vk) {
+            if let Some(v) = idx.cache.vecs.read_ok().get(&vk) {
                 return Some(Some(v));
             }
-            if idx.cache.vec_misfits.lock().unwrap().contains(&vk) {
+            if idx.cache.vec_misfits.lock_ok().contains(&vk) {
                 return Some(None);
             }
             None
@@ -997,11 +998,11 @@ impl Memory {
         }
         // One loader at a time: calls that arrive meanwhile wait for its result instead of
         // each scanning the tenant's documents.
-        let _loading = idx.cache.vec_load.lock().unwrap();
+        let _loading = idx.cache.vec_load.lock_ok();
         if let Some(r) = cached(idx) {
             return r;
         }
-        let cap = idx.cache.vecs.read().unwrap().cap;
+        let cap = idx.cache.vecs.read_ok().cap;
         let mut v = VecIndex::default();
         let mut fits = true;
         self.scan_vectors(t, idx, masked, |id, x| {
@@ -1010,12 +1011,12 @@ impl Memory {
             fits
         });
         if !fits {
-            idx.cache.vec_misfits.lock().unwrap().insert(vk);
+            idx.cache.vec_misfits.lock_ok().insert(vk);
             return None;
         }
         let size = vec_bytes(&v);
         let a = Arc::new(RwLock::new(v));
-        idx.cache.vecs.write().unwrap().put(vk, a.clone(), size);
+        idx.cache.vecs.write_ok().put(vk, a.clone(), size);
         Some(a)
     }
 
@@ -1107,7 +1108,7 @@ impl Memory {
     /// scan of the vector entries (the same result).
     pub(super) fn vec_search(&self, t: &Trees, idx: &Index, masked: bool, q: &[f32], k: usize, keep: impl Fn(u64) -> bool) -> Vec<(u64, f32)> {
         if let Some(v) = self.vec_index(t, idx, masked) {
-            return v.read().unwrap().search(q, k, keep);
+            return v.read_ok().search(q, k, keep);
         }
         let mut all: Vec<(u64, f32)> = vec![];
         self.scan_vectors(t, idx, masked, |id, x| {
@@ -1119,8 +1120,8 @@ impl Memory {
 
     /// A document's vector (of its text, not the masked one).
     pub(super) fn vector(&self, t: &Trees, idx: &Index, id: u64) -> Option<Vec<f32>> {
-        if let Some(v) = idx.cache.vecs.read().unwrap().get(&(t.tenant.to_string(), false)) {
-            return v.read().unwrap().get(id).map(|x| x.to_vec());
+        if let Some(v) = idx.cache.vecs.read_ok().get(&(t.tenant.to_string(), false)) {
+            return v.read_ok().get(id).map(|x| x.to_vec());
         }
         if !self.cfg.embedder.stored() {
             let n = self.node(t, idx, id)?;
@@ -1176,19 +1177,20 @@ impl Memory {
         Some(crate::text::apply_mask(text, &m.spans(text)))
     }
 
-    /// Learned utility of a record (session tree).
-    pub(super) fn utility(&self, t: &Trees, idx: &Index, id: u64) -> f32 {
-        if let Some(u) = idx.cache.utility.get(&id) {
+    /// Learned utility of a record for one principal (session tree): what its own feedback
+    /// taught, never another principal's.
+    pub(super) fn utility(&self, t: &Trees, idx: &Index, who: &Arc<str>, id: u64) -> f32 {
+        if let Some(u) = idx.cache.utility.get(&(who.clone(), id)) {
             return u;
         }
-        let u = self.utility_stored(t, id);
-        idx.cache.utility.put(id, u, 24);
+        let u = self.utility_stored(t, who, id);
+        idx.cache.utility.put((who.clone(), id), u, 24);
         u
     }
 
-    fn utility_stored(&self, t: &Trees, id: u64) -> f32 {
+    fn utility_stored(&self, t: &Trees, who: &str, id: u64) -> f32 {
         t.s.guard()
-            .get(&key(&[t.tenant.as_bytes(), b"U", &be(id)]), u64::MAX)
+            .get(&key(&[t.tenant.as_bytes(), b"U", who.as_bytes(), &be(id)]), u64::MAX)
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_slice::<f32>(&v).ok())
@@ -1201,7 +1203,7 @@ impl Memory {
     /// read the index wait meanwhile (it takes the trees' write locks).
     pub fn purge_index(&self) -> Result<()> {
         for db in [&self.durable, &self.session] {
-            let mut db = db.write().unwrap();
+            let mut db = db.write_ok();
             let ts = db.last_ts();
             db.set_short_watermark(ts);
             db.compact_full()?;
@@ -1233,7 +1235,7 @@ impl Memory {
         let mut total = 0;
         for (name, class) in [("durable", Durability::Durable), ("session", Durability::Session)] {
             let tree = if class == Durability::Durable { &m.durable } else { &m.session };
-            let mut db = tree.write().unwrap();
+            let mut db = tree.write_ok();
             let mut marker = match db.get(rindex::MARKER, u64::MAX)? {
                 Some(v) => rindex::Marker::decode(&v).map_err(MemError::Invalid)?,
                 None => m.marker(false),
@@ -1271,7 +1273,7 @@ impl Memory {
                     }
                 }
                 let done = batch.len() < 1024;
-                let idx = m.idx.read().unwrap();
+                let idx = m.idx.read_ok();
                 let mut w = IndexWrite::default();
                 for (k, v) in &batch {
                     let p = parts(k);
@@ -1293,7 +1295,7 @@ impl Memory {
                     marker.cursor.clear();
                 }
                 let mv = marker.encode();
-                let mut idx = m.idx.write().unwrap();
+                let mut idx = m.idx.write_ok();
                 m.commit_indexed(&mut db, &mut idx, w, |_| vec![(rindex::MARKER.to_vec(), Some(mv))])?;
                 n += batch.len();
                 total += batch.len();
@@ -1313,7 +1315,7 @@ impl Memory {
         let m = Memory::open_for_tools(cfg)?;
         let mut n = 0;
         for tree in [&m.durable, &m.session] {
-            let mut db = tree.write().unwrap();
+            let mut db = tree.write_ok();
             let mut from: Vec<u8> = vec![];
             loop {
                 let mut keys = vec![];

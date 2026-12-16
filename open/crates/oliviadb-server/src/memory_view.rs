@@ -12,8 +12,9 @@
 //! The observed principal's teams (they decide which team-visible items it reads) come from the
 //! configured API keys of that principal and tenant. A principal with no such key (it comes with a
 //! token) has its teams stated by the request's `teams`; the server holds no token of it to check
-//! them against, so the audit line says they were stated (`teams_from: "request"`). When keys do
-//! exist, a stated `teams` must be among their teams.
+//! them against, so each stated team must be one the configuration lists for the purpose
+//! (`jwt.memory_view_teams`; none listed: no team can be stated) and the audit line says they were
+//! stated (`teams_from: "request"`). When keys do exist, a stated `teams` must be among their teams.
 
 use crate::auth::Caller;
 use crate::{App, Problem};
@@ -102,6 +103,18 @@ fn run(app: &App, caller: &Caller, tool: Option<&'static str>, observed: &str, b
     let api_keys = app.api_keys();
     let keys: Vec<_> = api_keys.iter().filter(|k| &k.identity.tenant == tenant && k.identity.principal == observed).collect();
     let (teams, from, attrs) = if keys.is_empty() {
+        // The server holds no token of this principal to check stated teams against: only teams the
+        // configuration lists may be stated (an operator cannot widen the view past them).
+        let allowed: &[String] = app.auth.jwt.as_ref().map_or(&[], |j| &j.view_teams);
+        if let Some(s) = &stated
+            && let Some(x) = s.iter().find(|x| !allowed.contains(x))
+        {
+            return Err(Problem::new(
+                422,
+                "invalid-request",
+                format!("teams: {x} is not among the teams the configuration allows for a principal without a key (jwt.memory_view_teams)"),
+            ));
+        }
         (stated.unwrap_or_default(), "request", Default::default())
     } else {
         let mut t: Vec<String> = keys.iter().flat_map(|k| k.identity.teams.iter().cloned()).collect();

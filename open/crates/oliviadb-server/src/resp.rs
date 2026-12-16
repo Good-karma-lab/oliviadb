@@ -147,6 +147,8 @@ enum Queued {
 pub struct Conn {
     app: Arc<App>,
     caller: Option<Caller>,
+    /// What the connection authenticated with, checked again before each command.
+    credential: Option<crate::Credential>,
     proto: u8,
     multi: Option<Vec<Queued>>,
     multi_failed: bool,
@@ -188,7 +190,7 @@ fn key_path(k: &[u8]) -> String {
 
 impl Conn {
     pub fn new(app: Arc<App>, peer: String) -> Conn {
-        Conn { app, caller: None, proto: 2, multi: None, multi_failed: false, watched: vec![], cursors: HashMap::new(), next_cursor: 1, peer }
+        Conn { app, caller: None, credential: None, proto: 2, multi: None, multi_failed: false, watched: vec![], cursors: HashMap::new(), next_cursor: 1, peer }
     }
 
     pub fn proto(&self) -> u8 {
@@ -222,8 +224,10 @@ impl Conn {
     }
 
     fn authenticate(&mut self, token: &[u8]) -> Reply {
-        match self.app.authenticate(Some(&format!("Bearer {}", text(token)))) {
+        let header = format!("Bearer {}", text(token));
+        match self.app.authenticate(Some(&header)) {
             Ok(c) => {
+                self.credential = Some(crate::Credential::new(header));
                 crate::audit_line(&self.app, "resp", Some(&c), "RESP AUTH", &self.peer, 200, None, serde_json::Value::Null);
                 self.caller = Some(c);
                 Reply::ok()
@@ -398,6 +402,15 @@ impl Conn {
         }
         if self.caller.is_none() {
             return (Reply::err("NOAUTH Authentication required."), false);
+        }
+        // A key that expired or was removed, a token past its `exp`: the connection ends.
+        if let Some(why) = self.credential.as_mut().and_then(|k| k.check(&self.app).err()) {
+            self.caller = None;
+            self.credential = None;
+            self.multi = None;
+            self.watched.clear();
+            crate::audit_line(&self.app, "resp", None, "RESP", &self.peer, 401, None, serde_json::Value::Null);
+            return (Reply::err(format!("NOAUTH {}", why.0)), true);
         }
         if let Some(q) = &mut self.multi
             && !matches!(cmd.as_str(), "EXEC" | "DISCARD" | "MULTI" | "WATCH")

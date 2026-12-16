@@ -328,6 +328,14 @@ fn sql_type(t: &Type) -> SqlType {
     }
 }
 
+/// The (name, code) pairs of an enum type; none for any other.
+fn members_of(t: &Type) -> Vec<(String, String)> {
+    match t {
+        Type::Enum(vals) => vals.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
+        _ => vec![],
+    }
+}
+
 /// An enum value of the codec (the member's name) as the code the schema stores for it
 /// (`enum { open = "O" }`: `O`): what a database migrated from a relational one holds, and
 /// what its reports compare with (docs/sql.md, "Types"). Other types are unchanged.
@@ -427,6 +435,7 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
                         mask: None,
                         pdata: false,
                         not_null: true,
+                        enum_members: members_of(&kp.ty),
                     });
                 }
                 let twin = agg.twin(s);
@@ -447,6 +456,7 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
                         mask: None,
                         pdata: false,
                         not_null: true,
+                        enum_members: vec![],
                     });
                 }
             }
@@ -461,8 +471,10 @@ fn tables(n: &Native, v: &View) -> Result<(Vec<Table>, Vec<Read>), String> {
                     name.push('_');
                 }
                 let ty = if mask.is_some() { SqlType::Text } else { sql_type(&f.ty) };
+                let enum_members = if mask.is_some() { vec![] } else { members_of(&f.ty) };
                 cols.push(Column {
                     name,
+                    enum_members,
                     ty,
                     src: ColSrc::Field(f.name.clone()),
                     attr: Some(format!("{}.{}", t.tpath, f.name)),
@@ -909,12 +921,18 @@ impl Data for NativeData {
                 // The newest version at or before the time: its milliseconds, any counter.
                 let v = ((ms as u64) << 16) | 0xFFFF;
                 if v > visible {
-                    return Err(format!("22023:{ts} UTC is not reached yet (this node holds up to version {visible})"));
+                    // The moment has passed and nothing was committed since: the newest state.
+                    if !crate::native::version_is_past(v) {
+                        return Err(format!("22023:{ts} UTC is not reached yet (this node holds up to version {visible})"));
+                    }
+                    return Ok(visible);
                 }
                 v
             }
             AsOf::Source(_) => return Err("0A000:AS OF SOURCE reads a replicated DL/I database as of its source system's time; native aggregates have none (AS OF VERSION or AS OF TIMESTAMP)".into()),
         };
+        // A version whose moment has passed with no commit since is the newest state.
+        let v = if v > visible && crate::native::version_is_past(v) { visible } else { v };
         if v > visible {
             return Err(format!("22023:version {v} is not reached yet (this node holds up to {visible})"));
         }
@@ -1532,7 +1550,9 @@ pub fn start(app: Arc<App>, cfg: &SqlConfig, tls: Option<(&[u8], &[u8])>) -> Res
         let a = app.clone();
         let users = cfg.users.clone();
         srv.audit = Some(Arc::new(move |e: &oliviadb_sql::server::AuditEvent| {
-            let caller = users.get(&e.user).map(NativeProvider::caller);
+            // A login that failed did not authenticate: the identity is null in the line, not the
+            // configured user's principal and tenant (docs/operations.md; #275).
+            let caller = if e.kind == "login" && e.status != "ok" { None } else { users.get(&e.user).map(NativeProvider::caller) };
             let (method, path) =
                 if e.kind == "login" { ("SQL LOGIN".to_string(), e.user.clone()) } else { (format!("SQL {}", e.statement), e.tables.join(",")) };
             let status = if e.status == "ok" {

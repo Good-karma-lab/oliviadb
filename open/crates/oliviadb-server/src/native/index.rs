@@ -53,6 +53,40 @@ pub(crate) fn ref_key(tenant: &str, target: &[u8], referrer: &[u8]) -> Vec<u8> {
 /// continues past it.
 pub(crate) const MAX_INDEX_SCAN: usize = 10_000;
 
+/// A cursor position sealed for one caller and index (AES-256-GCM, a key made when the
+/// process starts): only the server can read it, and only for the caller it was made for.
+fn cursor_key() -> &'static ring::aead::LessSafeKey {
+    static KEY: std::sync::OnceLock<ring::aead::LessSafeKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut k).expect("the system's random source");
+        ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &k).expect("a 32-byte key"))
+    })
+}
+
+fn seal_cursor(aad: &[u8], pos: &[u8]) -> String {
+    let mut nonce = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).expect("the system's random source");
+    let mut buf = pos.to_vec();
+    cursor_key().seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad), &mut buf).expect("sealing a short text");
+    format!("{}{}", hex(&nonce), hex(&buf))
+}
+
+fn open_cursor(aad: &[u8], text: &str) -> Option<Vec<u8>> {
+    let raw = unhex(text)?;
+    let (nonce, rest) = raw.split_at_checked(12)?;
+    let nonce: [u8; 12] = nonce.try_into().ok()?;
+    let mut buf = rest.to_vec();
+    let plain = cursor_key().open_in_place(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad), &mut buf).ok()?;
+    Some(plain.to_vec())
+}
+
+fn unhex(c: &str) -> Option<Vec<u8>> {
+    (c.len().is_multiple_of(2) && c.is_ascii())
+        .then(|| (0..c.len()).step_by(2).map(|i| u8::from_str_radix(&c[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>().ok())
+        .flatten()
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -228,12 +262,36 @@ impl Native {
             }
             Native::observe(app, &v, &name, &d);
         }
+        let agg = &self.aggs[&ix.agg];
+        // An entry is found by the value of the indexed fields: a field the caller's profile
+        // does not show as it is stored (masked, left out by `except` or `fields`, or no
+        // `get` grant at all) cannot be asked for, as `where` and `check` refuse it (403).
+        {
+            let mut chain = vec![];
+            let mut t = Some(ix.ty);
+            while let Some(i) = t {
+                chain.push(super::keys::PStep { ty: i, key: None, ord: None });
+                t = agg.types[i].parent;
+            }
+            chain.reverse();
+            let d = v.guard.check(&agg.guard_path(&chain, None), &Access::Get);
+            for (src, _) in &ix.parts {
+                if let IdxSrc::Field(f, _) = src
+                    && (!d.allowed || !Self::field_shown(&v, agg, &agg.types[ix.ty], &d, f))
+                {
+                    return Err(Problem::new(
+                        403,
+                        "forbidden",
+                        format!("{}: lookup {name}: the profile does not show the field {f} of {}", oliviadb_mcp::REFUSED_BY_PROFILE, agg.types[ix.ty].tpath),
+                    ));
+                }
+            }
+        }
         super::refuse_unknown_params(
             q,
             "GET /v1/lookup/<index>",
             &["key", "from", "to", "prefix", "after", "limit", "count", "as_of", "where", "profile", "traceparent"],
         )?;
-        let agg = &self.aggs[&ix.agg];
         let counting = match q.get("count").map(String::as_str) {
             None | Some("false") => false,
             Some("true") => true,
@@ -310,11 +368,13 @@ impl Native {
             start.extend_from_slice(&enc);
             end = oliviadb_core::pathkey::prefix_successor(&start);
         }
+        let aad = format!("{}\0{}\0{}", tenant, caller.identity.principal, ix.name);
         if let Some(c) = q.get("after").filter(|c| !c.is_empty()) {
-            let bytes = (c.len() % 2 == 0 && c.is_ascii())
-                .then(|| (0..c.len()).step_by(2).map(|i| u8::from_str_radix(&c[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>().ok())
-                .flatten()
-                .ok_or_else(|| inv("after: the next of an earlier answer"))?;
+            let bytes = match c.strip_prefix('s') {
+                Some(sealed) => open_cursor(aad.as_bytes(), sealed),
+                None => unhex(c),
+            }
+            .ok_or_else(|| inv("after: the next of an earlier answer"))?;
             let at = [&base[..], &bytes[..]].concat();
             if at < start || end.as_deref().is_some_and(|e| at.as_slice() >= e) {
                 return Err(inv("after: not a position within this range"));
@@ -322,15 +382,19 @@ impl Native {
             start = at;
             start.push(0);
         }
-        // Entries examined by one call: the limit counts hits, hidden entries are skipped
-        // within this bound, and a `next` continues when it is spent.
-        let budget = if counting { limit } else { MAX_INDEX_SCAN };
+        // Entries examined by one call: the limit counts hits (also for a count), hidden
+        // entries are skipped within this bound, and a `next` continues when it is spent.
+        // Neither the number examined nor where an examined entry lay is told to the caller:
+        // that would show entries the profile hides.
+        let budget = MAX_INDEX_SCAN;
         self.mem.state.native_read(|db, visible| -> Result<Value, Problem> {
             let mut src = Snap { db, txn: Txn::new(visible) };
             let ns = agg.ns(&tenant).len();
             let mut results = vec![];
             let (mut examined, mut hits) = (0usize, 0usize);
             let mut cursor: Option<Vec<u8>> = None;
+            // The entry `cursor` names is one the caller was shown (a hit).
+            let mut cursor_shown = false;
             let mut more = false;
             if let Some(out) = rows.as_deref_mut() {
                 out.base(String::new());
@@ -343,6 +407,7 @@ impl Native {
                 for (ek, node) in page {
                     examined += 1;
                     cursor = Some(ek);
+                    cursor_shown = false;
                     let Some(stored) = src.get(&node)? else { continue };
                     let steps = agg.steps_of(&node[ns..])?;
                     if !self.ancestors_visible(&v, &mut src, agg, &steps, steps.len())? {
@@ -353,7 +418,12 @@ impl Native {
                         continue;
                     }
                     hits += 1;
+                    cursor_shown = true;
                     if counting {
+                        if hits == limit {
+                            more = true;
+                            break 'scan;
+                        }
                         continue;
                     }
                     if let Some(out) = rows.as_deref_mut() {
@@ -405,7 +475,13 @@ impl Native {
                 k.push(0);
                 start = k;
             }
-            let next: Option<String> = more.then(|| cursor.as_deref().map(|k| hex(&k[base.len()..]))).flatten();
+            // The position of an entry the caller was not shown is not given as it is (its
+            // bytes are the indexed values): the cursor is sealed for this caller and index.
+            let next: Option<String> = more
+                .then(|| {
+                    cursor.as_deref().map(|k| if cursor_shown { hex(&k[base.len()..]) } else { format!("s{}", seal_cursor(aad.as_bytes(), &k[base.len()..])) })
+                })
+                .flatten();
             if let Some(out) = rows.take() {
                 if ix.asynchronous {
                     let applied =
@@ -418,7 +494,7 @@ impl Native {
                 return Ok(Value::Null);
             }
             let mut out = if counting {
-                json!({"index": ix.name, "count": hits, "scanned": examined, "version": big(visible)})
+                json!({"index": ix.name, "count": hits, "scanned": hits, "version": big(visible)})
             } else {
                 json!({"index": ix.name, "results": results, "version": big(visible)})
             };
@@ -547,5 +623,24 @@ impl Native {
             }
             Ok(json!({"results": results, "tokens": used, "version": big(visible)}))
         })
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn a_sealed_cursor_opens_only_for_its_caller_and_index() {
+        let aad = b"acme\0app\0by_name";
+        let sealed = seal_cursor(aad, b"\x01Bob K\0\x01");
+        assert!(!sealed.contains("426f62"), "the position is not in the clear: {sealed}");
+        assert_eq!(open_cursor(aad, &sealed).as_deref(), Some(&b"\x01Bob K\0\x01"[..]));
+        assert_eq!(open_cursor(b"acme\0other\0by_name", &sealed), None);
+        assert_eq!(open_cursor(b"acme\0app\0by_tax", &sealed), None);
+        let mut bad = sealed.clone();
+        bad.replace_range(30..32, if &sealed[30..32] == "00" { "01" } else { "00" });
+        assert_eq!(open_cursor(aad, &bad), None);
+        assert_eq!(open_cursor(aad, "zz"), None);
     }
 }

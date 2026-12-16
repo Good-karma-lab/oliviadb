@@ -324,9 +324,11 @@ impl W<'_> {
             self.line(&format!("  all(): {name}Coll {{"));
             self.line(&format!("    return new {name}Coll(Path.root({}), {name}.type);", q(&n.tpath)));
             self.line("  },");
-            self.line(&format!("  /** Every `{name}` node's path (`*` for its key): what a watch names. */"));
-            self.line(&format!("  any(): {name}Path {{"));
-            self.line(&format!("    return new {name}Path(Path.root({}).level(\"*\"), {name}.type);", q(&n.tpath)));
+            self.line(&format!(
+                "  /** Every `{name}` node (`*` for its key): a pattern, which only `db.changes` takes (not a `get`, an `update` or a `delete`). */"
+            ));
+            self.line(&format!("  any(): {name}Pattern {{"));
+            self.line(&format!("    return new {name}Pattern(Path.root({}).level(\"*\"));", q(&n.tpath)));
             self.line("  },");
             if let Some(s) = self.m.searches.iter().find(|s| s.root == i) {
                 let hits: Vec<String> = s
@@ -437,6 +439,43 @@ impl W<'_> {
         for l in &watch {
             self.line(l);
         }
+        self.line("  /** Any node of the type under this parent (`*` for its key): a pattern, which only `db.changes` takes. */");
+        self.line(&format!("  any(): {name}Pattern {{"));
+        self.line(&format!("    return new {name}Pattern(this.path.level(\"*\"));"));
+        self.line("  }");
+        self.line("}");
+        // Patterns: a path with `*` for the key of any level. Only `db.changes` takes one: a
+        // pattern has none of the operation brands, so `get`, `update` and `delete` refuse it.
+        self.line(&format!("/** The `{}` nodes whose key at this level is any (`*`): a watch's path, nothing else takes it. */", n.tpath));
+        self.line(&format!("export class {name}Pattern {{"));
+        self.line("  readonly path: Path;");
+        self.line("  constructor(path: Path) {");
+        self.line("    this.path = path;");
+        self.line("  }");
+        for l in &watch {
+            self.line(l);
+        }
+        for c in n.children.clone() {
+            let cn = self.m.nodes[c].clone();
+            let ty = cn.tpath.rsplit('/').next().unwrap().to_string();
+            self.line(&format!("  {}(): {}PatternColl {{", id(&self.m.plural_of(&cn)), cn.name));
+            self.line(&format!("    return new {}PatternColl(this.path.child({}));", cn.name, q(&ty)));
+            self.line("  }");
+        }
+        self.line("}");
+        self.line(&format!("/** The `{}` nodes under any parent at the levels above that are `*`: a watch's path. */", n.tpath));
+        self.line(&format!("export class {name}PatternColl {{"));
+        self.line("  readonly path: Path;");
+        self.line("  constructor(path: Path) {");
+        self.line("    this.path = path;");
+        self.line("  }");
+        for l in &watch {
+            self.line(l);
+        }
+        self.line("  /** Any node of the type (`*` for its key). */");
+        self.line(&format!("  any(): {name}Pattern {{"));
+        self.line(&format!("    return new {name}Pattern(this.path.level(\"*\"));"));
+        self.line("  }");
         self.line("}");
         if n.list {
             let disc: Vec<String> = n.variants.iter().map(|v| v.field.clone()).collect();
@@ -523,12 +562,14 @@ impl W<'_> {
         }
         for f in &n.new_fields {
             let sch = if disc.contains(&f.name) { "{}".to_string() } else { json_schema_of(&f.ty) };
+            // An optional field has no value as `null` (the TypeScript type is `T | null`).
+            let sch = if f.optional && !disc.contains(&f.name) { format!("{{ anyOf: [{sch}, {{ type: \"null\" }}] }}") } else { sch };
             props.push(format!("{}: {sch}", q(&id(&f.name))));
             if f.required && !f.optional {
                 required.push(q(&id(&f.name)));
             }
         }
-        self.line(&format!("/** The JSON Schema of `New{name}`'s JSON form (decimals and 64-bit integers as strings or numbers as the wire has them). */"));
+        self.line(&format!("/** The JSON Schema of `New{name}`'s JSON form (decimals as strings, 64-bit integers as strings or, within 2^53, numbers, an optional field also `null`: as the wire has them). */"));
         self.line(&format!(
             "export const New{name}Schema = {{ $schema: \"https://json-schema.org/draft/2020-12/schema\", type: \"object\", properties: {{ {} }}, required: [{}], additionalProperties: false }} as const;",
             props.join(", "),
@@ -546,7 +587,18 @@ fn json_schema_of(t: &Type) -> String {
         Type::Bytes(n) => format!("{{ type: \"string\", pattern: \"^([0-9a-fA-F]{{2}}){{{n}}}$\"{limit} }}"),
         Type::Int { bits, signed } => {
             let (lo, hi) = if *signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
-            format!("{{ type: \"integer\", minimum: {lo}, maximum: {hi}{limit} }}")
+            if small(*bits, *signed) {
+                format!("{{ type: \"integer\", minimum: {lo}, maximum: {hi}{limit} }}")
+            } else {
+                // A 64-bit (or uint32) value is a string on the wire (`"9007199254740993"`), a number
+                // only where a JavaScript number holds it exactly: the bounds of the number form are
+                // the safe integers (a larger bound written as a number would be rounded), and the
+                // range of the string form is the server's to check.
+                let safe = (1i128 << 53) - 1;
+                let (nlo, nhi) = (lo.max(-safe), hi.min(safe));
+                let sign = if *signed { "-?" } else { "" };
+                format!("{{ anyOf: [{{ type: \"integer\", minimum: {nlo}, maximum: {nhi} }}, {{ type: \"string\", pattern: \"^{sign}\\\\d+$\" }}]{limit} }}")
+            }
         }
         Type::Decimal { scale, .. } => {
             let frac = if *scale == 0 { String::new() } else { format!("(\\\\.\\\\d{{1,{scale}}})?") };

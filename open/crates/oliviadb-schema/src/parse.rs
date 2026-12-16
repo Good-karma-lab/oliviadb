@@ -522,10 +522,13 @@ impl P {
             n.key_format = 2;
             n.twins = Twins::Duplicate;
         }
+        let mut said = false;
         loop {
             if self.eat_word("unique") {
+                said = true;
                 n.twins = Twins::Unique;
             } else if self.eat_word("duplicate") {
+                said = true;
                 n.twins = Twins::Duplicate;
             } else if self.is_word("ordered") {
                 if !n.key.is_empty() {
@@ -540,6 +543,11 @@ impl P {
         }
         if n.key.is_empty() && n.twins != Twins::Ordered {
             return self.err(format!("{}: unique or duplicate needs a key [name: type]", n.name));
+        }
+        // A keyed child that says neither is `duplicate` (a repeated key makes a twin): kept for the
+        // warning of `schema check` (`lint::source_warnings`, #247).
+        if !n.key.is_empty() && !said {
+            self.mark(format!("twins-default/{path}"), at);
         }
         self.p("{")?;
         // An aggregate holds at most 254 node types (`oliviadb_core::schema::Schema::new`), and

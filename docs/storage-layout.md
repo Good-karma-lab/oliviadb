@@ -117,9 +117,9 @@ Regrouping is an **offline unload and reload**: no online regroup exists, becaus
 its stored key.
 
 1. Stop the programs that use the database.
-2. Unload it with the old definition (`oliviadb ims export`).
+2. Unload it with the old definition (`oliviadb extract --store DIR --lib DIR --dbd NAME --out FILE`, [text extract and load](operations.md#text-extract-and-load-oliviadb-extract-oliviadb-load)).
 3. Define the database with the new groups (change the DBD or the `group` lines) in a new, empty directory or store.
-4. Reload with `oliviadb ims import` (or the bulk load).
+4. Reload with `oliviadb load` (`--in FILE`), or the bulk load.
 5. Check it (`oliviadb check`) and compare the segment counts.
 
 The reload writes each group in key order; allow for the time of a load. The default layout is unchanged for every

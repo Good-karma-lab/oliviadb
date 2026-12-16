@@ -170,8 +170,9 @@ Exact `config.json` keys used for OAuth and auditing (verified in
 | `jwt.issuer` | Expected `iss` claim of every bearer JWT (exact match). |
 | `jwt.audience` | Expected `aud` claim (RFC 8707 resource indicator; must equal or contain this value). |
 | `jwt.jwks_file` | Local JWKS JSON file (re-read at most once per second for rotation/revocation). In production you can use `jwt.jwks_url` instead (mutually exclusive with `jwks_file`), with optional `jwks_refresh_s` (default `3600`), `jwks_min_refresh_s` (`30`), `jwks_max_refresh_s` (`86400`), `jwks_max_stale_s` (`86400`), and `jwks_ca_file`. |
-| `jwt.tenant_claim` | JWT claim holding the tenant name (default `"oliviadb_tenant"`). |
+| `jwt.tenant_claim` | JWT claim holding the tenant name (default `"oliviadb_tenant"`). A tenant or principal (the token's `sub`, `client_id`, `azp` or `act.sub`) that is empty or holds the control bytes 0 or 1 is refused (401), as is an `api_keys` entry with such a `tenant` or `principal` at start and at reload: storage keys use those bytes as separators. |
 | `jwt.teams_claim` | JWT claim holding the principal's teams list (default `"groups"`). |
+| `jwt.memory_view_teams` | The teams an operator with the `memory_audit` profile may state when viewing the memory of a principal that has no API key (it comes with a token). Default none: no team can be stated for such a principal. |
 | `jwt.attr_claims` | Object mapping JWT claim names to `$user.<attr>` attribute names used in `rows ... where` rules (here `{"branch": "branch"}`). |
 | `audit_log` | Path to the JSON-lines audit log file (`audit.jsonl`). |
 | `mcp_data` | Defaults to `true`: exposes aggregate tools (`aggregate_read`, `aggregate_search`, `proposal_*`, etc.) on `POST /mcp`. Set `"mcp_data": false` globally or per `api_keys[]` entry to restrict MCP sessions to memory and state only. |

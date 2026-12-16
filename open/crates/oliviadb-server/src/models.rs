@@ -189,7 +189,7 @@ fn external(m: &ModelsConfig, mc: &mut oliviadb_memory::Config) -> Result<(), St
 
 #[cfg(not(feature = "models"))]
 fn load(_: &ModelsConfig, _: &mut oliviadb_memory::Config) -> Result<(), String> {
-    Err("the configuration's models block asks for built-in models, but this oliviadb-server was built without the `models` feature (cargo build --features oliviadb-server/models; the Docker image has it); remove the block, set every built-in switch off, or use models behind a service (docs/models.md)".into())
+    Err("the configuration's models block asks for built-in models, but this oliviadb-server was built without the `models` feature (the release archives are built without it; the container image has it; from source: cargo build --release -p oliviadb-server --features oliviadb-server/models); remove the block, set every built-in switch off, or use models behind a service (docs/models.md)".into())
 }
 
 #[cfg(feature = "models")]
@@ -294,6 +294,8 @@ mod tests {
             assert!(e.contains("fetch-models.sh --server /nonexistent-models"), "{e}");
         } else {
             assert!(e.contains("`models` feature"), "{e}");
+            // OliviaDB/oliviadb#287: the message says which builds have them.
+            assert!(e.contains("release archives are built without it") && e.contains("container image has it"), "{e}");
         }
     }
 }

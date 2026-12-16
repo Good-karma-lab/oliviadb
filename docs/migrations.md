@@ -68,7 +68,7 @@ oliviadb migrate --server https://localhost:8443 --ca oliviadb-ca.pem --dir migr
 `--dry-run` reads everything and prints how many nodes **would** be copied and how many already hold
 the value; it writes nothing, not even the record, so the real run starts at the beginning.
 Progress goes to standard error, one line per page; the result, one line per step, to standard
-output (`--json` for a machine). `--page N` sets the nodes read per page (1 to 1000, default 100),
+output (`--json` for a machine). `--page N` sets the nodes read per page (1 to 1000, default 100; without `--page`, a profile whose `list ... limit N` grants fewer nodes per call is read with N),
 `--ca FILE` trusts a certificate (default: the system's roots; over `https://` the server's certificate must be one of them, a different one is refused), `--concurrency N` copies N nodes of a page at the same time (1 to 64, default 1). Exit code 0: every step is applied
 (or was); 3: a step failed (its record keeps the position, run the command again).
 
@@ -191,7 +191,9 @@ steps:
   `oliviadb schema apply NEW --store DIR`: the server has no network call that changes the schema, and
   `schema apply` opens the store itself, which a running server holds locked, so a release is **stop the
   server, apply the schema, start the server (with the same schema file), `oliviadb migrate`**. The deployed
-  schema is recorded in the store, so a restart does not bring an older one back. A copy that is more than `new = old`
+  schema is recorded in the store, so a restart does not bring an older one back: a server started with a
+  schema file older than the version the offline step deployed (or one that breaks it) refuses to start and
+  names both versions. A copy that is more than `new = old`
 (a computed value, a lookup in another table) is written in your language with the typed client,
 as below.
 

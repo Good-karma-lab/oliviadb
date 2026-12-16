@@ -49,6 +49,15 @@ pub struct Rate {
     pub burst: u32,
 }
 
+impl HttpLimits {
+    /// The request rates in one line, for the start-up log (an operator sees what throttles a
+    /// load test).
+    pub fn rates_line(&self) -> String {
+        let r = |r: Rate| if r.per_second == 0 { "no limit".to_string() } else { format!("{}/s, burst {}", r.per_second, r.burst) };
+        format!("http_limits rates: per address {}, per caller {} (0 switches a limit off)", r(self.rate_per_address), r(self.rate_per_caller))
+    }
+}
+
 impl Default for HttpLimits {
     fn default() -> HttpLimits {
         HttpLimits {
@@ -58,8 +67,8 @@ impl Default for HttpLimits {
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
-            rate_per_address: Rate { per_second: 1000, burst: 2000 },
-            rate_per_caller: Rate { per_second: 500, burst: 1000 },
+            rate_per_address: Rate { per_second: 20_000, burst: 40_000 },
+            rate_per_caller: Rate { per_second: 10_000, burst: 20_000 },
             max_blocking: 256,
             blocking_wait: Duration::from_secs(5),
         }

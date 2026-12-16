@@ -16,7 +16,7 @@
 //!          tenant|H|eid|attr                 version of (entity, attribute): CAS
 //!          tenant|K|principal                core memory (persona, standing facts)
 //!          tenant|P|name                     tenant policy text (always pinned)
-//!          tenant|W                          learned recall weights
+//!          tenant|W|principal                learned recall weights of a principal
 //! durable or session, by the write's class:
 //!          tenant|T|principal|thread|at|id   episode
 //! durable  tenant|I|step                     idempotency record of a step whose writes
@@ -24,7 +24,7 @@
 //! session  tenant|I|step                     idempotency record of a step with session
 //!                                            writes only
 //!          tenant|X|pack                     context pack (what the agent was given)
-//!          tenant|U|id                       utility of a node (feedback)
+//!          tenant|U|principal|id             utility of a node for a principal (feedback)
 //! ```
 
 use crate::crypto::{CryptoError, KeyStore, Sealed};
@@ -284,7 +284,8 @@ struct Index {
     /// (tenant, entity id) → nodes about it (claims and episodes): the mention index.
     mentions: HashMap<(String, String), HashSet<u64>>,
     restricted: HashMap<(String, String), u64>,
-    utility: HashMap<u64, f32>,
+    /// (principal, node) → utility: what a principal's own feedback taught.
+    utility: HashMap<(String, u64), f32>,
     /// (tenant, entity, attribute) → claim ids, newest last.
     heads: HashMap<(String, String, String), Vec<u64>>,
     /// (tenant, thread) → episode ids (the recent channel).
@@ -325,7 +326,7 @@ pub struct Memory {
     idx: RwLock<Index>,
     next_id: AtomicU64,
     scratch: Mutex<HashMap<(String, String), Scratch>>,
-    weights: RwLock<HashMap<String, Weights>>,
+    weights: RwLock<HashMap<(String, String), Weights>>,
     group: crate::gsync::GroupSync,
     /// How far the clock is moved forward (see `now`).
     clock_lead: AtomicU64,
@@ -520,15 +521,15 @@ impl Memory {
                         self.see_id(e.id);
                         self.index_episode(&mut idx, &tenant, class, &k, &e);
                     }
-                    b"U" if p.len() >= 3 => {
-                        let id = u64::from_be_bytes(p[2].clone().try_into().unwrap_or([0; 8]));
+                    b"U" if p.len() >= 4 => {
+                        let id = u64::from_be_bytes(p[3].clone().try_into().unwrap_or([0; 8]));
                         if let Ok(u) = uj::<f32>(&v) {
-                            idx.utility.insert(id, u);
+                            idx.utility.insert((String::from_utf8_lossy(&p[2]).to_string(), id), u);
                         }
                     }
-                    b"W" => {
+                    b"W" if p.len() >= 3 => {
                         if let Ok(w) = uj::<Weights>(&v) {
-                            self.weights.write().unwrap().insert(tenant, w);
+                            self.weights.write().unwrap().insert((tenant, String::from_utf8_lossy(&p[2]).to_string()), w);
                         }
                     }
                     _ => {}
@@ -668,7 +669,7 @@ impl Memory {
                 h.retain(|x| *x != id);
             }
         }
-        idx.utility.remove(&id);
+        idx.utility.retain(|(_, i), _| *i != id);
     }
 
     // ---- entities ---------------------------------------------------------------
@@ -1183,8 +1184,8 @@ impl Memory {
 
     // ---- RECALL -----------------------------------------------------------------
 
-    pub fn weights(&self, tenant: &str) -> Weights {
-        self.weights.read().unwrap().get(tenant).cloned().unwrap_or_default()
+    pub fn weights(&self, tenant: &str, principal: &str) -> Weights {
+        self.weights.read().unwrap().get(&(tenant.to_string(), principal.to_string())).cloned().unwrap_or_default()
     }
 
     /// Whether `principal` may see node `n` at the requested times.
@@ -1265,7 +1266,7 @@ impl Memory {
         }
         let tk = &*self.cfg.tokens;
         let now = self.now();
-        let w = self.weights(&q.tenant);
+        let w = self.weights(&q.tenant, &q.principal);
         // 0. Pinned prefix (T0): policies are never truncated.
         let (policies, core) = self.pinned(&q.tenant, &q.principal)?;
         let mut t0 = String::new();
@@ -1445,12 +1446,13 @@ impl Memory {
             let half = if n.kind == Kind::Claim { 365.0 } else { 30.0 };
             w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[1] * n.trust.max(0.01).ln() + w.score[2] * n.conf.max(0.01).ln()
                 - w.score[3] * (1.0 + age_days / half).ln()
-                + w.score[4] * idx.utility.get(&id).copied().unwrap_or(0.0)
+                + w.score[4] * idx.utility.get(&(q.principal.clone(), id)).copied().unwrap_or(0.0)
         };
         let structured = !lists[0].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() || rrf.keys().any(|id| idx.nodes[id].kind == Kind::Claim);
         let plain = self.cfg.plain_hybrid && !structured;
-        let plain_score =
-            |id: u64| -> f32 { w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[4] * idx.utility.get(&id).copied().unwrap_or(0.0) };
+        let plain_score = |id: u64| -> f32 {
+            w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[4] * idx.utility.get(&(q.principal.clone(), id)).copied().unwrap_or(0.0)
+        };
         let mut cand: Vec<(u64, f32)> = rrf.keys().map(|&id| (id, if plain { plain_score(id) } else { score(id) })).collect();
         cand.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if let Some(rr) = &self.cfg.reranker {
@@ -1837,6 +1839,7 @@ impl Memory {
         if let Some(v) = self.session.lock().unwrap().get(&done, u64::MAX)? {
             return Ok(serde_json::from_slice::<usize>(&v).unwrap_or(0));
         }
+        let who = rec.principal.clone();
         let used_refs: Vec<String> = used_refs.iter().filter(|r| rec.items.iter().any(|(x, _, _)| x == *r)).cloned().collect();
         let used_refs = &used_refs[..];
         let mut used: Vec<String> = used_refs.to_vec();
@@ -1849,13 +1852,29 @@ impl Memory {
             }
             used.retain(|r| a.contains(&format!("[{r}]")) || used_refs.contains(r));
         }
+        // One credit per principal and item in the window.
+        let now = self.now();
+        let gkey = |node: u64| key(&[tenant.as_bytes(), b"G", who.as_bytes(), &be(node)]);
+        let node_of = |r: &String| rec.items.iter().find(|(x, _, _)| x == r).map(|(_, n, _)| *n);
+        {
+            let sdb = self.session.lock().unwrap();
+            used.retain(|r| {
+                node_of(r).is_some_and(|node| {
+                    sdb.get(&gkey(node), u64::MAX)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| serde_json::from_slice::<u64>(&v).ok())
+                        .is_none_or(|at| now.saturating_sub(at) >= 3_600_000)
+                })
+            });
+        }
         let used_set: HashSet<&String> = used.iter().collect();
         let n_items = rec.items.len().max(1) as f32;
         let mut idx = self.idx.write().unwrap();
         let mut credit = [0f32; 5];
         let mut writes = vec![];
         for (r, node, chans) in &rec.items {
-            let u = idx.utility.entry(*node).or_default();
+            let u = idx.utility.entry((who.clone(), *node)).or_default();
             if used_set.contains(r) {
                 // Bounded contribution per call; positional bias is not modelled yet.
                 *u = (*u + 1.0 / used.len().max(1) as f32).min(5.0);
@@ -1871,7 +1890,7 @@ impl Memory {
         }
         drop(idx);
         let mut wmap = self.weights.write().unwrap();
-        let w = wmap.entry(tenant.to_string()).or_default();
+        let w = wmap.entry((tenant.to_string(), who.clone())).or_default();
         let total: f32 = credit.iter().sum();
         if total > 0.0 {
             for c in 0..5 {
@@ -1884,12 +1903,15 @@ impl Memory {
         let mut t = Txn::latest();
         t.put(&done, &j(&used.len()));
         for (node, u) in writes {
-            t.put(&key(&[tenant.as_bytes(), b"U", &be(node)]), &j(&u));
+            t.put(&key(&[tenant.as_bytes(), b"U", who.as_bytes(), &be(node)]), &j(&u));
         }
+        for r in &used {
+            if let Some(node) = node_of(r) {
+                t.put(&gkey(node), &j(&now));
+            }
+        }
+        t.put(&key(&[tenant.as_bytes(), b"W", who.as_bytes()]), &j(&wv));
         t.commit(&mut self.session.lock().unwrap())?;
-        let mut t = Txn::latest();
-        t.put(&key(&[tenant.as_bytes(), b"W"]), &j(&wv));
-        t.commit(&mut self.durable.lock().unwrap())?;
         Ok(used.len())
     }
 
@@ -1913,11 +1935,11 @@ impl Memory {
         let mut idx = self.idx.write().unwrap();
         let ids: Vec<u64> = idx.nodes.iter().filter(|(_, n)| n.tenant == tenant).map(|(id, _)| *id).collect();
         for id in &ids {
-            if let Some(u) = idx.utility.get_mut(id)
-                && *u != 0.0
-            {
-                *u *= 0.9;
-                rep.decayed_utility += 1;
+            for ((_, i), u) in idx.utility.iter_mut() {
+                if i == id && *u != 0.0 {
+                    *u *= 0.9;
+                    rep.decayed_utility += 1;
+                }
             }
         }
         // Decay: old, unused, not cited as evidence → body replaced by its summary.
@@ -1927,7 +1949,7 @@ impl Memory {
             if n.kind != Kind::Episode
                 || n.cold
                 || now.saturating_sub(n.at_ms) < cool_after_ms
-                || idx.utility.get(id).copied().unwrap_or(0.0) > 0.5
+                || idx.utility.iter().any(|((_, i), u)| i == id && *u > 0.5)
                 || cited.contains(id)
             {
                 continue;

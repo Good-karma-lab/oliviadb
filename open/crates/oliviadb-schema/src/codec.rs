@@ -654,7 +654,11 @@ pub fn compare_value(ty: &Type, a: &Json, b: &Json) -> Result<(bool, Option<std:
             let f = |v: &Json| -> Result<f64, String> { text(v)?.parse::<f64>().map_err(|_| "a number expected".to_string()) };
             f(a)?.partial_cmp(&f(b)?)
         }
-        Type::String { .. } | Type::Text | Type::Date | Type::Timestamp => Some(text(a)?.cmp(&text(b)?)),
+        Type::String { .. } | Type::Text => Some(text(a)?.cmp(&text(b)?)),
+        // Dates and timestamps are compared as the days and instants they are, not as text
+        // (`...05Z` sorts after `...05.311754Z` as text), and a value that is not one is refused.
+        Type::Date => Some(parse_date(&text(a)?)?.cmp(&parse_date(&text(b)?)?)),
+        Type::Timestamp => Some(parse_timestamp_cmp(&text(a)?)?.cmp(&parse_timestamp_cmp(&text(b)?)?)),
         Type::Bool | Type::Enum(_) | Type::Bytes(_) | Type::Ref { .. } => return Ok((text(a)? == text(b)?, None)),
     };
     Ok((ord == Some(std::cmp::Ordering::Equal), ord))
@@ -750,6 +754,25 @@ pub fn parse_date(s: &str) -> Result<i64, String> {
         return Err(bad());
     }
     Ok(days_from_civil(y, m, d))
+}
+
+/// An instant to compare: [`parse_timestamp`], but with a fraction of up to 9 digits (the
+/// microseconds, then the nanoseconds as a second part), as ISO 8601 (RFC 3339 5.6) allows any
+/// number of fraction digits.
+pub fn parse_timestamp_cmp(s: &str) -> Result<(i64, u32), String> {
+    if let Some(dot) = s.find('.') {
+        let digits = s[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 6 {
+            if digits > 9 {
+                return Err(format!("{s:?}: a fraction of at most 9 digits"));
+            }
+            let (keep, extra) = (&s[dot + 1..dot + 7], &s[dot + 7..dot + 1 + digits]);
+            let micros = parse_timestamp(&format!("{}{keep}{}", &s[..dot + 1], &s[dot + 1 + digits..]))?;
+            let nanos = format!("{extra:0<3}").parse::<u32>().map_err(|_| format!("{s:?} is not a timestamp"))?;
+            return Ok((micros, nanos));
+        }
+    }
+    Ok((parse_timestamp(s)?, 0))
 }
 
 pub fn timestamp_text(micros: i64) -> String {
@@ -1489,6 +1512,28 @@ mod tests {
         assert_eq!(parse_timestamp("1970-01-01T01:00:00+01:00").unwrap(), 0);
         assert_eq!(timestamp_text(-1), "1969-12-31T23:59:59.999999Z");
         assert!(parse_timestamp("1970-01-01T00:00:00.1234567Z").is_err());
+    }
+
+    /// Refs OliviaDB/oliviadb#305. The expected order is that of the instants (RFC 3339), which
+    /// the text form does not give: `...05Z` is before `...05.311754Z`'s second boundary.
+    #[test]
+    fn dates_and_timestamps_compare_as_instants_not_as_text() {
+        use std::cmp::Ordering::*;
+        let s = |x: &str| Json::Str(x.into());
+        let ts = |a: &str, b: &str| compare_value(&Type::Timestamp, &s(a), &s(b)).map(|r| r.1);
+        // Stored text with a fraction against a bound without one.
+        assert_eq!(ts("2026-12-15T15:03:05.311754Z", "2026-12-15T15:03:05Z").unwrap(), Some(Greater));
+        assert_eq!(ts("2026-12-15T15:03:06.220000Z", "2026-12-15T15:03:06Z").unwrap(), Some(Greater));
+        // An offset is an instant: 16:03:06+01:00 is 15:03:06Z.
+        assert_eq!(ts("2026-12-15T15:03:06.000000Z", "2026-12-15T16:03:06+01:00").unwrap(), Some(Equal));
+        assert_eq!(ts("2026-12-15T15:03:05.5Z", "2026-12-15T16:03:06+01:00").unwrap(), Some(Less));
+        // Any fraction length up to nanoseconds.
+        assert_eq!(ts("2026-12-15T15:03:05.123456Z", "2026-12-15T15:03:05.123456789Z").unwrap(), Some(Less));
+        assert!(ts("2026-12-15T15:03:05Z", "banana").is_err());
+        let d = |a: &str, b: &str| compare_value(&Type::Date, &s(a), &s(b)).map(|r| r.1);
+        assert_eq!(d("2026-12-15", "2026-12-16").unwrap(), Some(Less));
+        assert!(d("2026-12-15", "banana").is_err());
+        assert!(d("2026-12-15", "2026-13-01").is_err());
     }
 
     #[test]

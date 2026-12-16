@@ -16,7 +16,7 @@
 //!          tenant|H|eid|attr                 version of (entity, attribute): CAS
 //!          tenant|K|principal                core memory (persona, standing facts)
 //!          tenant|P|name                     tenant policy text (always pinned)
-//!          tenant|W                          learned recall weights
+//!          tenant|W|principal                learned recall weights of a principal
 //! durable or session, by the write's class:
 //!          tenant|T|principal|thread|at|id   episode
 //! durable  tenant|I|step                     idempotency record of a step whose writes
@@ -24,7 +24,8 @@
 //! session  tenant|I|step                     idempotency record of a step with session
 //!                                            writes only
 //!          tenant|X|pack                     context pack (what the agent was given)
-//!          tenant|U|id                       utility of a node (feedback)
+//!          tenant|U|principal|id             utility of a node for a principal (feedback)
+//!          tenant|G|principal|id             when the principal's feedback last credited the node
 //! ```
 
 use crate::crypto::{CryptoError, KeyStore, Sealed};
@@ -33,6 +34,7 @@ use crate::model::*;
 use crate::policy::Policy;
 use crate::text::{Embedder, TokenCounter, VecIndex, cosine, normalize, words};
 use oliviadb_core::clock::{Clock, SystemClock};
+use oliviadb_core::sync::{MutexExt, RwLockExt};
 use oliviadb_core::vfs::OsVfs;
 use oliviadb_core::{Db, Options, Txn};
 use serde::{Deserialize, Serialize};
@@ -313,6 +315,10 @@ impl Default for Weights {
     }
 }
 
+/// How long one principal's credit for an item holds: feedback that names the item again
+/// within this time (in the same pack or another) is not credited.
+pub const FEEDBACK_WINDOW_MS: u64 = 3_600_000;
+
 const CHANNELS: [&str; 5] = ["structural", "bm25", "vector", "recent", "khop"];
 
 pub struct Memory {
@@ -325,7 +331,9 @@ pub struct Memory {
     idx: RwLock<Index>,
     next_id: AtomicU64,
     scratch: Mutex<HashMap<(String, String), Scratch>>,
-    weights: RwLock<HashMap<String, Weights>>,
+    /// Learned recall weights per (tenant, principal): one principal's feedback does not move
+    /// another's ranking.
+    weights: RwLock<HashMap<(String, String), Weights>>,
     group: crate::gsync::GroupSync,
     /// How far the clock is moved forward (see `now`).
     clock_lead: AtomicU64,
@@ -549,7 +557,7 @@ impl Memory {
         let mut idx = Index::new(self.cfg.index_budget_bytes);
         let mut newest = 0u64;
         for (name, db) in [("durable", &self.durable), ("session", &self.session)] {
-            let mut db = db.write().unwrap();
+            let mut db = db.write_ok();
             if check {
                 self.check_marker(&mut db, name)?;
             }
@@ -591,11 +599,14 @@ impl Memory {
                                     idx.aliases.insert((tenant.clone(), h), String::from_utf8_lossy(&p[3]).to_string());
                                 }
                             }
-                            b"W" => {
+                            // `tenant|W|principal`. A record of the tenant as a whole (`tenant|W`),
+                            // as earlier versions kept, is no principal's and is not used.
+                            b"W" if p.len() >= 3 => {
                                 if let Ok(w) = uj::<Weights>(&v) {
-                                    self.weights.write().unwrap().insert(tenant.clone(), w);
+                                    self.weights.write_ok().insert((tenant.clone(), String::from_utf8_lossy(&p[2]).to_string()), w);
                                 }
                             }
+                            b"W" => {}
                             b"QS" => {
                                 let d = crate::rindex::Stats::decode(&v).map_err(MemError::Invalid)?;
                                 self.see_id(d.max_id);
@@ -700,6 +711,13 @@ impl Memory {
         }
     }
 
+    /// The guard's risk of a fact: the larger of the risk of its value alone and of the fact as
+    /// one line (its entity and attribute names are read by the next agent too). Zero without
+    /// a guard.
+    fn fact_risk(&self, entity: &str, attr: &str, value: &str) -> f32 {
+        self.cfg.guard.as_ref().map_or(0.0, |g| g.risk(value).max(g.risk(&format!("{entity} {attr}: {value}"))))
+    }
+
     fn claim_node(tenant: &str, k: &[u8], c: &ClaimRec) -> Node {
         Node {
             kind: Kind::Claim,
@@ -720,7 +738,7 @@ impl Memory {
             conf: c.conf,
             attr: c.attr.clone(),
             cold: false,
-            risk: 0.0,
+            risk: c.risk,
             mentions: vec![],
             dl: 0,
             tokens: vec![],
@@ -1102,6 +1120,8 @@ impl Memory {
                 visibility: r.visibility.clone(),
                 inferred: c.inferred,
                 expected_version: None,
+                // A fact stated in a flagged episode is as untrusted as the episode.
+                risk: ep.risk.max(self.fact_risk(&c.entity, &c.attr, &c.value)),
             };
             match self.write_claim(&ddb, &mut batch, &input) {
                 Ok(d) => decisions.push(d),
@@ -1166,7 +1186,7 @@ impl Memory {
     /// use `oliviadb_core::db::POINT_READ_BLOCK_SIZE`).
     #[doc(hidden)]
     pub fn block_sizes(&self) -> [usize; 2] {
-        [self.durable.read().unwrap().options().block_size, self.session.read().unwrap().options().block_size]
+        [self.durable.read_ok().options().block_size, self.session.read_ok().options().block_size]
     }
 
     /// Number of log syncs of the durable tree so far (group commit diagnostics).
@@ -1209,6 +1229,8 @@ impl Memory {
         visibility: Visibility,
     ) -> Result<(Decision, u64)> {
         self.admit()?;
+        // The guard before any lock (a model-backed guard answers in its own time).
+        let risk = self.fact_risk(entity, attr, value);
         let mut idx = crate::lockorder::write(&self.idx, crate::lockorder::INDEX);
         let mut ddb = crate::lockorder::write(&self.durable, crate::lockorder::DURABLE);
         let eid = self.entity(&mut ddb, &mut idx, tenant, entity)?;
@@ -1230,6 +1252,7 @@ impl Memory {
             visibility,
             inferred: false,
             expected_version,
+            risk,
         };
         let mut batch = Batch::default();
         let d = self.write_claim(&ddb, &mut batch, &input)?;
@@ -1455,6 +1478,7 @@ impl Memory {
                 author: w.author.to_string(),
                 visibility: w.visibility.clone(),
                 inferred: w.inferred,
+                risk: w.risk,
             };
             let k = key(&[w.tenant.as_bytes(), b"C", w.eid.as_bytes(), w.attr.as_bytes(), &be(id)]);
             b.plain.insert(id, w.value.to_string());
@@ -1526,12 +1550,12 @@ impl Memory {
 
     pub fn scratch_put(&self, tenant: &str, k: &str, v: &[u8], ttl_ms: u64) {
         let exp = self.now() + ttl_ms;
-        self.scratch.lock().unwrap().insert((tenant.into(), k.into()), (v.to_vec(), exp));
+        self.scratch.lock_ok().insert((tenant.into(), k.into()), (v.to_vec(), exp));
     }
 
     pub fn scratch_get(&self, tenant: &str, k: &str) -> Option<Vec<u8>> {
         let now = self.now();
-        let mut s = self.scratch.lock().unwrap();
+        let mut s = self.scratch.lock_ok();
         match s.get(&(tenant.to_string(), k.to_string())) {
             Some((v, exp)) if *exp > now => Some(v.clone()),
             Some(_) => {
@@ -1605,8 +1629,9 @@ impl Memory {
         })
     }
 
-    pub fn weights(&self, tenant: &str) -> Weights {
-        self.weights.read().unwrap().get(tenant).cloned().unwrap_or_default()
+    /// The recall weights of a principal (the defaults until its feedback has moved them).
+    pub fn weights(&self, tenant: &str, principal: &str) -> Weights {
+        self.weights.read_ok().get(&(tenant.to_string(), principal.to_string())).cloned().unwrap_or_default()
     }
 
     /// Whether `principal` may see node `n` at the requested times.
@@ -1785,7 +1810,8 @@ impl Memory {
         }
         let tk = &*self.cfg.tokens;
         let now = self.now();
-        let w = self.weights(&q.tenant);
+        let w = self.weights(&q.tenant, &q.principal);
+        let who: Arc<str> = Arc::from(q.principal.as_str());
         // 0. Pinned prefix (T0): policies are never truncated.
         let (policies, core) = self.pinned(&q.tenant, &q.principal)?;
         let mut t0 = String::new();
@@ -1963,11 +1989,11 @@ impl Memory {
             let half = if n.kind == Kind::Claim { 365.0 } else { 30.0 };
             w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[1] * n.trust.max(0.01).ln() + w.score[2] * n.conf.max(0.01).ln()
                 - w.score[3] * (1.0 + age_days / half).ln()
-                + w.score[4] * self.utility(&tr, &idx, id)
+                + w.score[4] * self.utility(&tr, &idx, &who, id)
         };
         let structured = !lists[0].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() || rrf.keys().any(|id| nd(*id).kind == Kind::Claim);
         let plain = self.cfg.plain_hybrid && !structured;
-        let plain_score = |id: u64| -> f32 { w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[4] * self.utility(&tr, &idx, id) };
+        let plain_score = |id: u64| -> f32 { w.score[0] * (rrf.get(&id).copied().unwrap_or(0.0) + 1e-4).ln() + w.score[4] * self.utility(&tr, &idx, &who, id) };
         let mut cand: Vec<(u64, f32)> = rrf.keys().map(|&id| (id, if plain { plain_score(id) } else { score(id) })).collect();
         cand.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if let Some(rr) = &self.cfg.reranker {
@@ -2022,7 +2048,7 @@ impl Memory {
         let mut by_entity: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (id, _) in &cand {
             let n = nd(*id);
-            if n.kind == Kind::Claim {
+            if n.kind == Kind::Claim && n.risk < 0.5 {
                 by_entity.entry(n.entities[0].clone()).or_default().push(*id);
             }
         }
@@ -2080,7 +2106,8 @@ impl Memory {
                     }
                 }
             }
-            let mut ids: Vec<u64> = cand.into_iter().filter(|id| keep(*id)).collect();
+            // A fact the guard flagged is never part of a set line.
+            let mut ids: Vec<u64> = cand.into_iter().filter(|id| keep(*id) && get(*id).is_none_or(|n| n.risk < 0.5)).collect();
             ids.sort_by_key(|i| (get(*i).map_or(0, |n| n.valid_from), *i));
             ids
         };
@@ -2111,6 +2138,29 @@ impl Memory {
                 continue;
             }
             match n.kind {
+                Kind::Claim if n.risk >= 0.5 => {
+                    // Untrusted fact (the guard flagged it, or the episode it was written
+                    // with): only a marker, as for an episode. Entity, attribute and value
+                    // are read by expanding the ref on purpose.
+                    let text = "[withheld: untrusted fact flagged as possible prompt injection; expand this ref deliberately to read it]".to_string();
+                    let cost = tk.count(&text) + 6;
+                    if cost <= budget {
+                        budget -= cost;
+                        used.insert(*id);
+                        items.push(PackItem {
+                            r#ref: String::new(),
+                            node: *id,
+                            kind: "claim".into(),
+                            facts: vec![],
+                            superseded_by: vec![],
+                            text,
+                            tokens: cost,
+                            score: *sc,
+                            channels: ranks.get(id).cloned().unwrap_or_default(),
+                            withheld: true,
+                        });
+                    }
+                }
                 Kind::Claim => {
                     let e = &n.entities[0];
                     let group = &by_entity[e];
@@ -2379,12 +2429,12 @@ impl Memory {
     /// Write a pack record to the session tree (readers hold that tree only for each read,
     /// so this waits for reads in flight, not for whole calls).
     fn record_pack(&self, rec: (Vec<u8>, Vec<u8>)) -> std::result::Result<(), oliviadb_core::Error> {
-        self.pending_packs.lock().unwrap().push(rec);
+        self.pending_packs.lock_ok().push(rec);
         self.flush_packs(&mut crate::lockorder::write(&self.session, crate::lockorder::SESSION))
     }
 
     fn flush_packs(&self, db: &mut Db) -> std::result::Result<(), oliviadb_core::Error> {
-        let recs = std::mem::take(&mut *self.pending_packs.lock().unwrap());
+        let recs = std::mem::take(&mut *self.pending_packs.lock_ok());
         if recs.is_empty() {
             return Ok(());
         }
@@ -2468,7 +2518,11 @@ impl Memory {
                 continue;
             }
             let shown = self.render(&tr, &idx, f.id, policy, &row_ok, &tkey);
-            f.value = shown.split_once(": ").map_or(String::new(), |x| x.1.to_string());
+            f.value = if n.risk >= 0.5 {
+                crate::memory::retrieve::WITHHELD_FACT.to_string()
+            } else {
+                shown.split_once(": ").map_or(String::new(), |x| x.1.to_string())
+            };
             out.push(f);
         }
         Ok(out)
@@ -2578,7 +2632,7 @@ impl Memory {
         outcome: Outcome,
     ) -> Result<FeedbackReport> {
         self.admit()?;
-        let _one_at_a_time = self.feedback_lock.lock().unwrap();
+        let _one_at_a_time = self.feedback_lock.lock_ok();
         let r = self.feedback_inner(tenant, principal, pack, used_refs, answer, outcome);
         self.durable_sync()?;
         r
@@ -2612,6 +2666,9 @@ impl Memory {
         if let Some(v) = crate::lockorder::read(&self.session, crate::lockorder::SESSION).get(&done, u64::MAX)? {
             return Ok(FeedbackReport { credited: serde_json::from_slice::<usize>(&v).unwrap_or(0), repeated: true, ignored: vec![] });
         }
+        // What feedback teaches is the receiver's own: its utilities and its channel weights
+        // are kept per principal, so it cannot move another principal's ranking.
+        let who: Arc<str> = Arc::from(rec.principal.as_str());
         // Only refs of the pack are credited.
         let in_pack = |r: &String| rec.items.iter().any(|(x, _, _)| x == r);
         let ignored: Vec<String> = used_refs.iter().filter(|r| !in_pack(r)).cloned().collect();
@@ -2627,13 +2684,29 @@ impl Memory {
             }
             used.retain(|r| a.contains(&format!("[{r}]")) || used_refs.contains(r));
         }
+        // An item gains utility from one principal's feedback at most once per window
+        // (`FEEDBACK_WINDOW_MS`), however many packs ask for it: a new pack is free, a credit
+        // is not.
+        let now = self.now();
+        let gkey = |node: u64| key(&[tenant.as_bytes(), b"G", who.as_bytes(), &be(node)]);
+        let ukey = |node: u64| key(&[tenant.as_bytes(), b"U", who.as_bytes(), &be(node)]);
+        let sdb = crate::lockorder::read(&self.session, crate::lockorder::SESSION);
+        let node_of = |r: &String| rec.items.iter().find(|(x, _, _)| x == r).map(|(_, n, _)| *n);
+        used.retain(|r| {
+            node_of(r).is_some_and(|node| {
+                sdb.get(&gkey(node), u64::MAX)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_slice::<u64>(&v).ok())
+                    .is_none_or(|at| now.saturating_sub(at) >= FEEDBACK_WINDOW_MS)
+            })
+        });
         let used_set: HashSet<&String> = used.iter().collect();
         let n_items = rec.items.len().max(1) as f32;
-        let sdb = crate::lockorder::read(&self.session, crate::lockorder::SESSION);
         let mut credit = [0f32; 5];
         let mut writes = vec![];
         for (r, node, chans) in &rec.items {
-            let mut uv = sdb.get(&key(&[tenant.as_bytes(), b"U", &be(*node)]), u64::MAX)?.and_then(|v| serde_json::from_slice::<f32>(&v).ok()).unwrap_or(0.0);
+            let mut uv = sdb.get(&ukey(*node), u64::MAX)?.and_then(|v| serde_json::from_slice::<f32>(&v).ok()).unwrap_or(0.0);
             let u = &mut uv;
             if used_set.contains(r) {
                 // Bounded contribution per call; positional bias is not modelled yet.
@@ -2649,22 +2722,29 @@ impl Memory {
             writes.push((*node, *u));
         }
         drop(sdb);
-        let mut wmap = self.weights.write().unwrap();
-        let w = wmap.entry(tenant.to_string()).or_default();
+        // The new weights are computed here and become visible only after the commit.
+        let mut wv = self.weights(tenant, &who);
         let total: f32 = credit.iter().sum();
         if total > 0.0 {
             for c in 0..5 {
-                w.channel[c] = (0.95 * w.channel[c] + 0.05 * 5.0 * credit[c] / total).clamp(0.1, 3.0);
+                wv.channel[c] = (0.95 * wv.channel[c] + 0.05 * 5.0 * credit[c] / total).clamp(0.1, 3.0);
             }
-            w.version += 1;
+            wv.version += 1;
         }
-        let wv = w.clone();
-        drop(wmap);
+        // One commit to one tree carries the done marker, the utilities, the credit times and
+        // the weights: a crash leaves all of them or none (a marker without its effect would
+        // make the pack's feedback impossible to apply again).
         let mut t = Txn::latest();
         t.put(&done, &j(&used.len()));
         for (node, u) in &writes {
-            t.put(&key(&[tenant.as_bytes(), b"U", &be(*node)]), &j(u));
+            t.put(&ukey(*node), &j(u));
         }
+        for r in &used {
+            if let Some(node) = node_of(r) {
+                t.put(&gkey(node), &j(&now));
+            }
+        }
+        t.put(&key(&[tenant.as_bytes(), b"W", who.as_bytes()]), &j(&wv));
         {
             // Under the index's write lock: a recall reads one state of the utilities.
             // The write lock excludes recalls while the utilities change (index before the
@@ -2673,11 +2753,9 @@ impl Memory {
             let idx = crate::lockorder::write(&self.idx, crate::lockorder::INDEX);
             let mut sdb = crate::lockorder::write(&self.session, crate::lockorder::SESSION);
             t.commit(&mut sdb)?;
-            self.utility_written(&idx, &writes);
+            self.utility_written(&idx, &who, &writes);
+            self.weights.write_ok().insert((tenant.to_string(), who.to_string()), wv);
         }
-        let mut t = Txn::latest();
-        t.put(&key(&[tenant.as_bytes(), b"W"]), &j(&wv));
-        t.commit(&mut crate::lockorder::write(&self.durable, crate::lockorder::DURABLE))?;
         Ok(FeedbackReport { credited: used.len(), repeated: false, ignored })
     }
 
@@ -2702,28 +2780,32 @@ impl Memory {
         let mut sdb = crate::lockorder::write(&self.session, crate::lockorder::SESSION);
         let docs = self.tenant_docs(&Trees { d: Tree::Held(&ddb), s: Tree::Held(&sdb), tenant }, &idx);
         // Utility decays (the session tree's utility records).
-        let mut utility: HashMap<u64, f32> = HashMap::new();
         {
             let pre = key(&[tenant.as_bytes(), b"U"]);
             let mut t = Txn::latest();
+            let mut decayed: Vec<(Arc<str>, u64, f32)> = vec![];
             let mut it = sdb.iter(u64::MAX);
             it.seek(&pre)?;
             while it.valid() && it.key().starts_with(&pre) {
-                if let (Some(id), Ok(u)) = (crate::rindex::last_id(it.key()), serde_json::from_slice::<f32>(it.value())) {
-                    if u != 0.0 && docs.binary_search_by_key(&id, |d| d.0).is_ok() {
-                        t.put(it.key(), &j(&(u * 0.9)));
-                        rep.decayed_utility += 1;
-                        utility.insert(id, u * 0.9);
-                    } else {
-                        utility.insert(id, u);
-                    }
+                // `tenant|U|principal|id`; a record without a principal (an earlier version's,
+                // shared by the tenant) is not used and stays as it is.
+                let p = parts(it.key());
+                if p.len() == 4
+                    && let (Some(id), Ok(u)) = (crate::rindex::last_id(it.key()), serde_json::from_slice::<f32>(it.value()))
+                    && u != 0.0
+                    && docs.binary_search_by_key(&id, |d| d.0).is_ok()
+                {
+                    t.put(it.key(), &j(&(u * 0.9)));
+                    rep.decayed_utility += 1;
+                    decayed.push((Arc::from(String::from_utf8_lossy(&p[2]).as_ref()), id, u * 0.9));
                 }
                 it.next()?;
             }
             drop(it);
             t.commit(&mut sdb)?;
-            let vals: Vec<(u64, f32)> = utility.iter().map(|(k, v)| (*k, *v)).collect();
-            self.utility_written(&idx, &vals);
+            for (who, id, u) in decayed {
+                self.utility_written(&idx, &who, &[(id, u)]);
+            }
         }
         // Episodes are never cooled, summarised or deleted here: the log is the source
         // (docs/agent-memory.md, "The log is the source"). Only utilities decay.
@@ -3409,7 +3491,7 @@ impl Memory {
             d.insert("change".into(), change.into());
             d.insert("attr".into(), n.attr.clone().into());
             d.insert("scope".into(), scope_label(&n.visibility).into());
-            if !masked {
+            if !masked && n.risk < 0.5 {
                 d.insert("entity".into(), name.into());
                 d.insert("value".into(), text.split_once(": ").map_or(String::new(), |x| x.1.to_string()).into());
             }
@@ -3689,6 +3771,8 @@ struct ClaimWrite<'a> {
     visibility: Visibility,
     inferred: bool,
     expected_version: Option<u64>,
+    /// The guard's risk of the fact (and of the episode it came with).
+    risk: f32,
 }
 
 impl Default for ClaimRec {
@@ -3711,6 +3795,7 @@ impl Default for ClaimRec {
             author: String::new(),
             visibility: Visibility::Tenant,
             inferred: false,
+            risk: 0.0,
         }
     }
 }

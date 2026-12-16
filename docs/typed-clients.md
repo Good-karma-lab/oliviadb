@@ -90,7 +90,13 @@ Decimals are exact (`Decimal`, `BigDecimal`, the client's `Decimal`, `decimal.De
 timestamps and dates are the language's own (Python `datetime`, Java `Instant` and
 `LocalDate`, TypeScript `Instant` and `PlainDate` of the client). A tree read fills the child
 lists (`accounts`, `entries`) and sets `is_tree` (`isTree`); a node read leaves them empty (an empty
-list, in every language: check `is_tree` before you take an empty list for data).
+list, in every language: check `is_tree` before you take an empty list for data). A tree read that
+was **cut** (by `each`, or by the 1000 nodes of a tree) leaves `is_tree` false in Rust, TypeScript and
+Python too: its lists hold only what was read, and an empty one is not "no children". The cut
+listings and where each goes on are `get_cuts` / `getCuts` / `send_cuts` (the `next` of the answer,
+the empty text for a listing the limit stopped before its first child); read them with `list` and
+`after`. Over HTTP and over the native protocol the same nodes are kept: a tree is read in key order,
+which is the order of the child types as the schema declares them, not the order of their names.
 
 A masked value is shown as a string. A masked number, decimal or date (`****`) is a decode error
 naming the field in every language; a masked text field is text like any other (the answer has no
@@ -516,7 +522,7 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
 * **Reads** take typed paths: `get(path)` (a node; with `tree` its subtree; with `as_of` at a
   version), `list(collection)` (a page; `after`, `to`, `prefix`, `limit`; give a page's `next`
   back as `after` for the next one), `lookup(Index.name(parts))` (a `unique` index gives the
-  record's root or none, another index a list of hits), `search` where the profile grants it.
+  record's root or none, another index every hit: pages of the server are followed with `next` until there is none, so 150 hits are 150, not the first 100; Rust 0.5.4. Where a client's `lookup` still returns only the first page, use its page call (`after`, `limit`) and give `next` back), `search` where the profile grants it.
 * **Cut trees.** A tree read stops at 1000 nodes, and `each(n)` keeps `n` children of every
   listing; the listings either cut are named with the position to go on from. Java:
   `Children.page(account.entries())` (a `Page` whose `next()` goes to `afterNext`). Rust:
@@ -572,10 +578,13 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   adds to numbers: `add` changes a value relative to the stored one, in the transaction, without
   a read first), `delete(path)` where granted. In Java, name a new node's fields with
   `Account.newNode("A-3").currency("EUR").build()` rather than positional arguments.
-  Pass the key parts in schema order and choose each variant case explicitly. Omitted
-  scalar fields get their schema type defaults (for an account, `0.00` and the first status
-  member). The builder supplies these fields in the insert; it does not depend on the
-  server accepting omitted fields. The positional `New` constructor still works.
+  Pass the key parts in schema order and choose each variant case explicitly. `build()` throws
+  `IllegalStateException("missing required fields balance, status")` for every required field
+  that was not set: no builder field has an initial value, and the builder never fills one with its type's default (`""`, `0`, the epoch,
+  the first enum member, which is often a real state such as `open`), as the other languages do
+  not compile an insert that leaves one out. An `optional` field not set is absent, and the
+  component of `New` that holds it is `@Nullable`. The positional `New` constructor takes every
+  field.
 * **Models in a web handler.** A Python model is a frozen dataclass and a TypeScript model a plain
   object with `bigint` and `Decimal` fields, which a JSON encoder does not know. FastAPI (and
   anything that calls `json.dumps`) needs nothing more than the helper: `json.dumps(model,
@@ -590,7 +599,9 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   `insert` and an `update` that may change every field of the new node (an update of a node that
   exists sends them all), on a keyed type with unique keys; otherwise it does not compile (in Python it
   is absent). As with every write, one that was sent and got no answer is never sent again by the
-  client (`OutcomeUnknown`): read the node, then decide. In Java `db.put(path, coll, node)` takes a
+  client (`OutcomeUnknown`): read the node, then decide. A put of a node that exists writes the whole
+  node, so an optional field given as `None` (`null`, or `undefined` or left out in TypeScript) is
+  **cleared**, as an insert leaves it absent; the clients send it as `null`. In Java `db.put(path, coll, node)` takes a
   collection that implements `CanPut` (generated on the same condition, so a `put` the profile does not
   grant does not compile); `written.op()` says `insert` or `update`.
 * **`txn`** collects operations and sends them as one transaction, all or none, over any
@@ -735,6 +746,23 @@ the client tried again inside it; a hook that throws cannot fail a request.
     call, then show that a slow request appears under my span.
     ```
 
+## Wildcards: patterns
+
+A watch names the nodes it follows by a path with `*` for the key of one or more levels
+(`watch Customer/*/Account/*/Posting`). The generated code has a **pattern** type for every node
+type, for that and nothing else: `Customer.any()` is every customer, `Customer.any().accounts()`
+every account list, `.any()` on a list is any one account, so
+`Customer.any().accounts().any().postings()` is the postings of every account of every customer.
+Under a concrete parent a list has `any()` too (`Customer.key("C1").accounts().any()`; Rust:
+`Customer::key("C1").accounts().any()`).
+
+A pattern is not a node path: it has none of the get, update and delete members, so
+`db.delete(Customer.any())` does not compile (Python: `TypeError` at run time, `mypy` refuses it),
+and only `watch`, `watchStream` and `changes` take it. The key `"*"` is never a wildcard: a typed
+path with `"*"` as a key part names the node whose key is the text `*` (`%2A`), and a watch of such
+a path is refused with an error that points to patterns, because no grant names it and the server
+would accept it and deliver nothing.
+
 ## Compile-time split of watch and stream
 
 In Java the change stream and the batch of changes are different classes
@@ -807,7 +835,7 @@ sent:
 |---|---|---|
 | Java | `New` values and `Patch` sets (an `add` is a delta, checked by the server on the result) | `--validation`: Jakarta Bean Validation annotations on the components of `New` (`@Size(max = 20)`, `@Digits(integer = 16, fraction = 2)`, `@Min`/`@Max` of the small integer types, `@NotNull` of the required fields), so Spring's `@Valid` works on a request that carries them. Add `jakarta.validation:jakarta.validation-api` to the project |
 | Python | `encode_fields` of inserts and patch sets (`dsl.check_limit`) | each field of the generated tables has `limit="string(20)"`, and the `New` class annotates its fields with `typing.Annotated` metadata of `oliviadb.constraints` (`Annotated[str, MaxLen(20)]`, `Digits(18, 2)`, `Ge`/`Le` of an integer's range): pydantic enforces `MaxLen`, `Ge`, `Le` when `annotated-types` is installed |
-| TypeScript | `encodeFields` (`checkLimit`) | each field description has `limit: "string(20)"`, and `New<Type>Schema` is the JSON Schema (draft 2020-12) of the new node's JSON form (`maxLength`, `pattern` of a decimal's fraction digits, `minimum`/`maximum`, `x-oliviadb-limit` with the exact limit) |
+| TypeScript | `encodeFields` (`checkLimit`) | each field description has `limit: "string(20)"`, and `New<Type>Schema` is the JSON Schema (draft 2020-12) of the new node's JSON form (`maxLength`, `pattern` of a decimal's fraction digits, `minimum`/`maximum`, `x-oliviadb-limit` with the exact limit). An optional field also accepts `null`; a 64-bit integer (and a `uint32`) is a decimal string or a number within 2^53 (no bound is written as a number a JavaScript number would round), so the schema accepts the values the server accepts; the range of the string form is checked by the server |
 | Rust | `New` values and `Patch` sets (`NewNode::validate()`, `oliviadb::dsl::check_limits`); a required field is a non-`Option` type, so it cannot be missing | each `New*` and `*Patch` lists its limits (`limits()`); derive-style validator integrations are open |
 
 `@Size(max = 20)` counts characters, the server bytes: a string that breaks the annotation

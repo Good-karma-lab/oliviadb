@@ -228,6 +228,11 @@ async fn export_enforces_roles_masks_and_a_fixed_version() {
     op_.call("GET", "export", &[("kind", "other"), ("path", "Customer")], &Value::Null, 400).await;
     op_.call("GET", "export", &[("kind", "aggregate"), ("path", "Customer"), ("x", "1")], &Value::Null, 400).await;
     op_.call("GET", "export", &[("kind", "aggregate"), ("path", "Customer"), ("limit", "257")], &Value::Null, 400).await;
+    // Issue 294: a wildcard path is refused, not exported as an empty, complete listing.
+    for wild in ["Customer/*/Note", "Customer/*", "*"] {
+        let e = op_.call("GET", "export", &[("kind", "aggregate"), ("path", wild)], &Value::Null, 400).await;
+        assert!(e["detail"].as_str().unwrap().contains("wildcard"), "{wild}: {e}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

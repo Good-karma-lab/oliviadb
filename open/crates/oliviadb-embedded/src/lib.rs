@@ -20,8 +20,10 @@
 //! * [`Session::load_ndjson`] seeds from a fixture, one operation per line, in the shape of
 //!   an operation of `POST /v1/txn` (`{"op":"insert","path":"Account/A1","fields":{...}}`),
 //!   so the seed passes through the profile's grants and the schema's checks like production
-//!   writes, in transactions of at most [`FIXTURE_BATCH`] lines (a fixture of several records
-//!   needs `txn scope cross` on the profile, as any transaction over several records does).
+//!   writes, in transactions of at most [`FIXTURE_BATCH`] lines (under `txn scope aggregate`, the
+//!   default, a batch of several roots is refused and is sent again as one transaction for each
+//!   run of operations on the same root; a transaction over several records in all needs
+//!   `txn scope cross`).
 
 use oliviadb_mcp::{Core, Identity, Profile};
 use oliviadb_memory::{Config, Memory};
@@ -123,22 +125,16 @@ impl Session<'_> {
     }
 
     /// Seed from NDJSON: one operation per line (blank lines and lines starting with `#` are
-    /// skipped), applied in transactions of [`FIXTURE_BATCH`] lines. Returns the operations
-    /// applied; a refused batch is an error naming its first line.
+    /// skipped), applied in transactions of at most [`FIXTURE_BATCH`] lines. Returns the operations
+    /// applied; a refused transaction is an error naming its first line.
+    ///
+    /// Under the default `txn scope aggregate` a transaction may write one aggregate record only:
+    /// a batch that holds several roots is refused (403, nothing applied) and is then sent again as
+    /// one transaction for each run of operations on the same root (the first two levels of the
+    /// path, `Account/A1`), and the later batches are cut that way at once. Give the fixture grouped
+    /// by root to keep the transactions full.
     pub fn load_ndjson(&self, text: &str) -> Result<usize, String> {
-        let mut batch: Vec<(usize, Value)> = vec![];
-        let mut applied = 0;
-        let mut flush = |batch: &mut Vec<(usize, Value)>| -> Result<(), String> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let first = batch[0].0;
-            let ops: Vec<Value> = batch.drain(..).map(|(_, v)| v).collect();
-            let n = ops.len();
-            self.txn(ops).map_err(|p| format!("fixture lines from {first}: {} {}", p.status, p.detail))?;
-            applied += n;
-            Ok(())
-        };
+        let mut ops: Vec<(usize, Value)> = vec![];
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -148,12 +144,44 @@ impl Session<'_> {
             if !v.is_object() {
                 return Err(format!("fixture line {}: an operation is a JSON object", i + 1));
             }
-            batch.push((i + 1, v));
-            if batch.len() == FIXTURE_BATCH {
-                flush(&mut batch)?;
+            ops.push((i + 1, v));
+        }
+        let mut by_root = false;
+        for batch in ops.chunks(FIXTURE_BATCH) {
+            let mut todo: std::collections::VecDeque<&[(usize, Value)]> = if by_root { root_runs(batch).into() } else { [batch].into() };
+            while let Some(tx) = todo.pop_front() {
+                let sent = tx.iter().map(|(_, v)| v.clone()).collect();
+                match self.txn(sent) {
+                    Ok(_) => {}
+                    Err(p) if p.status == 403 && root_runs(tx).len() > 1 => {
+                        by_root = true;
+                        for run in root_runs(tx).into_iter().rev() {
+                            todo.push_front(run);
+                        }
+                    }
+                    Err(p) => return Err(format!("fixture lines from {}: {} {}", tx[0].0, p.status, p.detail)),
+                }
             }
         }
-        flush(&mut batch)?;
-        Ok(applied)
+        Ok(ops.len())
     }
+}
+
+/// The root of an operation: the first two levels of its path (`Account/A1`).
+fn root_of(op: &Value) -> String {
+    let path = op.get("path").and_then(Value::as_str).unwrap_or("");
+    path.trim_start_matches('/').split('/').take(2).collect::<Vec<_>>().join("/")
+}
+
+/// The runs of consecutive operations on the same root, in order.
+fn root_runs(ops: &[(usize, Value)]) -> Vec<&[(usize, Value)]> {
+    let mut out = vec![];
+    let mut start = 0;
+    for i in 1..=ops.len() {
+        if i == ops.len() || root_of(&ops[i].1) != root_of(&ops[start].1) {
+            out.push(&ops[start..i]);
+            start = i;
+        }
+    }
+    out
 }

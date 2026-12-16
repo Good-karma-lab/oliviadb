@@ -20,6 +20,13 @@ fn run(db: &Db, id: &str) {
     db.update(Person::key(id), PersonPatch::new().clear_phone().clear_tier()).unwrap();
     let p = db.get(Person::key(id)).send().unwrap();
     assert_eq!((p.phone, p.tier, p.name.as_str()), (None, None, "Ann"));
+    // Issue 256: a put of a node that exists writes the whole node: an optional field given as
+    // `None` is cleared (it was kept, as the field was left out of the body).
+    db.update(Person::key(id), PersonPatch::new().set_phone("777".into()).set_note("keep?".into()).set_age(9)).unwrap();
+    let w = db.put(Person::all(), NewPerson { id: id.into(), name: "Ann2".into(), phone: None, note: Some("n".into()), age: None, tier: None }).send().unwrap();
+    assert_eq!(w.op(), Some("update"));
+    let p = db.get(Person::key(id)).send().unwrap();
+    assert_eq!((p.name.as_str(), p.phone, p.note.as_deref(), p.age, p.tier), ("Ann2", None, Some("n"), None, None));
 }
 
 fn main() {

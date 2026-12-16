@@ -96,6 +96,8 @@ pub fn run(server_dir: &Path, backup_to: Option<&Path>, skip: bool, out: &mut dy
         writeln!(out, "{l}").map_err(|e| e.to_string())?;
     }
     if r == Outcome::Nothing {
+        // A directory of a newer format is not "nothing to upgrade": the server refuses it too.
+        format::check_not_newer(&server_dir.join("memory"))?;
         writeln!(out, "{}: nothing to upgrade (new, or already format {})", server_dir.display(), format::FORMAT).map_err(|e| e.to_string())?;
         return Ok(0);
     }

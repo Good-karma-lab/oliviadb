@@ -120,7 +120,7 @@ aggregate Customer {
     2 balance:  decimal(18,2)
     3 status:   enum { open = "O", closed = "C" }
 
-    child Entry [posted: timestamp desc, seq: int32] {   // two-part key, newest first
+    child Entry [posted: timestamp desc, seq: int32] unique {   // two-part key, newest first
       1 amount: decimal(18,2)
       2 ref:    string(32)
       3 memo:   text
@@ -465,7 +465,7 @@ Every server has agent memory; no setting switches it on. Page: Agent memory.
   `memory_watch` (`expires_ms`), `memory_watch_list` and `memory_watch_delete` manage watches
   (old names `oliviadb_path`, `watch_create` are deprecated aliases for one release).
 * Framework adapters: use one when the application already uses that framework (table on the
-  Agent memory page). How to install each (0.5.2):
+  Agent memory page). How to install each (0.5.4):
   * PyPI: `pip install oliviadb-langgraph`, `oliviadb-llamaindex`, `oliviadb-crewai`,
     `oliviadb-agent-framework`, `oliviadb-google-adk`, `oliviadb-openai-agents`.
   * npm: `npm install @olivia-db/ai-sdk`, `@olivia-db/mastra`.
@@ -518,7 +518,7 @@ expect 422. `"proposals": false` switches it off.
 | 503 `busy` (`retryable: true`) | more than 256 requests in work; or 503 `unavailable` on an HA standby (names the primary) | back off and retry; to the named primary for `unavailable` |
 | 504 `outcome-unknown` | committed on the primary, not confirmed in time | read before writing again (REMEMBER is idempotent per `step_id`) |
 | 413 | body over 1 MiB, or `txn-too-large` (over the profile's `max N records`, or 256 records / 4 MiB per transaction: `txn_limits`) | split the request or the transaction |
-| 422 | `limit` outside 1-1,000, `offset` over 10,000, a bad cursor | page with cursors |
+| 422 | `limit` outside 1-1,000 or `offset` over 10,000 on agent state, a bad cursor (a listing of aggregates answers a `limit` outside 1-1,000 with 400) | page with cursors |
 
 **Paging with cursors.** Lists of agent state (`/v1/state/list`, `/namespaces`, `/search`) and
 aggregate listings return `next`; pass it back as `after` with the rest of the request

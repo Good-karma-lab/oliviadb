@@ -89,7 +89,7 @@ client's tests compare the emitted text with it, check it with `oliviadb schema 
 
 === "Java"
 
-    Annotations in `com.oliviadb.client.schema` (client `oliviadb-client`, the release after 0.4.0). Records or
+    Annotations in `com.oliviadb.client.schema` (client `oliviadb-client`, since 0.5.0). Records or
     classes; the order of the components is the order in the file.
 
     ```java
@@ -152,7 +152,7 @@ client's tests compare the emitted text with it, check it with `oliviadb schema 
 
 === "Python"
 
-    Dataclasses with metadata (`oliviadb.schema`, client `oliviadb`, the release after 0.4.0).
+    Dataclasses with metadata (`oliviadb.schema`, client `oliviadb`, since 0.5.0).
 
     ```python
     from dataclasses import dataclass
@@ -191,7 +191,7 @@ schema; the plan is `oliviadb schema plan`, so it needs the `oliviadb` command o
 |---|---|---|
 | Java (Maven) | `mvn oliviadb:schema -Doliviadb.schemaName=bank -Doliviadb.schemaVersion=1` (the goal `schema` of `oliviadb-maven-plugin`; `classes` in its configuration) | add `-Doliviadb.deployed=schema/deployed.olv`; a breaking change fails the build |
 | Rust (cargo) | a small binary calling `oliviadb::schema::cli::run(&schema, &args)`: `cargo run --bin olv -- emit --out schema.olv` | add `--plan schema/deployed.olv`; or `oliviadb::schema::build::emit` in a `build.rs` whose build-dependencies hold the crate with the types |
-| TypeScript (npm) | `"schema": "oliviadb-schema schema.ts --out schema.olv"` in `package.json`, `npm run schema` | add `--plan schema/deployed.olv` |
+| TypeScript (npm) | `"schema": "oliviadb-schema schema.ts --out schema.olv"` in `package.json`, `npm run schema`; the project needs `"type": "module"` in its `package.json` (the client is an ES module package, as is the schema file) | add `--plan schema/deployed.olv` |
 | Python | `python -m oliviadb.schema app.models --out schema.olv`, or the entry point `oliviadb-schema` | add `--plan schema/deployed.olv` |
 
 The exit code is the plan's: 0 accepted, 2 a breaking change refused, 3 the tool failed. Keep

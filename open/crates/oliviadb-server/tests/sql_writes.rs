@@ -280,6 +280,14 @@ fn insert_refusals() {
     assert!(err(&mut s, "INSERT INTO shopdb.cust (custno, name) VALUES ('C00003', 'EVE')").starts_with("23502:"));
     assert!(err(&mut s, "INSERT INTO shopdb.cust VALUES ('C00003', NULL, 2)").starts_with("23502:"));
     assert!(err(&mut s, "INSERT INTO shopdb.cust VALUES ('C00003', 'A NAME TOO LONG', 2)").starts_with("22001:"));
+    // A key longer than its field (char(6)) is refused for a root and for the parent key of a
+    // child, and nothing is stored (OliviaDB/oliviadb#255; PostgreSQL 16, 8.3 "Character
+    // Types": a value too long for character(n) is 22001).
+    assert!(err(&mut s, "INSERT INTO shopdb.cust VALUES ('C000000099', 'LONG', 1)").starts_with("22001:"));
+    assert!(err(&mut s, "INSERT INTO shopdb.ord VALUES ('C00001', 'O0000000001', 1, 'X')").starts_with("22001:"));
+    assert!(err(&mut s, "INSERT INTO shopdb.ord VALUES ('C000000001', 'O001', 1, 'X')").starts_with("22001:"));
+    // Nothing was stored: the table holds only the first row.
+    assert_eq!(rows(&mut s, "SELECT custno FROM shopdb.cust"), ["C00001"]);
     // Four bytes of packed decimal hold seven digits.
     assert!(err(&mut s, "INSERT INTO shopdb.cust VALUES ('C00003', 'EVE', 12345678)").starts_with("22003:"));
     assert!(err(&mut s, "INSERT INTO shopdb.cust VALUES ('C00003', 'EVE', 1.5)").starts_with("22003:"));

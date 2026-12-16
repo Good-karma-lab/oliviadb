@@ -102,6 +102,8 @@ async fn api_keys_are_replaced_and_revoked_by_a_reload_without_a_restart() {
     assert_eq!(st, 422, "{body}");
     assert_eq!(request(a, "POST", "/v1/memory/recall", "new-key").await.0, 200);
     let (_, m) = request(a, "GET", "/metrics", "ops-key").await;
+    // The lock-order check of the memory crate counts a breach it survived (release builds): 0 here.
+    assert!(m.contains("oliviadb_lock_order_breaches_total 0"), "{m}");
     assert!(m.contains("oliviadb_api_key_reloads_total{result=\"ok\"} 1") && m.contains("oliviadb_api_key_reloads_total{result=\"refused\"} 1"), "{m}");
 
     // The audit log: who reloaded and which keys changed, by id; never a key or a digest.

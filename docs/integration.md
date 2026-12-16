@@ -42,13 +42,14 @@ pass each call with its PCB, I/O area and SSAs, then terminate (commit) or abort
 
 ## C ABI versions
 
-`oliviadb_abi_version()` returns 18. Versions only add: a host built against an older version
+`oliviadb_abi_version()` returns 19. Versions only add: a host built against an older version
 keeps working. Each version's section below says what it added: 2 host-owned masks, calls
 with lengths, randomizers with context, mapped databases, data sets, unload and reload; 3
 online use (several programs and threads); 4 the replica; 5 HALDB; 6 layouts; 7 BKO= and the
 batch log; 8 extensions; 9 OliviaDB names; 10 the local call path; 11 exit routines; 12 the
 AIB, INQY, STAT and SNAP; 13 callers without the variadic convention; 14 client mode; 15 BMPs
-and the partition order of a selection exit.
+and the partition order of a selection exit; 16 the layout of a call site; 17 ordered database-call
+groups; 18 a group closed by a commit point; 19 independent reads over distinct database PCBs.
 
 The sections below are the reference, interface by interface and version by version.
 
@@ -703,6 +704,7 @@ calls to the server when told to.
 | setting | meaning |
 |---|---|
 | `OLIVIADB_DLI_SERVER` | `host:port` (the native protocol over TLS, ALPN `oliviadb/1`) or `unix:/path` (a Unix socket of the server's host) |
+| `OLIVIADB_DLI_OPEN_TIMEOUT_MS` | how long the open waits for the server's answers to the handshake (default 10000). A socket whose other end is not the DL/I server's client address (the `oliviadb serve --local` socket is) fails the open with the reason instead of waiting |
 | `OLIVIADB_DLI_KEY`, `OLIVIADB_DLI_KEY_FILE` | the API key; the file form keeps it out of child processes' environments |
 | `OLIVIADB_DLI_CA_FILE`, `OLIVIADB_DLI_SERVER_NAME` | TLS: a CA file instead of the platform's roots; the name the certificate must carry |
 | `OLIVIADB_DLI_STORE` | the store, when the server serves several |
@@ -836,7 +838,9 @@ must offer `dli_call_group=2` (this version's servers do); an older one is refus
 sent. The wire frames are `DLI_CALL_GROUP_SYNC` and `DLI_GROUP_SYNC_RESULT`
 (`spec/dli-programs.md` 3.7).
 
-**Independent reads over distinct database PCBs (C ABI 19).** `oliviadb_call_reads` sends 2 to 64
+## C ABI version 19: independent reads over distinct database PCBs
+
+`oliviadb_abi_version()` returns 19. `oliviadb_call_reads` sends 2 to 64
 GU, GN or GNP calls, each through its own full-function database PCB (each PCB once, no get-hold),
 in one request. Each member carries its PCB number, the PCB's mask and its argument areas. The
 server runs them in member order as the ordinary calls: the statuses, positions, locks and waits

@@ -476,6 +476,7 @@ fn main() {
             l.local_addr().unwrap(),
             if tls.is_some() { "TLS 1.3" } else { "plain HTTP, loopback only" }
         );
+        oliviadb_server::elog!("oliviadb-server {}", cfg.http_limits.rates_line());
         oliviadb_server::serve(app, l, tls).await.unwrap_or_else(|e| die(format!("HTTP listener: {e}")));
     });
     remove_ephemeral_dir();

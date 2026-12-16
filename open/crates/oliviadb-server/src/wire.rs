@@ -379,6 +379,8 @@ pub struct Req {
 pub struct Conn {
     pub phase: Phase,
     pub caller: Option<Caller>,
+    /// What the connection authenticated with, checked again before each request.
+    pub credential: Option<crate::Credential>,
     pub limits: Limits,
     /// Streams in flight, each with its cancel flag.
     pub streams: HashMap<u32, Arc<AtomicBool>>,
@@ -397,6 +399,7 @@ impl Conn {
         Conn {
             phase: Phase::Hello,
             caller: None,
+            credential: None,
             limits,
             streams: HashMap::new(),
             auth_failures: 0,
@@ -497,6 +500,7 @@ impl Conn {
                         put_lp(&mut b, c.identity.tenant.as_bytes());
                         put_lp(&mut b, c.identity.principal.as_bytes());
                         self.caller = Some(c);
+                        self.credential = Some(crate::Credential::new(format!("{scheme} {cred}")));
                         self.phase = Phase::Ready;
                         Ok(Act::Send(frame(op::AUTH_OK, s, &b)))
                     }
@@ -926,6 +930,17 @@ where
             };
             buf.drain(..used);
             partial_since = None;
+            // A credential that expired, or was removed, ends the connection: the request is
+            // not run (the same 401 as a new connection's AUTH gets).
+            if c.phase == Phase::Ready
+                && f.op != op::PING
+                && let Some(why) = c.credential.as_mut().and_then(|k| k.check(&app).err())
+            {
+                let e = ProtoErr::new("P12", format!("authentication failed: {}", why.0));
+                obx.push(&Conn::err(f.stream, &e));
+                close_sent = true;
+                break 'conn;
+            }
             let act = c.on_frame(f, &|h| app.authenticate(Some(h)).map_err(|e| e.0), &|| peer.map_or(Duration::from_millis(100), |ip| app.backoff.failed(ip)));
             // audit_fail: "closed": a request is refused while the audit log cannot be written.
             let act = match act {
@@ -1052,11 +1067,24 @@ where
                 Act::Run(s, req) if req.path == "/v1/changes" => {
                     // The change stream: CHANGE frames until CANCEL (then END), polled as the
                     // HTTP event stream is.
+                    // The same per-principal and server-wide limits as the HTTP event streams: 429
+                    // (P09's status, `too-many-requests`) when they are used up; the connection stays.
+                    let slot = match app.stream_slot(c.caller.as_ref().expect("a caller once ready")) {
+                        Ok(slot) => slot,
+                        Err(p) => {
+                            app.metrics.native.refused_streams.fetch_add(1, Ordering::Relaxed);
+                            c.streams.remove(&s);
+                            obx.push(&frame(op::ERROR, s, &error_body(p.status, &p.json())));
+                            continue;
+                        }
+                    };
                     let (app, caller, tx, done, descs) = (app.clone(), c.caller.clone().expect("a caller once ready"), tx.clone(), done.clone(), descs.clone());
                     let max_frame = limits.max_frame;
                     let cancel = c.streams[&s].clone();
+                    let mut cred = c.credential.clone();
                     let measured = app.metrics.native.request("changes", true);
                     tokio::spawn(async move {
+                        let _slot = slot;
                         let observation = crate::observability::native_request(&app, &req.method, &req.path, &req.query);
                         let paths: Vec<String> =
                             req.query.get("path").map(|p| p.split(' ').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
@@ -1075,6 +1103,11 @@ where
                         let (status, last) = loop {
                             if cancel.load(Ordering::Relaxed) {
                                 break (499, Some(frame(op::END, s, &[])));
+                            }
+                            // The stream ends with the credential it was opened with.
+                            if let Some(why) = cred.as_mut().and_then(|k| k.check(&app).err()) {
+                                let p = Problem::new(401, "unauthorized", why.0);
+                                break (401, Some(frame(op::ERROR, s, &error_body(401, &p.json()))));
                             }
                             let (a, c2, p2, f2, tx2, ds) = (app.clone(), caller.clone(), paths.clone(), pos.clone(), tx.clone(), descs.clone());
                             let scope = observation.scope();

@@ -129,7 +129,11 @@ impl Psb {
                 other => return Err(e(format!("unknown statement {other}"))),
             }
         }
-        let (name, lang, cmpat) = psbgen.ok_or_else(|| GenError { what: what.into(), line: 0, msg: "no PSBGEN statement".into() })?;
+        let (name, lang, cmpat) = psbgen.ok_or_else(|| GenError {
+            what: what.into(),
+            line: crate::asm::suspect_continuations(src).first().copied().unwrap_or(0),
+            msg: format!("no PSBGEN statement{}", crate::asm::continuation_hint(src)),
+        })?;
         Ok(Psb { name, lang, cmpat, pcbs, source_hash: fnv(src) })
     }
 }
@@ -137,6 +141,18 @@ impl Psb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 149: a statement of 72 columns has a non-blank column 72, which continues it on the
+    /// next line (HLASM Language Reference, continuation-indicator field) and swallows PSBGEN; the
+    /// error names the line.
+    #[test]
+    fn a_column_72_continuation_that_swallows_psbgen_is_named() {
+        let src = "         PCB   TYPE=DB,DBDNAME=PARTDB,PROCOPT=G,KEYLEN=4\n         SENSEG NAME=PART,PARENT=0\n         SENFLD NAME=ACCTNO,START=1,REPLACE=NO                         X\n         PSBGEN LANG=COBOL,PSBNAME=P1\n         END\n";
+        assert_eq!(src.lines().nth(2).unwrap().chars().count(), 72);
+        let e = Psb::parse(src).unwrap_err();
+        assert_eq!(e.line, 3, "{e:?}");
+        assert!(e.msg.contains("no PSBGEN statement") && e.msg.contains("column 72 of line 3"), "{e:?}");
+    }
 
     #[test]
     fn parse_psb() {

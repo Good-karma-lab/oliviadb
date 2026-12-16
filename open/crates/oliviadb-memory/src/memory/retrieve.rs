@@ -259,7 +259,7 @@ impl Memory {
         for (id, score) in ranked {
             let Some(n) = self.node(&tr, &idx, id) else { continue };
             let text = self.render(&tr, &idx, id, policy, &row_ok, &tkey);
-            let untrusted = n.kind == Kind::Episode && n.risk >= 0.5;
+            let untrusted = n.risk >= 0.5;
             let (snip, truncated) = if untrusted {
                 (
                     format!(
@@ -509,6 +509,9 @@ pub struct EpisodeRow {
     pub recorded_ts: u64,
 }
 
+/// What a fact the injection guard flagged shows instead of its value.
+pub const WITHHELD_FACT: &str = "[withheld: untrusted fact flagged as possible prompt injection]";
+
 /// One fact as a table row: value as the policy shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactRow {
@@ -613,7 +616,7 @@ impl Memory {
                     id,
                     entity: names.first().cloned().unwrap_or_default(),
                     attr: n.attr.clone(),
-                    value: text.split_once(": ").map_or(String::new(), |x| x.1.to_string()),
+                    value: if n.risk >= 0.5 { WITHHELD_FACT.to_string() } else { text.split_once(": ").map_or(String::new(), |x| x.1.to_string()) },
                     valid_from: n.valid_from,
                     valid_to: n.valid_to,
                     recorded_ts: n.recorded_ts,

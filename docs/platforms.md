@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Platforms and languages
 
-What OliviaDB 0.1 runs on and what it is used from. "Built" means the release builds it for
+What OliviaDB runs on and what it is used from. "Built" means the release builds it for
 that platform; "tested" that CI runs the test suites there.
 
 ## At a glance
 
-What runs where in 0.1. **Tested**: CI runs the test suites there; **built**: the release
+What runs where. **Tested**: CI runs the test suites there; **built**: the release
 builds it there and it is not tested by CI; **–**: not provided.
 
 | | Linux x86_64 (glibc) | Linux arm64 (glibc) | Linux, musl (x86_64, arm64) | macOS arm64 | macOS x86_64 | Windows |
@@ -51,6 +51,9 @@ COBOL compilers were used.
   lets them run after a download from a browser (it checks the notarisation online at the
   first start: a bare command-line binary cannot carry a stapled ticket). Earlier releases
   were signed ad hoc only; see [OliviaDB/oliviadb#139](https://github.com/OliviaDB/oliviadb/issues/139).
+  The release workflow fails when the signing secrets are missing in this repository, so an
+  archive of a release is never unsigned by accident; a build in a private repository or a fork
+  may stay unsigned, and then says so (`UNSIGNED.txt` in the archive).
 * **Container image** `ghcr.io/oliviadb/oliviadb` (also `docker.io/oliviadb/oliviadb`):
   `linux/amd64` and `linux/arm64`, Debian trixie slim, non-root ([the container image](docker.md)).
 * **Windows**: the workspace compiles (CI cross-compiles every crate and test for
@@ -92,7 +95,7 @@ API. Typed models and queries are generated for all four languages
 
 | | |
 |---|---|
-| Library | `liboliviadb_dli` (shared and static) with `oliviadb_dli.h`, C ABI version 16, in the Linux glibc and macOS release archives ([embedding the DL/I layer](integration.md)) |
+| Library | `liboliviadb_dli` (shared and static) with `oliviadb_dli.h`, C ABI version 19, in the Linux glibc and macOS release archives ([embedding the DL/I layer](integration.md)) |
 | Entry points | `CBLTDLI`, `AIBTDLI`, `CEETDLI`, `ASMTDLI`, `PLITDLI`, and `oliviadb_call`; variadic, with fixed-argument twins for callers on Apple arm64 |
 | COBOL | GnuCOBOL: 3.1.2 (Ubuntu 24.04, in CI) and 3.2 (macOS arm64); the quick start's program is built with `cobc -x` and run in CI ([DL/I quick start](dli-quickstart.md)) |
 | C | any C99 compiler (the C examples are built with the system `cc`) |
