@@ -11,7 +11,7 @@
         <link rel="canonical" href="https://docs.olivia-db.com/dev/sdks/">
       
       
-        <link rel="prev" href="../limits/">
+        <link rel="prev" href="../compare/">
       
       
         <link rel="next" href="../typed-clients/">
@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2680,6 +2710,8 @@
       
         
       
+        
+      
     
     
     
@@ -2880,6 +2912,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4867,7 +4927,7 @@ request on a connection the server closed (<code>tests/concurrency.rs</code>, <c
 </tr>
 </tbody>
 </table>
-<p>The calls block. In async code (tokio) run them in <code>tokio::task::spawn_blocking</code>.</p>
+<p>The blocking calls block. In async code (tokio) use <code>native::AsyncNative</code> (typed: <code>AsyncDb::native</code>, <code>send_async()</code> on every builder): it holds no thread per call. <code>spawn_blocking</code> is for the HTTP <code>Client</code> and for <code>oliviadb_dli</code>, whose calls block (the typed clients' <a href="../typed-clients/#patches-async-code-and-tracing">async code</a> says which is which).</p>
 </div>
 <div class="tabbed-block">
 <table>
@@ -5035,7 +5095,7 @@ transaction's DL/I programs are used by that thread only. Work handed to another
 </tr>
 </tbody>
 </table>
-<p>Calls block. From asyncio run them with <code>asyncio.to_thread</code>.</p>
+<p>The blocking clients block. From asyncio use <code>AsyncNativeClient</code> (typed: <code>AsyncDb.native</code>): every call is a coroutine on the event loop and holds no thread. Over HTTP, <code>oliviadb.aio.AsyncDb</code> runs each call on a thread of the default executor; <code>asyncio.to_thread</code> is for <code>oliviadb_dli</code> only (<a href="../typed-clients/#patches-async-code-and-tracing">async code</a>).</p>
 </div>
 </div>
 </div>
@@ -5233,7 +5293,7 @@ java<span class="w"> </span>-Djavax.net.ssl.trustStore<span class="o">=</span>ol
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../limits/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Limits">
+          <a href="../compare/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Compared with other databases">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -5243,7 +5303,7 @@ java<span class="w"> </span>-Djavax.net.ssl.trustStore<span class="o">=</span>ol
                 Previous
               </span>
               <div class="md-ellipsis">
-                Limits
+                Compared with other databases
               </div>
             </div>
           </a>

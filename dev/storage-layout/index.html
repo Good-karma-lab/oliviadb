@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2658,6 +2688,8 @@
       
         
       
+        
+      
     
     
     
@@ -2858,6 +2890,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4598,11 +4658,11 @@ aggregate Customer {
 }
 </code></pre></div>
 <p>Here <code>Account</code> is in group <code>accounts</code>, <code>Txn</code> in <code>txns</code>, <code>Statement</code> back in the clustered layout. An imported DBD with
-<code>DATASET</code> statements gives the same groups. At most 9 groups besides <code>primary</code>.</p>
+<code>DATASET</code> statements gives the same groups, and <code>oliviadb schema export</code> (text and <code>--json</code>) writes the <code>group</code> of each type that differs from its parent's. At most 9 groups besides <code>primary</code>.</p>
 <h2 id="a-database-keeps-its-layout">A database keeps its layout<a class="headerlink" href="#a-database-keeps-its-layout" title="Permanent link">&para;</a></h2>
 <p>The layout is recorded in the catalog when the database is created. Opening a database that holds data with a definition
 whose groups differ is refused with an error that says to regroup; nothing is read or written with the wrong layout. A
-database without data takes the new layout.</p>
+database without data takes the new layout. <code>oliviadb schema plan</code> says the same before you deploy: a type that moves to another group (its own, or the one it inherits from its parent) is a breaking layout change, not "no changes".</p>
 <h2 id="change-the-layout-of-an-existing-database">Change the layout of an existing database<a class="headerlink" href="#change-the-layout-of-an-existing-database" title="Permanent link">&para;</a></h2>
 <p>Regrouping is an <strong>offline unload and reload</strong>: no online regroup exists, because every segment of a moved type changes
 its stored key.</p>

@@ -1568,6 +1568,8 @@
       
         
       
+        
+      
     
     
     
@@ -1712,6 +1714,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2657,6 +2687,8 @@
       
         
       
+        
+      
     
     
     
@@ -2857,6 +2889,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4539,7 +4599,7 @@ rehearsal data, and its job script returns the condition codes its JCL step expe
 <tr>
 <td>COBOL</td>
 <td><code>CALL 'CBLTDLI'</code> (or <code>CEETDLI</code>, <code>AIBTDLI</code>)</td>
-<td>Pass the argument count first (the parmcount IMS takes as optional): a C library cannot see how many arguments a COBOL <code>CALL</code> passed. GnuCOBOL 3.1 and later is tested on Linux and macOS</td>
+<td>GnuCOBOL 3.x programs move unchanged: the library takes the number of arguments of each <code>CALL</code> from the COBOL run time (<code>cob_get_num_params</code>, looked up when the call is made, no link dependency on libcob), as IMS ends the list at the last address. Other COBOL runtimes (Micro Focus and Visual COBOL, ACUCOBOL-GT, and any that offers no such count) and C, Rust, Java or Python hosts need the count: a leading parmcount (the argument count as a fullword, which IMS takes as optional) in each <code>CALL</code>, or <code>oliviadb_set_argc</code> from a C host. GnuCOBOL 3.1 and later is tested on Linux and macOS</td>
 </tr>
 <tr>
 <td>PL/I</td>
@@ -4577,8 +4637,6 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
 <span class="c">      *    segment the PCB names, its level and the I/O area.</span>
 <span class="c">      </span><span class="w"> </span><span class="kr">DATA</span><span class="w"> </span><span class="kr">DIVISION</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="kr">WORKING-STORAGE</span><span class="w"> </span><span class="kr">SECTION</span><span class="p">.</span>
-<span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">THREE</span><span class="w">      </span><span class="kt">PIC S9(9)</span><span class="w"> </span><span class="kt">COMP</span><span class="w"> </span><span class="kp">VALUE</span><span class="w"> </span><span class="mi">3</span><span class="p">.</span>
-<span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">FOUR</span><span class="w">       </span><span class="kt">PIC S9(9)</span><span class="w"> </span><span class="kt">COMP</span><span class="w"> </span><span class="kp">VALUE</span><span class="w"> </span><span class="mi">4</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">FUNC</span><span class="w">       </span><span class="kt">PIC X(4)</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">PART-Q</span><span class="p">.</span>
 <span class="c">      </span><span class="w">     </span><span class="mi">05 </span><span class="kp">FILLER </span><span class="w"> </span><span class="kt">PIC X(19)</span><span class="w"> </span><span class="kp">VALUE </span><span class="s1">'PART    (PARTNO  = '</span><span class="p">.</span>
@@ -4602,19 +4660,19 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'GN  '</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">FUNC</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">PERFORM</span><span class="w"> </span><span class="kp">UNTIL</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'GB'</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">MOVE</span><span class="w"> </span><span class="no">SPACES</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">IO-AREA</span>
-<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">THREE</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span>
+<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">PERFORM</span><span class="w"> </span><span class="nv">LOG-CALL</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">END-PERFORM</span>
 <span class="kr">      </span><span class="o">*</span><span class="w">    </span><span class="nv">One</span><span class="w"> </span><span class="nv">part</span><span class="w"> </span><span class="kp">by</span><span class="w"> </span><span class="kp">key</span><span class="p">,</span><span class="w"> </span><span class="kr">then</span><span class="w"> </span><span class="nv">its</span><span class="w"> </span><span class="nv">dependents</span><span class="w"> </span><span class="kp">until</span><span class="w"> </span><span class="ow">GE</span><span class="p">.</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'GU  '</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">FUNC</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00001'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">Q-KEY</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE</span><span class="w"> </span><span class="no">SPACES</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">IO-AREA</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span><span class="w"> </span><span class="nv">PART-Q</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span><span class="w"> </span><span class="nv">PART-Q</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">PERFORM</span><span class="w"> </span><span class="nv">LOG-CALL</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'GNP '</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">FUNC</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">PERFORM</span><span class="w"> </span><span class="kp">UNTIL</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="ow">NOT </span><span class="o">=</span><span class="w"> </span><span class="no">SPACES</span>
 <span class="no">              </span><span class="w"> </span><span class="kr">MOVE</span><span class="w"> </span><span class="no">SPACES</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">IO-AREA</span>
-<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">THREE</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span>
+<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">IO-AREA</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">PERFORM</span><span class="w"> </span><span class="nv">LOG-CALL</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">END-PERFORM</span>
 <span class="kr">          </span><span class="w"> </span><span class="kr">GOBACK</span><span class="p">.</span>
@@ -4627,7 +4685,6 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
 <span class="c">      </span><span class="w">             </span><span class="nv">IO-AREA</span><span class="p">.</span>
 </code></pre></div>
 <ul>
-<li><code>THREE</code>, <code>FOUR</code>: the argument count, a fullword, first in every <code>CALL</code>.</li>
 <li><code>DBPCB</code>: the database PCB mask as IMS lays it out: DBD name, level, status, processing options,
   a reserved fullword, the segment name, the key feedback length, the number of sensitive
   segments and the key feedback area (<code>KEYLEN=10</code>).</li>
@@ -4636,10 +4693,8 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
 </ul>
 <div class="admonition agent">
 <p class="admonition-title">Ask your agent</p>
-<div class="highlight"><pre><span></span><code>Using the oliviadb-migrate skill, prepare our COBOL programs in src/ for GnuCOBOL: give
-every CALL 'CBLTDLI' its argument count first (as the runbook's Run the programs page
-shows), list every compiler dependency GnuCOBOL reports, and add a call log (function,
-status, segment name, level, I/O area) behind a switch so the same program prints it on
+<div class="highlight"><pre><span></span><code>Using the oliviadb-migrate skill, prepare our COBOL programs in src/ for GnuCOBOL: list every compiler dependency GnuCOBOL reports, and add a call log
+(function, status, segment name, level, I/O area) behind a switch so the same program prints it on
 IMS and on OliviaDB. Change nothing else in the programs' logic.
 </code></pre></div>
 </div>

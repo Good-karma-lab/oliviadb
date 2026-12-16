@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2523,6 +2553,8 @@
       
         
       
+        
+      
     
     
     
@@ -2723,6 +2755,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -5252,9 +5312,10 @@ oliviadb_http_requests_total{route="/v1/memory/remember",status="200"} 1
   <code>oliviadb_http_requests_total</code> by route and status, <code>oliviadb_http_in_flight</code>, and the
   transaction counters <code>oliviadb_txn_commits_total</code>, <code>oliviadb_txn_attempts_total</code>,
   <code>oliviadb_txn_pessimistic_total</code> (labels <code>records="one"|"several"</code>),
-  <code>oliviadb_txn_records_total</code> and <code>oliviadb_txn_refused_total</code> (<code>status="403"|"413"</code>).</li>
+  <code>oliviadb_txn_records_total</code> and <code>oliviadb_txn_refused_total</code> (<code>status="403"|"413"</code>),
+  <code>oliviadb_storage_frozen</code> (1 while a storage error has frozen the node's writes).</li>
 <li><strong>Alert on</strong>: <code>/readyz</code> failing; a rising share of 5xx statuses; <code>"frozen": true</code> in
-  <code>/v1/admin/stats</code> (below); disk space of the data directory.</li>
+  <code>/v1/admin/stats</code> (below) or <code>oliviadb_storage_frozen</code> at 1; disk space of the data directory.</li>
 <li><strong>If it fails</strong>: no answer at all means the process is down or not listening: read its
   standard error (the server prints why it stopped or did not start: a configuration
   error, a store held by another process, a port in use).</li>
@@ -6274,11 +6335,15 @@ volume stays one unparsable fragment and is not glued to the entry after it.</p>
 </tr>
 <tr>
 <td><code>mcp</code></td>
-<td>a <code>POST /mcp</code> request: an <code>mcp</code> array with, per JSON-RPC message, the <code>rpc</code> method, the <code>tool</code> of a <code>tools/call</code> and the arguments that name data (<code>path</code>, <code>paths</code>, <code>index</code>, <code>namespace</code>, <code>namespace_prefix</code>, <code>aggregate</code>). Values are never logged</td>
+<td>a <code>POST /mcp</code> request: an <code>mcp</code> array with, per JSON-RPC message, the <code>rpc</code> method, the <code>tool</code> of a <code>tools/call</code> and the arguments that name data (<code>path</code>, <code>paths</code>, <code>index</code>, <code>namespace</code>, <code>namespace_prefix</code>, <code>aggregate</code>), and how the message ended: <code>"isError": true</code> when a tool answered with a tool error (a refusal, a replayed or foreign confirmation), <code>"error": CODE</code> for a JSON-RPC error, neither for a call that worked (the HTTP <code>status</code> is 200 for all of them). Values are never logged</td>
 </tr>
 <tr>
 <td><code>native</code></td>
-<td>a request of the native binary protocol: its <code>method</code> and <code>path</code> as the HTTP routes name them</td>
+<td>a request of the native binary protocol: its <code>method</code> and <code>path</code> as the HTTP routes name them; also the event lines of the native aggregate API (<code>event</code> <code>txn</code>, <code>proposal.submit</code>, <code>proposal.approve</code>, ...)</td>
+</tr>
+<tr>
+<td><code>http</code> (event <code>memory.view</code>)</td>
+<td>the operator's view of an agent's memory: who, whom, the tool, <code>teams</code> and <code>teams_from</code>, <code>rows</code> (the rows of the answer)</td>
 </tr>
 <tr>
 <td><code>admin</code></td>

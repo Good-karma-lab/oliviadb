@@ -1588,6 +1588,8 @@
       
         
       
+        
+      
     
     
     
@@ -1732,6 +1734,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2677,6 +2707,8 @@
       
         
       
+        
+      
     
     
     
@@ -2877,6 +2909,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4785,7 +4845,7 @@ profile teller for service "teller" {
 <p>is accepted with a warning: an insert from a client of version 1 is refused until it is
 regenerated.</p>
 <!-- test: schema-pitfalls/02-plan.out -->
-<div class="highlight"><pre><span></span><code>warn    field Account.limit_amount: added (number 4; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated
+<div class="highlight"><pre><span></span><code>warn    field Account.limit_amount: added (number 4; older versions read without it); nodes written before the change read 0 for it, which looks like a real value; inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated; consider `optional` plus a `backfill` instead, so that absent is absent
 plan accepted
 </code></pre></div>
 <h2 id="copying-values-into-a-new-field-a-backfill_1">Copying values into a new field (a backfill)<a class="headerlink" href="#copying-values-into-a-new-field-a-backfill_1" title="Permanent link">&para;</a></h2>

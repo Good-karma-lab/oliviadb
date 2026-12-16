@@ -14,7 +14,7 @@
         <link rel="prev" href="../semantic-catalog/">
       
       
-        <link rel="next" href="../fastpath-haldb/">
+        <link rel="next" href="../dli-api-by-language/">
       
       
         
@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2525,6 +2555,8 @@
       
         
       
+        
+      
     
     
     
@@ -3089,6 +3121,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#c-abi-version-20-replace-a-whole-database-in-one-call" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        C ABI version 20: replace a whole database in one call
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#a-dli-backend-interface-for-an-existing-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3114,6 +3157,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -4944,6 +5015,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#c-abi-version-20-replace-a-whole-database-in-one-call" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        C ABI version 20: replace a whole database in one call
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#a-dli-backend-interface-for-an-existing-runtime" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5052,7 +5134,7 @@ terminate or abort at step end. Keep our DL/I tests and show they pass unchanged
 </code></pre></div>
 </div>
 <h2 id="c-abi-versions">C ABI versions<a class="headerlink" href="#c-abi-versions" title="Permanent link">&para;</a></h2>
-<p><code>oliviadb_abi_version()</code> returns 19. Versions only add: a host built against an older version
+<p><code>oliviadb_abi_version()</code> returns 20. Versions only add: a host built against an older version
 keeps working. Each version's section below says what it added: 2 host-owned masks, calls
 with lengths, randomizers with context, mapped databases, data sets, unload and reload; 3
 online use (several programs and threads); 4 the replica; 5 HALDB; 6 layouts; 7 BKO= and the
@@ -5149,7 +5231,10 @@ mem_budget)), .. }</code>.</p>
 Entry points: <code>CBLTDLI</code>, <code>CEETDLI</code>, <code>ASMTDLI</code> (function, PCB, I/O area, SSAs), <code>PLITDLI</code>
 (parmcount, function, address of a PCB pointer, ...), <code>AIBTDLI</code> (function, AIB, ...; the
 PCB is found by the AIB's resource name). Argument counts: a leading parmcount (as IMS
-allows), else <code>oliviadb_set_argc</code>, else a NULL-terminated list. <code>oliviadb_dli_call(p, argc, argv)</code>
+allows), else <code>oliviadb_set_argc</code>, else the count of the running GnuCOBOL <code>CALL</code> (<code>cob_get_num_params</code>,
+found with <code>dlsym</code> in the process's symbols, so a GnuCOBOL program passes no count), else a
+NULL-terminated list. A C host in a process that also loaded libcob gives its own count
+(parmcount or <code>oliviadb_set_argc</code>), because libcob's count is that of the last COBOL <code>CALL</code>. <code>oliviadb_dli_call(p, argc, argv)</code>
 takes an explicit argument vector. Return value: 0 for a blank status, else the two
 status characters, -1 when the call cannot be attributed (<code>oliviadb_last_error()</code>).</p>
 <p>System service calls through the entry points take their argument sizes from the call's
@@ -5873,8 +5958,8 @@ x0-x7 first), so there:</p>
   platform), and <code>oliviadb_dli.h</code> maps the names to the twins there, so C sources keep calling
   <code>CBLTDLI(...)</code>. C programs built for Apple arm64 against an older header must be rebuilt.</li>
 </ul>
-<p>The argument count rules do not change (a parmcount first, else <code>oliviadb_set_argc</code>, else up
-to the first NULL), and the library takes no argument past the count they give: an argument
+<p>The argument count rules do not change (a parmcount first, else <code>oliviadb_set_argc</code>, else the
+count of a running GnuCOBOL <code>CALL</code>, else up to the first NULL), and the library takes no argument past the count they give: an argument
 slot a caller did not pass is never read. <code>oliviadb_abi_version()</code> returns 13. Tests:
 <code>oliviadb-dli-lib/tests/c_abi.rs</code> <code>fixed_arity_callers</code> (<code>tests/c/fixed.c</code>: calls through
 fixed-arity prototypes, ten arguments, and the twin) and the GnuCOBOL program of
@@ -6065,6 +6150,31 @@ or JavaScript bindings.</p>
 there is application work between calls, or the program must make a commit point.
 The group API requires client mode and a server that negotiates the feature. Group sizes,
 response and connection-loss rules are in <a href="../spec/dli-programs/#37-ordered-database-call-groups">DL/I programs §3.7</a>.</p>
+<h2 id="c-abi-version-20-replace-a-whole-database-in-one-call">C ABI version 20: replace a whole database in one call<a class="headerlink" href="#c-abi-version-20-replace-a-whole-database-in-one-call" title="Permanent link">&para;</a></h2>
+<p><code>oliviadb_abi_version()</code> returns 20. A host that sets a database to a given content before a
+program runs (a test harness seeding it, a reorganisation reloading it) does not delete every
+root and insert every segment again: it gives the segments in hierarchic sequence, as
+(segment name, segment image), and the library does what <code>System::replace_records</code> does in Rust.</p>
+<div class="highlight"><pre><span></span><code><span class="kt">int64_t</span><span class="w"> </span><span class="nf">oliviadb_replace_records</span><span class="p">(</span><span class="n">oliviadb_system</span><span class="w"> </span><span class="o">*</span><span class="n">sys</span><span class="p">,</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="n">dbd</span><span class="p">,</span><span class="w"> </span><span class="kt">size_t</span><span class="w"> </span><span class="n">count</span><span class="p">,</span>
+<span class="w">                                 </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="k">const</span><span class="w"> </span><span class="o">*</span><span class="n">segments</span><span class="p">,</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="k">const</span><span class="w"> </span><span class="o">*</span><span class="n">images</span><span class="p">,</span>
+<span class="w">                                 </span><span class="k">const</span><span class="w"> </span><span class="kt">size_t</span><span class="w"> </span><span class="o">*</span><span class="n">lens</span><span class="p">,</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">runtime</span><span class="p">,</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">check_only</span><span class="p">);</span>
+<span class="kt">int64_t</span><span class="w"> </span><span class="nf">oliviadb_export_records</span><span class="p">(</span><span class="n">oliviadb_system</span><span class="w"> </span><span class="o">*</span><span class="n">sys</span><span class="p">,</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="n">dbd</span><span class="p">,</span><span class="w"> </span><span class="n">oliviadb_record_fn</span><span class="w"> </span><span class="n">fn</span><span class="p">,</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="o">*</span><span class="n">ctx</span><span class="p">);</span>
+</code></pre></div>
+<p><code>oliviadb_replace_records</code> validates the whole input first with the database untouched (segment
+names, hierarchic sequence, parent types, duplicate keys, secondary index entries); then it removes
+the old segments with the index entries they own and writes the new ones in one commit batch. An
+error leaves the old content, and a crash leaves the old or the new content, never a mixture. The
+keys are rebuilt from the images' sequence fields. The roots need not come in key order: each root's
+subtree must be contiguous, parents before children, and the database keeps its segments in key order,
+so the result is the same as for input sorted by root key (a repeated root key is refused). With <code>check_only</code> non-zero it validates and
+writes nothing. It returns the segment count, or -1 with <code>oliviadb_last_error</code>. Programs scheduled
+on the store may go on: the call holds the system's lock like any other call, and their next call
+sees the new content. The batch holds the old keys and the new segments in memory at once.
+<code>oliviadb_export_records</code> hands each committed segment, in hierarchic sequence, to <code>fn</code> (name and
+image valid until it returns; a non-zero return stops the walk and fails the call), so
+<code>oliviadb_replace_records(export)</code> leaves a database as it is. Neither works in client mode. The
+Python package binds them as <code>System.replace_records</code>, <code>check_records</code> and <code>export_records</code>
+(<code>oliviadb-dli</code> with C ABI 20).</p>
 <h2 id="a-dli-backend-interface-for-an-existing-runtime">A DL/I backend interface for an existing runtime<a class="headerlink" href="#a-dli-backend-interface-for-an-existing-runtime" title="Permanent link">&para;</a></h2>
 <p>A runtime that already parses <code>CALL 'CBLTDLI'</code> and has its own DL/I emulation can switch to
 OliviaDB behind one trait-shaped seam:</p>
@@ -6177,13 +6287,13 @@ view. C ABI: <code>oliviadb_abend_code</code>, return values -2 and -3.</p>
         
         
           
-          <a href="../fastpath-haldb/" class="md-footer__link md-footer__link--next" aria-label="Next: Fast Path and HALDB (Enterprise)">
+          <a href="../dli-api-by-language/" class="md-footer__link md-footer__link--next" aria-label="Next: DL/I API by language">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Fast Path and HALDB (Enterprise)
+                DL/I API by language
               </div>
             </div>
             <div class="md-footer__button md-icon">

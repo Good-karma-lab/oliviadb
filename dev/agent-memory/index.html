@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2963,6 +2993,8 @@
       
         
       
+        
+      
     
     
     
@@ -3163,6 +3195,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -6041,7 +6101,8 @@ action but the six reads is 404.</p>
   them (it narrows the view). A principal that comes with a token has no key here and the server holds
   no token of it: its teams are the <code>teams</code> you send, each of which must be a team the configuration
   lists in <code>jwt.memory_view_teams</code> (none listed: none can be stated, 422), and the audit line says they
-  were stated by the request (<code>"teams_from": "request"</code>) rather than taken from keys.</li>
+  were stated by the request (<code>"teams_from": "request"</code>) rather than taken from keys. A <code>teams</code> sent for a
+  principal that has keys is logged as <code>"request"</code> too (the narrowed list); <code>"keys"</code> means none was sent.</li>
 <li><strong>Audit.</strong> Every access, refused ones too, writes one line to the audit log: <code>event</code>
   <code>memory.view</code>, who (<code>tenant</code>, <code>principal</code>, <code>key</code>), whom (<code>observed</code>), the tool, the <code>teams</code> and where
   they came from, the <code>status</code> and, for an answer, the number of <code>rows</code>. A server without an

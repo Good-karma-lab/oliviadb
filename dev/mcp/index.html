@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2840,6 +2870,8 @@
       
         
       
+        
+      
     
     
     
@@ -3040,6 +3072,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4916,13 +4976,21 @@ person. Nothing to write in the agent: the tools describe themselves.</p>
 <code>POST /mcp</code> on <code>oliviadb-server</code>. The caller's profiles decide which tools it is
 offered.</figcaption>
 </figure>
-<p>Two servers offer the same tools:</p>
+<p>Two servers speak MCP, and they do <strong>not</strong> offer the same tools:</p>
 <ul>
 <li><strong><code>oliviadb-mcp</code></strong> runs beside one agent and talks over standard input and output. It opens a
-  memory directory itself and serves one tenant and one principal, fixed when it starts.</li>
+  memory directory itself and serves one tenant and one principal, fixed when it starts. It is
+  a separate embedded memory store, not a client of a server. Its profiles (<code>--profiles</code>, default
+  <code>read</code>; an unknown name is refused) select <strong>13</strong> tools with <code>read</code>, <strong>28</strong> with <code>read,memory</code>
+  and <strong>32</strong> with <code>read,memory,admin</code>: the <code>memory_*</code> tools, <code>swarm_*</code> and <code>state_*</code>. It has no
+  <code>aggregate_*</code>, <code>dli_read</code>, <code>data_*</code>, <code>proposal_*</code>, <code>memory_query</code> or <code>admin_*</code> tools.</li>
 <li><strong><code>oliviadb-server</code></strong> serves MCP at <code>POST /mcp</code> (the Streamable HTTP transport) to many
   callers, each identified by its API key or OAuth token, beside the REST routes that do the
-  same.</li>
+  same. The profiles of the caller's key select up to <strong>48</strong> tools: those of the stdio server
+  (with <code>memory_query</code>, <code>data_recall</code> and <code>data_watch</code>) plus the data tools <code>aggregate_*</code>,
+  <code>dli_read</code> (<code>read</code>; <code>aggregate_txn</code> needs <code>memory</code>), the <code>proposal_*</code> tools (<code>read</code> lists and
+  gets, <code>memory</code> submits, withdraws, approves and rejects, each as the caller's grants allow) and
+  the <code>admin_*</code> tools (<code>admin</code>).</li>
 </ul>
 <p>Tools are grouped by profile: <code>read</code> (recall, expand, path, agent state reads, and on
 <code>oliviadb-server</code> the data reads <code>aggregate_read</code>, <code>aggregate_lookup</code>, <code>aggregate_search</code>,
@@ -5331,6 +5399,12 @@ JSON answer.</p>
 </tr>
 <tr>
 <td>read</td>
+<td><code>aggregate_batch_get</code></td>
+<td><code>POST /v1/aggregates:batchGet</code></td>
+<td><code>paths</code> (1 to 100; at most 10 with <code>tree</code>), <code>tree</code>, <code>each</code>, <code>as_of</code></td>
+</tr>
+<tr>
+<td>read</td>
 <td><code>aggregate_lookup</code></td>
 <td><code>GET /v1/lookup/{index}</code></td>
 <td><code>index</code>, <code>key</code>, <code>limit</code></td>
@@ -5342,10 +5416,16 @@ JSON answer.</p>
 <td><code>aggregate</code>, <code>query</code>, <code>budget</code>, <code>limit</code></td>
 </tr>
 <tr>
+<td>read</td>
+<td><code>aggregate_vector_search</code></td>
+<td><code>POST /v1/vector-search/{index}</code></td>
+<td><code>index</code>, <code>query</code> or <code>vector</code>, <code>filter</code>, <code>limit</code> (offered when the schema has a vector index)</td>
+</tr>
+<tr>
 <td>memory</td>
 <td><code>aggregate_txn</code></td>
 <td><code>POST /v1/txn</code></td>
-<td><code>ops</code> (insert, update, put, delete, unchanged)</td>
+<td><code>ops</code> (insert, update, put, delete, unchanged, check: a precondition on field values, <a href="../network-api/">network API</a>)</td>
 </tr>
 <tr>
 <td>read</td>

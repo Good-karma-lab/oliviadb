@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2525,6 +2555,8 @@
       
         
       
+        
+      
     
     
     
@@ -2924,6 +2956,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4760,9 +4820,11 @@ it grants. Name any DBD or PSB statement that is refused.
 </div>
 <h2 id="2-the-program">2. The program<a class="headerlink" href="#2-the-program" title="Permanent link">&para;</a></h2>
 <p>The program inserts two parts and a stock record, reads them back with GU and GN, replaces
-one part and deletes the other. It is ordinary IMS COBOL with one difference: each call
-passes the argument count first (the optional parmcount of IMS), because a C library cannot
-see how many arguments a COBOL <code>CALL</code> passed. An unqualified GN that goes up to a higher
+one part and deletes the other. It is ordinary IMS COBOL, unchanged: no call passes an
+argument count. The library asks GnuCOBOL how many arguments each <code>CALL</code> passed
+(<code>cob_get_num_params</code>), as IMS finds the end of the parameter list. (A runtime that cannot
+tell needs the count first in every call, the optional parmcount of IMS; see
+<a href="../mainframe/programs/#the-languages-and-their-entry-points">the languages and their entry points</a>.) An unqualified GN that goes up to a higher
 level returns GA ("IMS crossed a hierarchic boundary into a higher level"), the end of the
 database GB (IMS 15.5 Messages and Codes, Volume 4, Chapter 9 "DL/I status codes", GA
 p.157).</p>
@@ -4771,11 +4833,6 @@ p.157).</p>
 <span class="c">      </span><span class="w"> </span><span class="kr">PROGRAM-ID</span><span class="p">.</span><span class="w"> </span><span class="nv">PARTPGM</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="kr">DATA</span><span class="w"> </span><span class="kr">DIVISION</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="kr">WORKING-STORAGE</span><span class="w"> </span><span class="kr">SECTION</span><span class="p">.</span>
-<span class="c">      *    The argument count first (parmcount, optional in IMS): a C</span>
-<span class="c">      *    library cannot tell how many arguments a COBOL CALL passed.</span>
-<span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">THREE</span><span class="w">      </span><span class="kt">PIC S9(9)</span><span class="w"> </span><span class="kt">COMP</span><span class="w"> </span><span class="kp">VALUE</span><span class="w"> </span><span class="mi">3</span><span class="p">.</span>
-<span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">FOUR</span><span class="w">       </span><span class="kt">PIC S9(9)</span><span class="w"> </span><span class="kt">COMP</span><span class="w"> </span><span class="kp">VALUE</span><span class="w"> </span><span class="mi">4</span><span class="p">.</span>
-<span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">FIVE</span><span class="w">       </span><span class="kt">PIC S9(9)</span><span class="w"> </span><span class="kt">COMP</span><span class="w"> </span><span class="kp">VALUE</span><span class="w"> </span><span class="mi">5</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">GU-FUNC</span><span class="w">    </span><span class="kt">PIC X(4)</span><span class="w"> </span><span class="kp">VALUE </span><span class="s1">'GU  '</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">GN-FUNC</span><span class="w">    </span><span class="kt">PIC X(4)</span><span class="w"> </span><span class="kp">VALUE </span><span class="s1">'GN  '</span><span class="p">.</span>
 <span class="c">      </span><span class="w"> </span><span class="mi">01  </span><span class="nv">GHU-FUNC</span><span class="w">   </span><span class="kt">PIC X(4)</span><span class="w"> </span><span class="kp">VALUE </span><span class="s1">'GHU '</span><span class="p">.</span>
@@ -4803,35 +4860,35 @@ p.157).</p>
 <span class="c">      </span><span class="w"> </span><span class="kr">PROCEDURE</span><span class="w"> </span><span class="kr">DIVISION</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">DBPCB</span><span class="p">.</span>
 <span class="c">      *    Insert two parts, each with a stock record.</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00001BOLT          '</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">PART-IO</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-SSA</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-SSA</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'A1  000010'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">STOCK-IO</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00001'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">Q-KEY</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FIVE</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">STOCK-IO</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">STOCK-IO</span>
 <span class="c">      </span><span class="w">                          </span><span class="nv">PART-Q</span><span class="w"> </span><span class="nv">STOCK-SSA</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00002NUT           '</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">PART-IO</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-SSA</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">ISRT-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-SSA</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">DISPLAY </span><span class="s1">'ISRT '</span><span class="w"> </span><span class="nv">STATUS-CD</span>
 <span class="c">      *    Read one part back by key, then the database in sequence.</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00001'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">Q-KEY</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">GU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">GU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">DISPLAY </span><span class="s1">'GU   '</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="s1">' '</span><span class="w"> </span><span class="nv">PART-IO</span>
 <span class="c">      *    GA: an unqualified GN went up a level; GB: the end.</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">PERFORM</span><span class="w"> </span><span class="kp">UNTIL</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="ow">NOT </span><span class="o">=</span><span class="w"> </span><span class="no">SPACES</span><span class="w"> </span><span class="ow">AND</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="ow">NOT </span><span class="o">=</span><span class="w"> </span><span class="s1">'GA'</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">MOVE</span><span class="w"> </span><span class="no">SPACES</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">PART-IO</span>
-<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">THREE</span><span class="w"> </span><span class="nv">GN-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
+<span class="c">      </span><span class="w">         </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">GN-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">IF</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="ow">NOT </span><span class="o">=</span><span class="w"> </span><span class="s1">'GB'</span>
 <span class="c">      </span><span class="w">             </span><span class="kr">DISPLAY </span><span class="s1">'GN   '</span><span class="w"> </span><span class="nv">STATUS-CD</span><span class="w"> </span><span class="s1">' '</span><span class="w"> </span><span class="nv">PART-IO</span>
 <span class="c">      </span><span class="w">         </span><span class="kr">END-IF</span>
 <span class="kr">          </span><span class="w"> </span><span class="kr">END-PERFORM</span>
 <span class="kr">      </span><span class="o">*</span><span class="w">    </span><span class="err">Replace</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">part</span><span class="s1">'s description, then delete the other part.</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00002'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">Q-KEY</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">GHU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">GHU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'HEX NUT'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">PDESC</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">THREE</span><span class="w"> </span><span class="nv">REPL-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">REPL-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">DISPLAY </span><span class="s1">'REPL '</span><span class="w"> </span><span class="nv">STATUS-CD</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">MOVE </span><span class="s1">'P00001'</span><span class="w"> </span><span class="kp">TO</span><span class="w"> </span><span class="nv">Q-KEY</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">FOUR</span><span class="w"> </span><span class="nv">GHU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
-<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">THREE</span><span class="w"> </span><span class="nv">DLET-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">GHU-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span><span class="w"> </span><span class="nv">PART-Q</span>
+<span class="c">      </span><span class="w">     </span><span class="kr">CALL </span><span class="s1">'CBLTDLI'</span><span class="w"> </span><span class="kp">USING</span><span class="w"> </span><span class="nv">DLET-FUNC</span><span class="w"> </span><span class="nv">DBPCB</span><span class="w"> </span><span class="nv">PART-IO</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">DISPLAY </span><span class="s1">'DLET '</span><span class="w"> </span><span class="nv">STATUS-CD</span>
 <span class="c">      </span><span class="w">     </span><span class="kr">GOBACK</span><span class="p">.</span>
 </code></pre></div>
@@ -5301,7 +5358,7 @@ a stronger lock on a record it holds goes first), also when they are retried in 
 A deadlock ends one program with BC (when it issued INIT STATUS GROUPB) or U0777, in both
 modes. A program whose connection ends is backed out to its last commit point; after a
 lost commit (<code>OLIVIADB_LOST</code>, -5) <code>oliviadb_outcome</code> says whether it committed.</p>
-<p><strong>The C ABI version.</strong> <code>oliviadb_abi_version()</code> returns 19 in this build. Each version
+<p><strong>The C ABI version.</strong> <code>oliviadb_abi_version()</code> returns 20 in this build. Each version
 only added functions; a program built for an older version keeps working. What each version
 added: <a href="../integration/#c-abi-versions">embedding the DL/I layer</a>.</p>
 <table>
@@ -5367,6 +5424,10 @@ added: <a href="../integration/#c-abi-versions">embedding the DL/I layer</a>.</p
 <tr>
 <td>19</td>
 <td><code>oliviadb_call_reads</code> (independent GU, GN or GNP through distinct database PCBs in one request, client mode)</td>
+</tr>
+<tr>
+<td>20</td>
+<td><code>oliviadb_replace_records</code> (a whole database's content in one atomic step, or only checked), <code>oliviadb_export_records</code> (its segments in hierarchic sequence)</td>
 </tr>
 </tbody>
 </table>

@@ -1436,6 +1436,8 @@
       
         
       
+        
+      
     
     
     
@@ -1685,6 +1687,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2630,6 +2660,8 @@
       
         
       
+        
+      
     
     
     
@@ -2830,6 +2862,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4551,14 +4611,14 @@ for each.
 <td>arm64 (Apple silicon)</td>
 <td>–</td>
 <td><code>aarch64-apple-darwin</code></td>
-<td>built (cross-compiled; tested on developers' machines)</td>
+<td>built (cross-compiled on Linux; tested on developers' machines)</td>
 </tr>
 <tr>
 <td>macOS</td>
 <td>x86_64</td>
 <td>–</td>
 <td><code>x86_64-apple-darwin</code></td>
-<td>yes</td>
+<td>built (cross-compiled on Linux; tested on developers' machines)</td>
 </tr>
 <tr>
 <td>Windows</td>
@@ -4578,6 +4638,12 @@ for each.
   The release workflow fails when the signing secrets are missing in this repository, so an
   archive of a release is never unsigned by accident; a build in a private repository or a fork
   may stay unsigned, and then says so (<code>UNSIGNED.txt</code> in the archive).</li>
+<li><strong>macOS builds on Linux</strong>: both macOS archives are built on <code>ubuntu-24.04</code> runners with
+  <code>cargo-zigbuild</code> (zig as the linker, using the libSystem stubs zig ships), and signed and
+  notarised there with <code>rcodesign</code> (apple-codesign); no macOS runner is needed for a release
+  (<code>tools/macos/</code>; <a href="https://github.com/OliviaDB/oliviadb/issues/372">OliviaDB/oliviadb#372</a>).
+  The macOS tests run in the optional <code>macos-test</code> workflow (weekly and by hand), which gates
+  nothing.</li>
 <li><strong>Container image</strong> <code>ghcr.io/oliviadb/oliviadb</code> (also <code>docker.io/oliviadb/oliviadb</code>):
   <code>linux/amd64</code> and <code>linux/arm64</code>, Debian trixie slim, non-root (<a href="../docker/">the container image</a>).</li>
 <li><strong>Windows</strong>: the workspace compiles (CI cross-compiles every crate and test for
@@ -4663,7 +4729,7 @@ API. Typed models and queries are generated for all four languages
 <tbody>
 <tr>
 <td>Library</td>
-<td><code>liboliviadb_dli</code> (shared and static) with <code>oliviadb_dli.h</code>, C ABI version 19, in the Linux glibc and macOS release archives (<a href="../integration/">embedding the DL/I layer</a>)</td>
+<td><code>liboliviadb_dli</code> (shared and static) with <code>oliviadb_dli.h</code>, C ABI version 20, in the Linux glibc and macOS release archives (<a href="../integration/">embedding the DL/I layer</a>)</td>
 </tr>
 <tr>
 <td>Entry points</td>

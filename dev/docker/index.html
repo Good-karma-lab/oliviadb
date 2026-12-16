@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2523,6 +2553,8 @@
       
         
       
+        
+      
     
     
     
@@ -2723,6 +2755,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -5144,6 +5204,15 @@ manifests: <a href="https://docs.docker.com/build/metadata/attestations/">BuildK
 <div class="highlight"><pre><span></span><code>docker<span class="w"> </span>buildx<span class="w"> </span>imagetools<span class="w"> </span>inspect<span class="w"> </span>ghcr.io/oliviadb/oliviadb:0.5<span class="w"> </span>--format<span class="w"> </span><span class="s1">'{{ json .Provenance }}'</span>
 docker<span class="w"> </span>buildx<span class="w"> </span>imagetools<span class="w"> </span>inspect<span class="w"> </span>ghcr.io/oliviadb/oliviadb:0.5<span class="w"> </span>--format<span class="w"> </span><span class="s1">'{{ json .SBOM }}'</span>
 </code></pre></div>
+<p><strong>Which SBOM covers what.</strong> The image's SBOM attestation is made by BuildKit's scanner from the
+image's layers: it lists the operating-system packages of the base image (Debian) and not the
+Rust crates compiled into the OliviaDB binaries. The crates are in the release's own SBOM,
+<code>oliviadb-v&lt;version&gt;.spdx.json</code> on the GitHub Release (built by <code>tools/release-sbom.py</code> from the
+dependency graph of each archive's binaries, with registry checksums and the SHA-256 of each
+file): the image is built from the same <code>Cargo.lock</code> and the same packages as the
+<code>x86_64-unknown-linux-gnu</code> and <code>aarch64-unknown-linux-gnu</code> archives, so read the entry of the
+archive for your platform for the crates. A scanner of the image alone reports Debian packages
+only; for the crates scan that SBOM too.</p>
 <p>Once the repository is public, the release also signs each image tag's manifest digest keylessly
 with Sigstore (<code>cosign</code>), as it signs <code>SHA256SUMS</code> of the binary archives, and the signature is
 stored in the registry next to the image (<a href="https://github.com/opencontainers/distribution-spec/blob/main/spec.md">OCI distribution

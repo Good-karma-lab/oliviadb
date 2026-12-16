@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2768,6 +2798,8 @@
       
         
       
+        
+      
     
     
     
@@ -2968,6 +3000,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -5655,7 +5715,7 @@ refused (<code>22023</code>). A version beyond what the node holds is refused.</
   lookup index (<code>Index Scan ... Index Cond: (id = ANY (...))</code> for an <code>IN</code> list), or <code>Seq
   Scan</code> with the lines <code>Key lower bound pushed on</code> / <code>Key upper bound pushed on</code> when the
   walk is a key range, with filters (values omitted), read mode and limits. <code>EXPLAIN ANALYZE</code> also runs the read and shows actual output rows, entries
-  examined and phase timings. See <a href="../observability/">Observability and profiling</a>.</li>
+  examined, phase timings and the total <code>Execution Time</code>. See <a href="../observability/">Observability and profiling</a>.</li>
 <li><strong>Limits</strong> come from the user's profile in the configuration: <code>scan_rows</code> (rows a
   statement's scans without a key may read; default 100 000; <code>"unlimited"</code>) and
   <code>timeout_ms</code> (default 30 000), lowered by <code>SET statement_timeout</code>. Exceeding them ends

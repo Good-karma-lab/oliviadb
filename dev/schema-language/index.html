@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2523,6 +2553,8 @@
       
         
       
+        
+      
     
     
     
@@ -2723,6 +2755,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -5034,6 +5094,12 @@ aggregate Owner {
 </tr>
 </tbody>
 </table>
+<p><strong>A field added later.</strong> A node written before a required field existed reads the type's empty
+value for it: <code>""</code> for <code>string</code> and <code>text</code>, <code>0</code> for numbers and decimals, <code>false</code>, the epoch for
+<code>date</code> and <code>timestamp</code>, zero bytes for <code>bytes</code>, and the <strong>first member</strong> of an <code>enum</code>, which is
+often a real business state (<code>open</code>). <code>oliviadb schema plan</code> names that value in its warning.
+Where "unknown" is the truth for old data, add the field <code>optional</code> (old nodes then read no
+value) and, once every node has one, make it required with a <code>backfill</code>.</p>
 <p>Three edges of the values:</p>
 <ul>
 <li><strong><code>string(n)</code> has blank-padded (CHAR) semantics.</strong> The value is stored in <code>n</code> bytes padded
@@ -5616,7 +5682,7 @@ aggregate Customer {
 <div class="highlight"><pre><span></span><code>ok      field Customer.name: renamed to full_name (number 1 kept)
 ok      field Customer.status: enum widened
 warn    field Customer.status: new member frozen: code generated before the change reads every node except one that holds a new member, which it refuses with SchemaMismatch; regenerate and deploy the services that read it before writing the new member
-warn    field Customer.email: added (number 3; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated
+warn    field Customer.email: added (number 3; older versions read without it); nodes written before the change read "" (the empty string) for it, which looks like a real value; inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated; consider `optional` plus a `backfill` instead, so that absent is absent
 ok      node Customer/Note: added (a new type in a code gap: online)
 plan accepted
 </code></pre></div>

@@ -1434,6 +1434,8 @@
       
         
       
+        
+      
     
     
     
@@ -1578,6 +1580,34 @@
     
   
     Limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compare/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compared with other databases
   
 
     
@@ -2630,6 +2660,8 @@
       
         
       
+        
+      
     
     
     
@@ -2830,6 +2862,34 @@
     
   
     Embedding the DL/I layer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../dli-api-by-language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DL/I API by language
   
 
     
@@ -4571,7 +4631,9 @@ transactions of an account, and <code>index txn_by_merchant on Customer/Account/
 </div>
 </div>
 <p>A count over several pages reads every page at the first page's version (<code>as_of</code>), so a profile
-that does not allow reads as of a time (<code>consistency strong</code>) is answered 403 past the first page:
+that does not allow reads as of a time (<code>consistency strong</code>) is answered 403 past the first page.
+The typed clients of 0.5.5 answer that 403 by reading the page again without <code>as_of</code>, so the
+count is the sum of pages read as the data change; on a raw request (<code>curl</code>, the untyped API),
 count with a <code>limit</code> that covers the listing, or use a profile that allows <code>as_of</code>.</p>
 <p>A generated <code>Index.name_range(parts)</code> takes the leading parts of a non-unique index but the last one
 (none for a one-part index) and bounds the rest with <code>from</code>/<code>to</code> or <code>prefix</code>.</p>
