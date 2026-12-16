@@ -6,11 +6,15 @@ documents themselves; `COMPATIBILITY.md` maps them to releases.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-16
+
 ### Added
 
 - `COMPATIBILITY.md`: the rule for C ABI 20 (`oliviadb_replace_records`, `oliviadb_export_records`). Refs OliviaDB/oliviadb#366
 
 ## [0.5.4] - 2026-12-16
+
+Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.
 
 ### Fixed
 

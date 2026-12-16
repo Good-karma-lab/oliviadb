@@ -170,7 +170,7 @@ tree memory/durable: 0 tables, 0 blocks, 25 entries, last version 11772914822656
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.4, format 2
+format: written by 0.5.5, format 2
 result: clean
 ```
 
@@ -1079,8 +1079,8 @@ a tenant declared an attribute `many`). A version that does not know the level o
 refuses to start on the directory and names the version to use:
 
 ```text
-data/memory was written by 0.5.4 (format 3); this is 0.5.0 (format 2) and does not know that
-format: start 0.5.4 or a newer version, or restore the backup taken before the upgrade
+data/memory was written by 0.5.5 (format 3); this is 0.5.0 (format 2) and does not know that
+format: start 0.5.5 or a newer version, or restore the backup taken before the upgrade
 ```
 
 From 0.5.0 the level is 2: a version that opens a directory written at a lower level (or by

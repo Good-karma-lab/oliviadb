@@ -8,4 +8,4 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-oliviadb-core = { path = "../oliviadb-core", version = "=0.5.4" }
+oliviadb-core = { path = "../oliviadb-core", version = "=0.5.5" }

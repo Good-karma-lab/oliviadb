@@ -7,7 +7,8 @@ commit (`spec.pin` in the core; the core's check fails when the copy differs fro
 
 | spec | core (server, C ABI) | network API | C ABI | oliviadb-java | oliviadb-python | oliviadb-js | oliviadb-rust |
 |---|---|---|---|---|---|---|---|
-| 0.5.4 (this commit) | 0.5.4 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.4 | 0.5.4 | 0.5.4 | 0.5.4 |
+| 0.5.5 (this commit) | 0.5.5 | v1 (`oliviadb-api.openapi.json`) | 20 | 0.5.5 | 0.5.5 | 0.5.5 | 0.5.5 |
+| 0.5.4 | 0.5.4 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.4 | 0.5.4 | 0.5.4 | 0.5.4 |
 | 0.5.2 | 0.5.2 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.2 | 0.5.2 | 0.5.2 | 0.5.2 |
 | 0.5.1 | 0.5.1 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.1 | 0.5.1 | 0.5.1 | 0.5.1 |
 | 0.5.0 | 0.5.0 | v1 (`oliviadb-api.openapi.json`) | 19 | 0.5.0 | 0.5.0 | 0.5.0 | 0.5.0 |
@@ -53,7 +54,7 @@ Rules:
   hierarchic sequence as one atomic step, validated first (`check_only` validates and writes
   nothing); the second hands the committed segments in hierarchic sequence to a callback. Every
   older entry point keeps its behaviour. A binding that wraps them needs a library that returns 20
-  or more from `oliviadb_abi_version`; the first core release to do so is the one that lists 20 in
+  or more from `oliviadb_abi_version`; the first core release to do so is 0.5.5, the one that lists 20 in
   its row of the table above.
 * C ABI 17 adds `oliviadb_call_group` for client mode only, and the optional native
   protocol capability `dli_call_group` (DL/I programs §3.7). All older calls keep their

@@ -7,6 +7,8 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-16
+
 ### Changed
 
 - API parity: the Python `oliviadb-dli` binding wraps `oliviadb_call_group`, `oliviadb_call_group_sync` and `oliviadb_call_reads`, and the Java binding `oliviadb_replace_records` and `oliviadb_export_records`; their lines are gone from `tools/api-parity-allow.txt` and `docs/dli-api-by-language.md` is regenerated.
@@ -35,6 +37,8 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 - DL/I: a GU of a deleted twin key under one parent (status GE) stepped over the deleted twins before and after the key on every call, a linear cost per call that made a loop of such calls quadratic. A search whose levels down to the parent are each qualified by one unique key goes to the twin's key and ends after it, and the twin to resume after is found backwards from the end of the twins (`Txn::last_key_in`), so the entries deleted among the others are not stepped over. The test counts iterator work. Refs OliviaDB/oliviadb#368
 
 ## [0.5.4] - 2026-12-16
+
+Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.
 ### Added
 
 - C ABI 20: `oliviadb_replace_records` replaces the whole content of a database with segments given in hierarchic sequence (name, image) as one atomic step, validated first (`check_only` validates and writes nothing), and `oliviadb_export_records` hands the committed segments in hierarchic sequence to a callback; both are `System::replace_records`, `check_records` and the unload walk of the Rust crate, usable while other programs are scheduled on the store, not in client mode. The Python `oliviadb-dli` binds them (`replace_records`, `check_records`, `export_records`). Refs OliviaDB/oliviadb#366
