@@ -58,3 +58,5 @@ stauts = "stauts"
 WRONLY = "WRONLY"
 # inh: PostgreSQL's pg_inherits shorthand in the names of the psql fixtures
 inh = "inh"
+# deliberately misspelled profile name of the MCP server's refusal test
+memroy = "memroy"

@@ -253,7 +253,7 @@ aggregate Customer {
   3 region: string(4)
   4 balance: decimal(18,2)
 
-  child Order [placed: timestamp desc, seq: int32] {
+  child Order [placed: timestamp desc, seq: int32] unique {
     1 status: string(8)
     2 total:  decimal(18,2)
     3 note:   text
