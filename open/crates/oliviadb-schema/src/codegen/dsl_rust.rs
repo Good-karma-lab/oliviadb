@@ -302,6 +302,10 @@ impl W<'_> {
         self.line(&format!("    const LAYOUT: &'static str = {};", q(&n.layout)));
         let numbered: Vec<String> = n.numbered().iter().map(|(no, f, t)| format!("({no}, {}, {})", q(f), q(t))).collect();
         self.line(&format!("    const FIELDS: &'static [(u32, &'static str, &'static str)] = &[{}];", numbered.join(", ")));
+        let opt: Vec<String> = n.optional_names().iter().map(|f| q(f)).collect();
+        if !opt.is_empty() {
+            self.line(&format!("    const OPTIONAL: &'static [&'static str] = &[{}];", opt.join(", ")));
+        }
         self.line("    fn decode(r: &Raw) -> Result<Self> {");
         self.line(&format!("        Ok({name} {{"));
         for (k, _) in &n.key {
@@ -355,6 +359,25 @@ impl W<'_> {
             }
         }
         self.line("        m");
+        self.line("    }");
+        // What an update cannot write, for `update_checked` to refuse a change of it (the key, the
+        // twin's ordinal, the path, the masked fields and the child listings): OliviaDB/oliviadb#339.
+        let mut fixed: Vec<String> = n.key.iter().map(|(k, _)| format!("&self.{}", id(k))).collect();
+        if n.twin {
+            fixed.push("&self.ordinal".into());
+        }
+        fixed.push("&self.path".into());
+        for f in &n.fields {
+            if f.masked && !disc.contains(&f.name) {
+                fixed.push(format!("&self.{}", id(&f.name)));
+            }
+        }
+        for c in n.tree_children.clone() {
+            let cn = &self.m.nodes[c];
+            fixed.push(format!("&self.{}", id(&self.m.plural_of(cn))));
+        }
+        self.line("    fn fixed(&self) -> Option<String> {");
+        self.line(&format!("        Some(format!(\"{{:?}}\", ({},)))", fixed.join(", ")));
         self.line("    }");
         self.line("}");
         self.line(&format!("impl {name} {{"));
@@ -603,9 +626,23 @@ impl W<'_> {
                 }
             }
             self.line("}");
+            // The fields the patch can set or add to, by schema name, with the fields of the cases of a
+            // variant it can set: `update_checked` refuses a change outside them (OliviaDB/oliviadb#339).
+            let mut granted: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+            for v in &n.new_variants {
+                if fields.iter().any(|f| f.name == v.field) {
+                    for c in &v.cases {
+                        granted.extend(c.fields.iter().map(|f| f.name.clone()));
+                    }
+                }
+            }
+            granted.sort();
+            granted.dedup();
+            let granted: Vec<String> = granted.iter().map(|g| q(g)).collect();
             self.line(&format!(
-                "impl Patch for {name}Patch {{ fn body(&self) -> (Map<String, Value>, Map<String, Value>) {{ (self.fields.clone(), self.add.clone()) }} fn limits(&self) -> &'static [(&'static str, &'static str)] {{ {} }} }}",
-                limits_expr(fields.iter())
+                "impl Patch for {name}Patch {{ fn body(&self) -> (Map<String, Value>, Map<String, Value>) {{ (self.fields.clone(), self.add.clone()) }} fn limits(&self) -> &'static [(&'static str, &'static str)] {{ {lim} }} fn granted() -> Option<&'static [&'static str]> {{ Some(&[{}]) }} fn field_limits() -> &'static [(&'static str, &'static str)] {{ {lim} }} }}",
+                granted.join(", "),
+                lim = limits_expr(fields.iter())
             ));
         }
         // The new node: its key parts and every field of the type.

@@ -119,6 +119,32 @@ impl System {
         Ok(n)
     }
 
+    /// The committed segments of database `dbd` in hierarchic sequence as (segment name, image),
+    /// each handed to `each`, which stops the walk by returning `false`. Returns the number of
+    /// segments handed over. The records are what [`System::replace_records`] takes once the names
+    /// are turned into segment indexes.
+    pub fn for_each_record(&mut self, dbd: &str, each: &mut dyn FnMut(&str, &[u8]) -> bool) -> Result<u64> {
+        let store = self.store(dbd)?;
+        let db = self.db_at(store.db_ix);
+        let mut it = db.iter(u64::MAX);
+        let pre = store.prefix();
+        it.seek(&pre)?;
+        let mut comps = vec![];
+        let mut n = 0;
+        while it.valid() && it.key().starts_with(&pre) {
+            if !store.split(it.key(), &mut comps) || comps.is_empty() {
+                return Err(Error::Engine(oliviadb_core::Error::Corruption("undecodable segment key".into())));
+            }
+            let seg = &store.dbd.segments[comps.last().unwrap().ty];
+            n += 1;
+            if !each(&seg.name, store.data(it.value())) {
+                break;
+            }
+            it.next()?;
+        }
+        Ok(n)
+    }
+
     /// Write database `dbd` to `out` in unload format version 2: every layout its stored
     /// versions record (digest and canonical JSON), then the records, each with the index of
     /// its writer's layout in that table and its variant, so a reload into another store
@@ -285,6 +311,11 @@ impl System {
 
     /// Replace the contents of a database with `recs` (segments in hierarchic sequence) as
     /// one atomic step; returns the number of segments and their full keys in record order.
+    ///
+    /// `recs` must be in hierarchic sequence (each root's subtree contiguous, parents before
+    /// children) but the roots need not be in key order: the database stores its segments in
+    /// key order, so the result equals that of the input sorted by root key (a repeated key
+    /// is refused; test `root_keys_out_of_key_order_give_the_contents_of_key_order`).
     ///
     /// The whole input is checked first, with the database untouched: the hierarchic
     /// sequence, parent types, keys (and duplicate keys), index entries. Then the old

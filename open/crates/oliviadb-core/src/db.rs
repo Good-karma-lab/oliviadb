@@ -1688,7 +1688,7 @@ impl Db {
                 srcs.push(RevSrc::Lvl(RevLevel { tables: lv, idx: 0, it: None }));
             }
         }
-        DbRevIter { srcs, ts, key: vec![], val: vec![], vts: 0, valid: false }
+        DbRevIter { srcs, ts, key: vec![], val: vec![], vts: 0, valid: false, lower: None }
     }
 
     /// The next page of a reading of the stored versions (about `max_bytes`, at least one
@@ -2590,9 +2590,17 @@ pub struct DbRevIter<'a> {
     val: Vec<u8>,
     vts: u64,
     valid: bool,
+    /// Keys below this are not returned: the walk ends before stepping over them.
+    lower: Option<Vec<u8>>,
 }
 
 impl<'a> DbRevIter<'a> {
+    /// The iteration ends at `lower` (inclusive): lower keys, deleted ones among them, are not
+    /// stepped over. Takes effect at the next seek.
+    pub fn set_lower_bound(&mut self, lower: Option<Vec<u8>>) {
+        self.lower = lower;
+    }
+
     /// Position at the last visible key below `bound` (`None`: the last visible key).
     pub fn seek_before(&mut self, bound: Option<&[u8]>) -> Result<()> {
         for s in self.srcs.iter_mut() {
@@ -2636,6 +2644,12 @@ impl<'a> DbRevIter<'a> {
                 self.valid = false;
                 return Ok(());
             };
+            if self.lower.as_deref().is_some_and(|l| m < l) {
+                self.valid = false;
+                return Ok(());
+            }
+            #[cfg(feature = "test-iterator-work")]
+            crate::iterator_work::visit();
             self.key.clear();
             self.key.extend_from_slice(m);
             // Every version of the key from every source; the newest at or below the read

@@ -741,7 +741,7 @@ refused (`22023`). A version beyond what the node holds is refused.
   lookup index (`Index Scan ... Index Cond: (id = ANY (...))` for an `IN` list), or `Seq
   Scan` with the lines `Key lower bound pushed on` / `Key upper bound pushed on` when the
   walk is a key range, with filters (values omitted), read mode and limits. `EXPLAIN ANALYZE` also runs the read and shows actual output rows, entries
-  examined and phase timings. See [Observability and profiling](observability.md).
+  examined, phase timings and the total `Execution Time`. See [Observability and profiling](observability.md).
 * **Limits** come from the user's profile in the configuration: `scan_rows` (rows a
   statement's scans without a key may read; default 100 000; `"unlimited"`) and
   `timeout_ms` (default 30 000), lowered by `SET statement_timeout`. Exceeding them ends

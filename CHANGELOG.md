@@ -7,10 +7,42 @@ compatibility; `spec/COMPATIBILITY.md` states the interface versions).
 
 ## [Unreleased]
 
-## [0.5.4] - 2026-12-16
+### Changed
+
+- API parity: the Python `oliviadb-dli` binding wraps `oliviadb_call_group`, `oliviadb_call_group_sync` and `oliviadb_call_reads`, and the Java binding `oliviadb_replace_records` and `oliviadb_export_records`; their lines are gone from `tools/api-parity-allow.txt` and `docs/dli-api-by-language.md` is regenerated.
 
 ### Fixed
 
+- Docs: the typed clients read the pages after the first without `as_of` when the profile does not allow it (a 403), in every language, `list_all(snapshot=False)` in Python, and the HTTP clients wait the exact `retry-after-ms` of a 429; `typed-clients.md` names the 403 and how to test a paging loop, `network-api.md` says that a watch path that matches no grant is accepted and answers nothing. Refs OliviaDB/oliviadb#252, OliviaDB/oliviadb#266, OliviaDB/oliviadb#311, OliviaDB/oliviadb#319
+- DL/I: a GNP (or any search inside one parent's subtree) after a reload of a database whose roots were all deleted stepped over every deleted entry that follows the subtree: each GNP cost a visit per deleted segment, so the reload was quadratic (6.3 million key visits for 9,216 calls at 1,024 roots, 15 thousand now). The iterator of a search below the root level now ends at its parent's subtree. Refs OliviaDB/oliviadb#368
+
+### Added
+
+- Complexity regression tests that count work (iterator visits), not time: `oliviadb-dli/tests/delete_work.rs` (a deleted key range of roots read across, most twins deleted then walked, a reload after every root was deleted; HIDAM and HDAM, deletes committed or not) and `oliviadb-embedded/tests/delete_work.rs` (the same for the native aggregate API: gets, listings and index lookups). A call outside the deleted entries costs a constant, a walk across them a linear amount. A GU of a deleted twin key under one parent is bounded too (`oliviadb-dli/tests/twin_gu_after_delete.rs`). Refs OliviaDB/oliviadb#368
+- `tools/api_parity.py` (in `check.sh`): every public `System` function of the DL/I engine has a C ABI function or an excuse, and every C ABI function is wrapped by the Python and Java `oliviadb-dli` bindings (read at the clients' origin/main) or excused with a reason, in `tools/api-parity-allow.txt`; a stale excuse fails too. The table is generated into `docs/dli-api-by-language.md`. Java does not wrap `oliviadb_replace_records` or `oliviadb_export_records` yet, nor Python the group and read-ahead calls (listed as gaps). Refs OliviaDB/oliviadb#369
+- `replace_records` takes root keys in any order: a test proves the result equals that of the input in key order, and the docs say so. Refs OliviaDB/oliviadb#366
+- `spec/` is at the commit with the C ABI 20 rule in `COMPATIBILITY.md`. Refs OliviaDB/oliviadb#366
+- The release smoke of grouped reads (`oliviadb_call_reads`, `programs/c/group_smoke.c`) failed on the `GB` of a GN: the parts the earlier smoke programs leave in the same store (`SL...`) sort after its own (`GR...`), so the GN rightly returned one of them with a blank status. The grouped read reports `GB` in the status and in the PCB mask when no later key exists (C test `tests/c/client.c`, and the smoke on a fresh store); the smoke now uses a prefix that sorts last (`ZG`). Refs OliviaDB/oliviadb#364
+- The typed-clients page says that a transaction function may run again (and how to count and set the reruns), that `t.get` is not part of the transaction, what the async transaction forms refuse, that a path names its type and a write never a position, and what a committed answer without results means. Refs OliviaDB/oliviadb#342, OliviaDB/oliviadb#343, OliviaDB/oliviadb#347, OliviaDB/oliviadb#348, OliviaDB/oliviadb#351, OliviaDB/oliviadb#352
+### Added
+
+- DL/I calls from GnuCOBOL need no argument count: `CBLTDLI`, `CEETDLI`, `ASMTDLI` and `AIBTDLI` take the number of arguments of the running `CALL` from the COBOL run time (`cob_get_num_params`, found with `dlsym`, no link dependency on libcob) when the call has no leading parmcount and no `oliviadb_set_argc` is pending; both stay as they were, in front of it. The quickstart and the mainframe pages' COBOL programs lose their `FOUR`/`THREE` counts, and the docs say which runtimes still need the count. A GnuCOBOL program run with and without counts gives the same statuses (`oliviadb-dli-lib/tests/c_abi.rs`, the documentation's examples). Refs OliviaDB/oliviadb#371
+
+- The JNI library has `Native.replaceRecords` and `Native.exportRecords` (C ABI 20: `oliviadb_replace_records`, `oliviadb_export_records`), which the Java `oliviadb-dli` binding wraps as `OliviaDbSystem.replaceRecords`, `checkRecords` and `exportRecords`; `exportRecords` returns the segments as an `Object[]` of name (`String`), image (`byte[]`) pairs. Test: `oliviadb-dli-jni/tests/records.rs`.
+
+### Fixed
+
+- DL/I: a GU of a deleted twin key under one parent (status GE) stepped over the deleted twins before and after the key on every call, a linear cost per call that made a loop of such calls quadratic. A search whose levels down to the parent are each qualified by one unique key goes to the twin's key and ends after it, and the twin to resume after is found backwards from the end of the twins (`Txn::last_key_in`), so the entries deleted among the others are not stepped over. The test counts iterator work. Refs OliviaDB/oliviadb#368
+
+## [0.5.4] - 2026-12-16
+### Added
+
+- C ABI 20: `oliviadb_replace_records` replaces the whole content of a database with segments given in hierarchic sequence (name, image) as one atomic step, validated first (`check_only` validates and writes nothing), and `oliviadb_export_records` hands the committed segments in hierarchic sequence to a callback; both are `System::replace_records`, `check_records` and the unload walk of the Rust crate, usable while other programs are scheduled on the store, not in client mode. The Python `oliviadb-dli` binds them (`replace_records`, `check_records`, `export_records`). Refs OliviaDB/oliviadb#366
+
+### Fixed
+
+- The generated Rust model says what an update cannot write (`Model::fixed`: key, ordinal, path, masked fields, child listings) and the generated patch the fields it grants and their limits (`Patch::granted`, `Patch::field_limits`), so the Rust client's `update_checked` refuses a changed key or an ungranted field instead of dropping it or failing with a 403 at commit; needs the `oliviadb` crate of this release. Refs OliviaDB/oliviadb#339
+- A DL/I `GU` or `GN` whose root SSA names one unique key (`GU PART(PARTKEY=key) DESC`) no longer slows down quadratically in a database whose roots were all deleted and loaded again: the search starts at that root and ends after its subtree, instead of stepping over the deleted entries of every other root for each call (a failed call too, and the scan for the twin to resume after). The tests count iterator work, not time. Refs OliviaDB/oliviadb#365, OliviaDB/oliviadb#12
 - `oliviadb codegen` (Rust, TypeScript, Python, Java) generates a pattern type for every node type, a path with `*` for the key of any level: `Customer.any()` (a pattern, no longer a node path), `customer.accounts().any()` and `Customer.any().accounts().any().postings()`. A pattern is watchable (where the profile grants `watch`) and has none of the get, update and delete members, so a wildcard is never taken for a node and a key `"*"` is never turned into one. Refs OliviaDB/oliviadb#311, OliviaDB/oliviadb#345
 - `where` of an HTTP listing and `check` of a transaction compare `date` and `timestamp` fields as days and instants (RFC 3339 5.6, any fraction up to nine digits, `Z` or an offset), not as text, which returned wrong rows near second boundaries and with offsets, and refuse a value that is not a date or a timestamp with 422 (`"banana"` was accepted, and a `check` answered 412). Refs OliviaDB/oliviadb#305
 - A read `as_of` a version or a `AS OF TIMESTAMP` whose time has passed with no commit since is answered with the newest state instead of 412 `not-yet-visible` / `22023 not reached yet`; only a time still to come is refused. The version layout (`milliseconds since 1970 << 16`, a counter below) is documented with the network API's `as_of`. Refs OliviaDB/oliviadb#312

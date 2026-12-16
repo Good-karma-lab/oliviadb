@@ -759,8 +759,46 @@ unsafe fn parmcount(arg0: *mut c_void, rt: Runtime) -> Option<usize> {
     (1..=18).contains(&v).then_some(v as usize)
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// The number of arguments of the COBOL `CALL` that is running, from the COBOL run time of the
+/// process, or 0 when the process has none (or none that tells). GnuCOBOL 3.x sets the count
+/// before every `CALL` (`cob_glob_ptr->cob_call_params`, the generated code's own store) and
+/// gives it to C as `int cob_get_num_params(void)`, declared in libcob/common.h under "Functions
+/// in move.c for C access to COBOL data - GnuCOBOL COBOL-C-API" and implemented in
+/// libcob/call.c of GnuCOBOL 3.2: "the parameters of the most recent COBOL CALL statement"
+/// (https://gnucobol.sourceforge.io/doxygen/gnucobol-2/common_8c.html; the GnuCOBOL
+/// Programmer's Guide does not document the function). It is looked up with `dlsym` in the
+/// symbols the process has, so the library has no link dependency on libcob; a lookup that
+/// finds nothing is retried on the next call (libcob may be loaded later). The count is only
+/// what the last COBOL CALL passed: a C caller in a process that also runs COBOL must give its
+/// own count (a parmcount, `oliviadb_set_argc`), which comes first.
+fn host_cobol_argc() -> i32 {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static F: AtomicUsize = AtomicUsize::new(0);
+        let mut f = F.load(Ordering::Relaxed);
+        if f == 0 {
+            // RTLD_DEFAULT: the global symbols of the process (null on Linux, -2 on macOS).
+            let default: *mut c_void = if cfg!(target_vendor = "apple") { -2isize as *mut c_void } else { std::ptr::null_mut() };
+            f = unsafe { dlsym(default, c"cob_get_num_params".as_ptr()) } as usize;
+            F.store(f, Ordering::Relaxed);
+        }
+        if f != 0 {
+            let get: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(f) };
+            return unsafe { get() };
+        }
+    }
+    0
+}
+
 /// The arguments of a DL/I entry by the rules of the header: `arg0`, then as many more as the
-/// parmcount, the count set with oliviadb_set_argc, or the first NULL says, each taken from
+/// parmcount, the count set with oliviadb_set_argc, the count of the running COBOL `CALL`
+/// ([`host_cobol_argc`]), or the first NULL says, each taken from
 /// `next`. Only slots below that count are ever taken: an argument slot past what a caller
 /// passed is never read, not even copied (a variadic caller with few arguments pushed nothing
 /// there).
@@ -775,8 +813,13 @@ unsafe fn gather(arg0: *mut c_void, rt: Runtime, next: &mut dyn FnMut() -> *mut 
         }
         None => {
             v.push(arg0);
+            let hosted = if explicit > 0 { 0 } else { host_cobol_argc() };
             if explicit > 0 {
                 for _ in 1..(explicit as usize).min(MAX_ARGS) {
+                    v.push(next());
+                }
+            } else if hosted > 0 {
+                for _ in 1..(hosted as usize).min(MAX_ARGS) {
                     v.push(next());
                 }
             } else {
@@ -1950,7 +1993,9 @@ pub extern "C" fn oliviadb_abi_version() -> c_int {
     // mode). 17: oliviadb_call_group (ordered database calls through a DL/I server).
     // 18: oliviadb_call_group_sync (such a group closed by a commit point, one request).
     // 19: oliviadb_call_reads (independent GU/GN/GNP through distinct database PCBs, one request).
-    19
+    // 20: oliviadb_replace_records (a whole database's content in one atomic step, or only checked),
+    // oliviadb_export_records (its segments in hierarchic sequence).
+    20
 }
 
 /// ABI 8. The extensions this library has, as bits: 1 Fast Path (DEDB, MSDB), 2 HALDB,
@@ -2464,6 +2509,104 @@ pub unsafe extern "C" fn oliviadb_import(sys: *mut OliviaDbSystem, dbd: *const c
         Ok(n) => n as i64,
         Err(e) => {
             set_error(e);
+            -1
+        }
+    }
+}
+
+/// ABI 20. One segment of [`oliviadb_export_records`]: its name and image, valid until the
+/// callback returns; a non-zero return stops the walk (the call then fails).
+pub type RecordFn = unsafe extern "C" fn(ctx: *mut c_void, segment: *const c_char, image: *const u8, len: usize) -> c_int;
+
+/// ABI 20. Hand every committed segment of database `dbd`, in hierarchic sequence, to `f`;
+/// returns the segment count, or -1 (a non-zero return of `f` too).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oliviadb_export_records(sys: *mut OliviaDbSystem, dbd: *const c_char, f: Option<RecordFn>, ctx: *mut c_void) -> i64 {
+    let Some(s) = (unsafe { sys.as_ref() }) else { return -1 };
+    if refused_in_client_mode(s, "oliviadb_export_records") {
+        return -1;
+    }
+    let Some(f) = f else { return -1 };
+    if dbd.is_null() {
+        return -1;
+    }
+    let d = unsafe { CStr::from_ptr(dbd) }.to_string_lossy().into_owned();
+    let mut stopped = false;
+    let r = s.sys.write().unwrap().for_each_record(&d, &mut |name, image| {
+        let Ok(c) = CString::new(name) else { return false };
+        if unsafe { f(ctx, c.as_ptr(), image.as_ptr(), image.len()) } != 0 {
+            stopped = true;
+            return false;
+        }
+        true
+    });
+    match r {
+        Ok(_) if stopped => {
+            set_error("the record callback stopped the export");
+            -1
+        }
+        Ok(n) => n as i64,
+        Err(e) => {
+            set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+/// ABI 20. Replace the whole content of database `dbd` with `count` segments given in
+/// hierarchic sequence (`segments[i]`: the name; `images[i]`, `lens[i]`: the image), as one
+/// unit of work: the input is validated first with the database untouched, then the old
+/// segments and the index entries they own are removed and the new ones written in one atomic
+/// commit. With `check_only` non-zero nothing is written. Returns the segment count, or -1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oliviadb_replace_records(
+    sys: *mut OliviaDbSystem,
+    dbd: *const c_char,
+    count: usize,
+    segments: *const *const c_char,
+    images: *const *const u8,
+    lens: *const usize,
+    runtime: c_int,
+    check_only: c_int,
+) -> i64 {
+    let Some(s) = (unsafe { sys.as_ref() }) else { return -1 };
+    if refused_in_client_mode(s, "oliviadb_replace_records") {
+        return -1;
+    }
+    let Some(rt) = super_runtime(runtime) else { return -1 };
+    if dbd.is_null() || (count > 0 && (segments.is_null() || images.is_null() || lens.is_null())) {
+        return -1;
+    }
+    let d = unsafe { CStr::from_ptr(dbd) }.to_string_lossy().into_owned();
+    let mut sys = s.sys.write().unwrap();
+    let store = match sys.store(&d) {
+        Ok(st) => st,
+        Err(e) => {
+            set_error(e.to_string());
+            return -1;
+        }
+    };
+    let mut recs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let (name, ptr, len) = unsafe { (*segments.add(i), *images.add(i), *lens.add(i)) };
+        if name.is_null() || (ptr.is_null() && len > 0) || slice_len(len, 1).is_none() {
+            set_error(format!("record {i}: no segment name or image"));
+            return -1;
+        }
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        let name = name.trim_end();
+        let Some(ix) = store.dbd.segments.iter().position(|g| g.name.eq_ignore_ascii_case(name)) else {
+            set_error(format!("record {i}: {} has no segment {name}", store.dbd.name));
+            return -1;
+        };
+        let image = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+        recs.push((ix, image.to_vec()));
+    }
+    let r = if check_only != 0 { sys.check_records(&store, recs, rt, &[]) } else { sys.replace_records(&store, recs, rt, &[], |_, _| Ok(())).map(|x| x.0) };
+    match r {
+        Ok(n) => n as i64,
+        Err(e) => {
+            set_error(e.to_string());
             -1
         }
     }

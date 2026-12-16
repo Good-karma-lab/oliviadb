@@ -42,7 +42,7 @@ pass each call with its PCB, I/O area and SSAs, then terminate (commit) or abort
 
 ## C ABI versions
 
-`oliviadb_abi_version()` returns 19. Versions only add: a host built against an older version
+`oliviadb_abi_version()` returns 20. Versions only add: a host built against an older version
 keeps working. Each version's section below says what it added: 2 host-owned masks, calls
 with lengths, randomizers with context, mapped databases, data sets, unload and reload; 3
 online use (several programs and threads); 4 the replica; 5 HALDB; 6 layouts; 7 BKO= and the
@@ -150,7 +150,10 @@ Here OliviaDB owns the PCB storage (as IMS does) and resolves the PCB address a 
 Entry points: `CBLTDLI`, `CEETDLI`, `ASMTDLI` (function, PCB, I/O area, SSAs), `PLITDLI`
 (parmcount, function, address of a PCB pointer, ...), `AIBTDLI` (function, AIB, ...; the
 PCB is found by the AIB's resource name). Argument counts: a leading parmcount (as IMS
-allows), else `oliviadb_set_argc`, else a NULL-terminated list. `oliviadb_dli_call(p, argc, argv)`
+allows), else `oliviadb_set_argc`, else the count of the running GnuCOBOL `CALL` (`cob_get_num_params`,
+found with `dlsym` in the process's symbols, so a GnuCOBOL program passes no count), else a
+NULL-terminated list. A C host in a process that also loaded libcob gives its own count
+(parmcount or `oliviadb_set_argc`), because libcob's count is that of the last COBOL `CALL`. `oliviadb_dli_call(p, argc, argv)`
 takes an explicit argument vector. Return value: 0 for a blank status, else the two
 status characters, -1 when the call cannot be attributed (`oliviadb_last_error()`).
 
@@ -685,8 +688,8 @@ x0-x7 first), so there:
   platform), and `oliviadb_dli.h` maps the names to the twins there, so C sources keep calling
   `CBLTDLI(...)`. C programs built for Apple arm64 against an older header must be rebuilt.
 
-The argument count rules do not change (a parmcount first, else `oliviadb_set_argc`, else up
-to the first NULL), and the library takes no argument past the count they give: an argument
+The argument count rules do not change (a parmcount first, else `oliviadb_set_argc`, else the
+count of a running GnuCOBOL `CALL`, else up to the first NULL), and the library takes no argument past the count they give: an argument
 slot a caller did not pass is never read. `oliviadb_abi_version()` returns 13. Tests:
 `oliviadb-dli-lib/tests/c_abi.rs` `fixed_arity_callers` (`tests/c/fixed.c`: calls through
 fixed-arity prototypes, ten arguments, and the twin) and the GnuCOBOL program of
@@ -855,6 +858,36 @@ Use individual calls when the next member's inputs depend on the mutation's feed
 there is application work between calls, or the program must make a commit point.
 The group API requires client mode and a server that negotiates the feature. Group sizes,
 response and connection-loss rules are in [DL/I programs §3.7](spec/dli-programs.md#37-ordered-database-call-groups).
+
+## C ABI version 20: replace a whole database in one call
+
+`oliviadb_abi_version()` returns 20. A host that sets a database to a given content before a
+program runs (a test harness seeding it, a reorganisation reloading it) does not delete every
+root and insert every segment again: it gives the segments in hierarchic sequence, as
+(segment name, segment image), and the library does what `System::replace_records` does in Rust.
+
+```c
+int64_t oliviadb_replace_records(oliviadb_system *sys, const char *dbd, size_t count,
+                                 const char *const *segments, const unsigned char *const *images,
+                                 const size_t *lens, int runtime, int check_only);
+int64_t oliviadb_export_records(oliviadb_system *sys, const char *dbd, oliviadb_record_fn fn, void *ctx);
+```
+
+`oliviadb_replace_records` validates the whole input first with the database untouched (segment
+names, hierarchic sequence, parent types, duplicate keys, secondary index entries); then it removes
+the old segments with the index entries they own and writes the new ones in one commit batch. An
+error leaves the old content, and a crash leaves the old or the new content, never a mixture. The
+keys are rebuilt from the images' sequence fields. The roots need not come in key order: each root's
+subtree must be contiguous, parents before children, and the database keeps its segments in key order,
+so the result is the same as for input sorted by root key (a repeated root key is refused). With `check_only` non-zero it validates and
+writes nothing. It returns the segment count, or -1 with `oliviadb_last_error`. Programs scheduled
+on the store may go on: the call holds the system's lock like any other call, and their next call
+sees the new content. The batch holds the old keys and the new segments in memory at once.
+`oliviadb_export_records` hands each committed segment, in hierarchic sequence, to `fn` (name and
+image valid until it returns; a non-zero return stops the walk and fails the call), so
+`oliviadb_replace_records(export)` leaves a database as it is. Neither works in client mode. The
+Python package binds them as `System.replace_records`, `check_records` and `export_records`
+(`oliviadb-dli` with C ABI 20).
 
 ## A DL/I backend interface for an existing runtime
 

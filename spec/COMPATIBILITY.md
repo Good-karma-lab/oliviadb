@@ -48,6 +48,13 @@ Rules:
   keep every older entry point's behaviour, and a call to either of them on a server that did
   not offer its capability is refused before anything is sent. Cores 0.5.0, 0.5.1, 0.5.2 and 0.5.4
   return 19 from `oliviadb_abi_version` (the `spec` rows of 0.5.0 and 0.5.1 said 16 until 0.5.4).
+* C ABI 20 adds `oliviadb_replace_records` and `oliviadb_export_records` (library mode only, not
+  client mode): the first replaces the whole content of a database with segments given in
+  hierarchic sequence as one atomic step, validated first (`check_only` validates and writes
+  nothing); the second hands the committed segments in hierarchic sequence to a callback. Every
+  older entry point keeps its behaviour. A binding that wraps them needs a library that returns 20
+  or more from `oliviadb_abi_version`; the first core release to do so is the one that lists 20 in
+  its row of the table above.
 * C ABI 17 adds `oliviadb_call_group` for client mode only, and the optional native
   protocol capability `dli_call_group` (DL/I programs §3.7). All older calls keep their
   synchronous status and behavior.

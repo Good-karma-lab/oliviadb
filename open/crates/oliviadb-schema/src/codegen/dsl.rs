@@ -122,6 +122,15 @@ impl DNode {
         v.sort_by_key(|x| x.0);
         v
     }
+
+    /// The names of the declared optional fields: the ones a node written by an older layout
+    /// reads as absent, not as their type's default (OliviaDB/oliviadb#316).
+    pub fn optional_names(&self) -> Vec<String> {
+        let all = self.fields.iter().chain(self.variants.iter().flat_map(|x| x.cases.iter().flat_map(|c| c.fields.iter())));
+        let mut v: Vec<String> = all.filter(|f| f.optional).map(|f| f.name.clone()).collect();
+        v.dedup();
+        v
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -546,7 +555,10 @@ mod tests {
         assert!(ts.contains("limit: \"string(20)\"") && ts.contains("limit: \"decimal(18,2)\""), "{ts}");
         // A JSON Schema of each new node, with the limits as standard keywords and `x-oliviadb-limit`.
         assert!(ts.contains("maxLength: 20, \"x-oliviadb-limit\": \"string(20)\"") && ts.contains("minimum: 0, maximum: 255"), "{ts}");
-        assert!(ts.contains("pattern: \"^[+-]?\\\\d+(\\\\.\\\\d{1,2})?$\""), "{ts}");
+        // decimal(18,2): at most 16 integer digits and 2 fraction digits (OliviaDB/oliviadb#270).
+        assert!(ts.contains("pattern: \"^[+-]?(0*\\\\d{1,16}(\\\\.\\\\d{0,2})?|\\\\.\\\\d{1,2})$\""), "{ts}");
+        // The wire name of each property.
+        assert!(ts.contains("\"name\": { \"x-oliviadb-field\": \"name\", type: \"string\""), "{ts}");
         // Python: the limits as `Annotated` metadata of the new classes.
         assert!(py.contains("Annotated[str, _c.MaxLen(20)]") && py.contains("_c.Digits(18, 2)") && py.contains("_c.Ge(0), _c.Le(255)"), "{py}");
         // Bean Validation annotations only with the option.
@@ -560,5 +572,31 @@ mod tests {
         ] {
             assert!(java.contains(want), "{want} in {java}");
         }
+    }
+
+    // OliviaDB/oliviadb#270: the JSON Schema of a node with a variant lists the members of the
+    // discriminator and constrains each case's fields; a decimal has its integer-digit bound.
+    #[test]
+    fn typescript_json_schema_of_a_variant_and_a_decimal() {
+        let sc = crate::parse::parse(
+            "schema t version 1\naggregate A {\n key id: string(8)\n 1 kind: enum { small = \"S\", large = \"LG\" }\n 2 total_due: decimal(5,2)\n 3 frac: decimal(4,4)\n 4 whole: decimal(3)\n variant on kind {\n  small { 5 size: uint8 }\n  large { 6 floors: int32 }\n }\n}\n",
+        )
+        .unwrap();
+        let ts = generate(&sc, Lang::Ts, &DslOptions::default()).unwrap().into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n");
+        let schema = ts.lines().find(|l| l.starts_with("export const NewASchema")).unwrap();
+        // The discriminator is its enum's members, not `{}`.
+        assert!(schema.contains("\"kind\": { \"x-oliviadb-field\": \"kind\", enum: [\"small\", \"large\"] }"), "{schema}");
+        // Each case: its value, its required field, and only its own property names.
+        assert!(schema.contains("\"kind\": { const: \"small\" }") && schema.contains("\"kind\": { const: \"large\" }"), "{schema}");
+        assert!(schema.contains("required: [\"kind\", \"size\"]") && schema.contains("required: [\"kind\", \"floors\"]"), "{schema}");
+        assert!(schema.contains("propertyNames: { enum: [\"id\", \"kind\", \"totalDue\", \"frac\", \"whole\", \"size\"] }"), "{schema}");
+        // The case fields are properties of the object too, so `additionalProperties: false` passes them.
+        assert!(schema.contains("minimum: 0, maximum: 255") && schema.contains("allOf: [{ oneOf:"), "{schema}");
+        // The wire name beside the camel case property.
+        assert!(schema.contains("\"totalDue\": { \"x-oliviadb-field\": \"total_due\""), "{schema}");
+        // decimal(5,2): 3 integer digits; decimal(4,4): no integer digit but zeros; decimal(3): none after the point.
+        assert!(schema.contains("^[+-]?(0*\\\\d{1,3}(\\\\.\\\\d{0,2})?|\\\\.\\\\d{1,2})$"), "{schema}");
+        assert!(schema.contains("^[+-]?(0+(\\\\.\\\\d{0,4})?|\\\\.\\\\d{1,4})$"), "{schema}");
+        assert!(schema.contains("^[+-]?(0*\\\\d{1,3}\\\\.?)$"), "{schema}");
     }
 }

@@ -775,3 +775,92 @@ pub extern "system" fn Java_com_oliviadb_dli_jni_Native_exportJson<'l>(
         unsafe { oliviadb_export_json(sys as *mut OliviaDbSystem, d.as_ptr(), version as u64, p.as_ptr()) }
     })
 }
+
+/// C ABI 20, the replace-records call (or, with `checkOnly` non-zero, only the validation of
+/// it): set database `dbd` to the segments given in hierarchic sequence, `segments[i]` the
+/// segment's name and `images[i]` its image, as one atomic step. Returns the segment count, or
+/// -1 with `lastError` (also for arrays of different lengths or a null element). Not in client
+/// mode (the C ABI refuses it).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_oliviadb_dli_jni_Native_replaceRecords<'l>(
+    mut e: EnvUnowned<'l>,
+    _c: JClass<'l>,
+    sys: jlong,
+    dbd: JString<'l>,
+    segments: JObjectArray<'l, JString<'l>>,
+    images: JObjectArray<'l, JByteArray<'l>>,
+    runtime: jint,
+    check_only: jint,
+) -> jlong {
+    let Some(_use) = handles::get(sys, Kind::System) else { return -1 };
+    let sys = _use.ptr() as jlong;
+    with(&mut e, |env| {
+        let Some(d) = cstr(env, &dbd) else { return -1 };
+        let (Ok(n), Ok(m)) = (segments.len(env), images.len(env)) else { return -1 };
+        if n != m {
+            set_last_error("replaceRecords: segments and images differ in length");
+            return -1;
+        }
+        let mut names = Vec::with_capacity(n);
+        let mut data: Vec<Vec<u8>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let Ok(s) = segments.get_element(env, i) else { return -1 };
+            let s = s.auto();
+            let Ok(b) = images.get_element(env, i) else { return -1 };
+            let b = b.auto();
+            if s.is_null() || b.is_null() {
+                set_last_error("replaceRecords: a null segment name or image");
+                return -1;
+            }
+            let (Some(name), Some(image)) = (cstr(env, &s), bytes(env, &b)) else {
+                set_last_error("replaceRecords: a segment name with a NUL character, or an unreadable image");
+                return -1;
+            };
+            names.push(name);
+            data.push(image);
+        }
+        let name_ptrs: Vec<*const c_char> = names.iter().map(|s| s.as_ptr()).collect();
+        let image_ptrs: Vec<*const u8> = data.iter().map(|v| v.as_ptr()).collect();
+        let lens: Vec<usize> = data.iter().map(Vec::len).collect();
+        unsafe {
+            oliviadb_replace_records(sys as *mut OliviaDbSystem, d.as_ptr(), n, name_ptrs.as_ptr(), image_ptrs.as_ptr(), lens.as_ptr(), runtime, check_only)
+        }
+    })
+}
+
+unsafe extern "C" fn collect_record(ctx: *mut c_void, segment: *const c_char, image: *const u8, len: usize) -> c_int {
+    let out = unsafe { &mut *(ctx as *mut Vec<(String, Vec<u8>)>) };
+    let name = unsafe { CStr::from_ptr(segment) }.to_string_lossy().into_owned();
+    out.push((name, unsafe { std::slice::from_raw_parts(image, len) }.to_vec()));
+    0
+}
+
+/// C ABI 20, the export-records call: every committed segment of `dbd` in hierarchic sequence,
+/// as an `Object[]` of twice the segment count: the segment's name (`String`), then its image
+/// (`byte[]`), for each segment. Null with `lastError` on failure. Not in client mode.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_oliviadb_dli_jni_Native_exportRecords<'l>(
+    mut e: EnvUnowned<'l>,
+    _c: JClass<'l>,
+    sys: jlong,
+    dbd: JString<'l>,
+) -> JObjectArray<'l> {
+    let Some(_use) = handles::get(sys, Kind::System) else { return JObjectArray::default() };
+    let sys = _use.ptr() as jlong;
+    with(&mut e, |env| {
+        let Some(d) = cstr(env, &dbd) else { return JObjectArray::default() };
+        let mut out: Vec<(String, Vec<u8>)> = vec![];
+        let n = unsafe { oliviadb_export_records(sys as *mut OliviaDbSystem, d.as_ptr(), Some(collect_record), &mut out as *mut _ as *mut c_void) };
+        if n < 0 {
+            return JObjectArray::default();
+        }
+        let Ok(arr) = JObjectArray::<jni::objects::JObject>::new(env, out.len() * 2, jni::objects::JObject::null()) else { return JObjectArray::default() };
+        for (i, (name, image)) in out.iter().enumerate() {
+            let (Ok(s), Ok(b)) = (JString::new(env, name), env.byte_array_from_slice(image)) else { return JObjectArray::default() };
+            if arr.set_element(env, 2 * i, &s).is_err() || arr.set_element(env, 2 * i + 1, &b).is_err() {
+                return JObjectArray::default();
+            }
+        }
+        arr
+    })
+}

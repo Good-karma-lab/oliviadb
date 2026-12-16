@@ -116,7 +116,7 @@ request on a connection the server closed (`tests/concurrency.rs`, `ConcurrencyT
     | `oliviadb_dli::System` | `Send + Sync` | one per store or DL/I server | dropped: closed |
     | `oliviadb_dli::Program` | `Send`, not `Sync`; calls take `&mut self` | one per thread or unit of work | `terminate()` commits, `abort()` or drop backs out |
 
-    The calls block. In async code (tokio) run them in `tokio::task::spawn_blocking`.
+    The blocking calls block. In async code (tokio) use `native::AsyncNative` (typed: `AsyncDb::native`, `send_async()` on every builder): it holds no thread per call. `spawn_blocking` is for the HTTP `Client` and for `oliviadb_dli`, whose calls block (the typed clients' [async code](typed-clients.md#patches-async-code-and-tracing) says which is which).
 
 === "Java"
 
@@ -160,7 +160,7 @@ request on a connection the server closed (`tests/concurrency.rs`, `ConcurrencyT
     | `oliviadb_dli.System` | yes (calls release the GIL: programs run in parallel) | one per store or DL/I server | `close()` or `with` |
     | `oliviadb_dli.Program` | no: one thread at a time | one per thread or unit of work | `terminate()` commits, `abort()` backs out |
 
-    Calls block. From asyncio run them with `asyncio.to_thread`.
+    The blocking clients block. From asyncio use `AsyncNativeClient` (typed: `AsyncDb.native`): every call is a coroutine on the event loop and holds no thread. Over HTTP, `oliviadb.aio.AsyncDb` runs each call on a thread of the default executor; `asyncio.to_thread` is for `oliviadb_dli` only ([async code](typed-clients.md#patches-async-code-and-tracing)).
 
 !!! agent "Ask your agent"
     ```text

@@ -94,6 +94,7 @@ nav:
       - Platforms and languages: platforms.md
       - Protocols: protocols.md
       - Limits: limits.md
+      - Compared with other databases: compare.md
   - Build:
       - Client libraries: sdks.md
       - Typed clients: typed-clients.md
@@ -129,6 +130,7 @@ nav:
       - Conformance mutation score: conformance-mutation.md
       - Semantic catalog from COBOL: semantic-catalog.md
       - Embedding the DL/I layer: integration.md
+      - DL/I API by language: dli-api-by-language.md
       - "Fast Path and HALDB (Enterprise)": fastpath-haldb.md
   - Operate:
       - Overview: operate.md

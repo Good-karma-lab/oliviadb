@@ -557,24 +557,88 @@ impl W<'_> {
         let mut props = vec![];
         let mut required = vec![];
         for (k, t) in &n.key {
-            props.push(format!("{}: {}", q(&id(k)), json_schema_of(t)));
+            props.push(format!("{}: {}", q(&id(k)), with_wire(&json_schema_of(t), k)));
             required.push(q(&id(k)));
         }
         for f in &n.new_fields {
-            let sch = if disc.contains(&f.name) { "{}".to_string() } else { json_schema_of(&f.ty) };
+            // A variant's discriminator is one of the members of its enum (the cases' fields are
+            // constrained below).
+            let sch = match n.new_variants.iter().find(|v| v.field == f.name) {
+                Some(v) => format!("{{ enum: [{}] }}", v.cases.iter().map(|c| q(&c.member)).collect::<Vec<_>>().join(", ")),
+                None => json_schema_of(&f.ty),
+            };
             // An optional field has no value as `null` (the TypeScript type is `T | null`).
-            let sch = if f.optional && !disc.contains(&f.name) { format!("{{ anyOf: [{sch}, {{ type: \"null\" }}] }}") } else { sch };
-            props.push(format!("{}: {sch}", q(&id(&f.name))));
+            let sch = if f.optional { format!("{{ anyOf: [{sch}, {{ type: \"null\" }}] }}") } else { sch };
+            props.push(format!("{}: {}", q(&id(&f.name)), with_wire(&sch, &f.name)));
             if f.required && !f.optional {
                 required.push(q(&id(&f.name)));
             }
         }
-        self.line(&format!("/** The JSON Schema of `New{name}`'s JSON form (decimals as strings, 64-bit integers as strings or, within 2^53, numbers, an optional field also `null`: as the wire has them). */"));
+        // The fields of a variant's cases are properties of the same object (the TypeScript
+        // interface is a union of the cases, `variant_union`). Each is listed at the top level, so
+        // that `additionalProperties: false` lets it through, and constrained by the case that has
+        // it: `oneOf` the cases, each case naming its discriminator value, its required fields and
+        // the property names it allows.
+        let mut all_of = vec![];
+        let top: Vec<String> = props.iter().map(|p| p.split(':').next().unwrap_or("").to_string()).collect();
+        let mut case_props: Vec<(String, String)> = vec![];
+        for v in &n.new_variants {
+            for c in &v.cases {
+                for f in &c.fields {
+                    let sch = with_wire(&json_schema_of(&f.ty), &f.name);
+                    match case_props.iter_mut().find(|(k, _)| *k == q(&id(&f.name))) {
+                        // The same name with another type in another case: any value here, the
+                        // case's own schema below decides.
+                        Some((_, old)) if *old != sch => *old = "{}".to_string(),
+                        Some(_) => {}
+                        None => case_props.push((q(&id(&f.name)), sch)),
+                    }
+                }
+            }
+        }
+        for v in &n.new_variants {
+            let branches: Vec<String> = v
+                .cases
+                .iter()
+                .map(|c| {
+                    let mut names: Vec<String> = top.clone();
+                    let mut ps = vec![format!("{}: {{ const: {} }}", q(&id(&v.field)), q(&c.member))];
+                    let mut req = vec![q(&id(&v.field))];
+                    for f in &c.fields {
+                        names.push(q(&id(&f.name)));
+                        ps.push(format!("{}: {}", q(&id(&f.name)), with_wire(&json_schema_of(&f.ty), &f.name)));
+                        if f.required {
+                            req.push(q(&id(&f.name)));
+                        }
+                    }
+                    format!("{{ properties: {{ {} }}, required: [{}], propertyNames: {{ enum: [{}] }} }}", ps.join(", "), req.join(", "), names.join(", "))
+                })
+                .collect();
+            if !branches.is_empty() {
+                all_of.push(format!("{{ oneOf: [{}] }}", branches.join(", ")));
+            }
+        }
+        for (k, sch) in case_props {
+            if !top.contains(&k) {
+                props.push(format!("{k}: {sch}"));
+            }
+        }
+        let all_of = if all_of.is_empty() { String::new() } else { format!(", allOf: [{}]", all_of.join(", ")) };
+        self.line(&format!("/** The JSON Schema of `New{name}`'s JSON form (decimals as strings, 64-bit integers as strings or, within 2^53, numbers, an optional field also `null`; a variant's cases as `oneOf`). Property names are those of the TypeScript interface (camel case); `x-oliviadb-field` names the wire field. */"));
         self.line(&format!(
-            "export const New{name}Schema = {{ $schema: \"https://json-schema.org/draft/2020-12/schema\", type: \"object\", properties: {{ {} }}, required: [{}], additionalProperties: false }} as const;",
+            "export const New{name}Schema = {{ $schema: \"https://json-schema.org/draft/2020-12/schema\", type: \"object\", properties: {{ {} }}, required: [{}], additionalProperties: false{all_of} }} as const;",
             props.join(", "),
             required.join(", ")
         ));
+    }
+}
+
+/// A property's schema with the wire name of the field (`x-oliviadb-field`), for a validator of
+/// the request body that names fields as the server does (snake case).
+fn with_wire(schema: &str, wire: &str) -> String {
+    match schema.strip_prefix("{ ") {
+        Some(rest) => format!("{{ \"x-oliviadb-field\": {}, {rest}", q(wire)),
+        None => format!("{{ \"x-oliviadb-field\": {} }}", q(wire)),
     }
 }
 
@@ -600,9 +664,16 @@ fn json_schema_of(t: &Type) -> String {
                 format!("{{ anyOf: [{{ type: \"integer\", minimum: {nlo}, maximum: {nhi} }}, {{ type: \"string\", pattern: \"^{sign}\\\\d+$\" }}]{limit} }}")
             }
         }
-        Type::Decimal { scale, .. } => {
-            let frac = if *scale == 0 { String::new() } else { format!("(\\\\.\\\\d{{1,{scale}}})?") };
-            format!("{{ type: \"string\", pattern: \"^[+-]?\\\\d+{frac}$\"{limit} }}")
+        Type::Decimal { precision, scale } => {
+            // At most `precision - scale` integer digits (leading zeros do not count) and at most
+            // `scale` fraction digits: what the server's codec accepts (`parse_decimal`).
+            let ints = (*precision as u32).saturating_sub(*scale as u32);
+            // The server also takes `.5` and `5.`: the integer or the fraction part may be empty.
+            let (frac, frac_only) =
+                if *scale == 0 { ("\\\\.?".to_string(), String::new()) } else { (format!("(\\\\.\\\\d{{0,{scale}}})?"), format!("|\\\\.\\\\d{{1,{scale}}}")) };
+            let int = if ints == 0 { "0+".to_string() } else { format!("0*\\\\d{{1,{ints}}}") };
+            let pattern = format!("^[+-]?({int}{frac}{frac_only})$");
+            format!("{{ type: \"string\", pattern: \"{pattern}\"{limit} }}")
         }
         Type::Date => "{ type: \"string\", format: \"date\" }".into(),
         Type::Timestamp => "{ type: \"string\", format: \"date-time\" }".into(),

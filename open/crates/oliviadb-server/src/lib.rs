@@ -241,7 +241,17 @@ impl App {
     }
 
     /// The audit entry of a committed transaction that wrote several records.
-    pub(crate) fn audit_txn(&self, entry: Value) {
+    pub(crate) fn audit_txn(&self, mut entry: Value) {
+        // Every line has a `protocol` (docs/operations.md, "The audit log"): the event lines of the
+        // native aggregate API (`txn`, `proposal.*`) are `native`, the operator's view of an
+        // agent's memory (`memory.view`) a `http` route (OliviaDB/oliviadb#290).
+        if entry.get("protocol").is_none() {
+            let protocol = match entry["event"].as_str().unwrap_or("") {
+                "memory.view" => "http",
+                _ => "native",
+            };
+            entry["protocol"] = json!(protocol);
+        }
         if let Some(a) = &self.audit {
             let mut w = a.lock_ok();
             self.audit_health.write(&mut **w, &entry);
@@ -802,7 +812,13 @@ impl Problem {
             (403, "forbidden")
         } else if m.starts_with("quota exceeded") {
             (429, "too-many-requests")
-        } else if m.contains("retryable") || m.contains("standby") || m.contains("blocked") || m.contains("unavailable") || m.contains("not primary") {
+        } else if m.contains("retryable")
+            || m.contains("standby")
+            || m.contains("blocked")
+            || m.contains("unavailable")
+            || m.contains("not primary")
+            || m.starts_with("key store:")
+        {
             (503, "unavailable")
         } else if m.contains("expected_version") || m.contains("version conflict") || m.contains("conflict") {
             (409, "conflict")
@@ -1323,8 +1339,18 @@ pub(crate) fn audit_line(app: &App, protocol: &str, caller: Option<&Caller>, met
 
 /// What an MCP request over `POST /mcp` asks, for the audit line: per JSON-RPC message its
 /// method, the tool of a `tools/call` and the arguments that name data (`path`, `paths`,
-/// `index`, `namespace`, `aggregate`), never values.
-fn mcp_audit_extra_value(parsed: Option<&Value>) -> Value {
+/// `index`, `namespace`, `aggregate`), never values. With the answer (`reply`, the JSON body
+/// the server sent) each message also says how it ended: `"isError": true` for a tool that
+/// answered with a tool error (a refusal, a replayed or foreign confirmation, a missing
+/// grant), `"error": CODE` for a JSON-RPC error, so that a refused call is not logged like a
+/// successful one (OliviaDB/oliviadb#273). A message the answer does not name (a notification)
+/// has neither.
+fn mcp_audit_extra_value(parsed: Option<&Value>, reply: Option<&Value>) -> Value {
+    let answers: Vec<&Value> = match reply {
+        Some(Value::Array(v)) => v.iter().collect(),
+        Some(v) if v.is_object() => vec![v],
+        _ => vec![],
+    };
     let one = |m: &Value| {
         let mut o = json!({"rpc": m["method"]});
         if let Some(t) = m.pointer("/params/name").and_then(|t| t.as_str()) {
@@ -1335,6 +1361,18 @@ fn mcp_audit_extra_value(parsed: Option<&Value>) -> Value {
                 if let Some(v) = a.get(k) {
                     o[k] = v.clone();
                 }
+            }
+        }
+        // The answer with the message's id (a lone message and a lone answer pair up even
+        // when the answer has the id null: a request that could not be read).
+        let id = m.get("id");
+        let ans =
+            answers.iter().find(|r| id.is_some_and(|i| r.get("id") == Some(i))).or(if answers.len() == 1 && id.is_some() { answers.first() } else { None });
+        if let Some(r) = ans {
+            if let Some(c) = r.pointer("/error/code") {
+                o["error"] = c.clone();
+            } else if r.pointer("/result/isError") == Some(&json!(true)) {
+                o["isError"] = json!(true);
             }
         }
         o
@@ -1382,6 +1420,9 @@ fn key_metrics(app: &App, t: &mut String) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let keys = app.api_keys();
     let _ = writeln!(t, "# TYPE oliviadb_api_keys gauge\noliviadb_api_keys {}", keys.len());
+    // 1 while the node's writes are frozen by a storage error (`/healthz` says `frozen`, writes
+    // answer 503): alert on it (OliviaDB/oliviadb#296).
+    let _ = writeln!(t, "# TYPE oliviadb_storage_frozen gauge\noliviadb_storage_frozen {}", u8::from(app.core.memory().frozen().is_some()));
     let _ = writeln!(t, "# TYPE oliviadb_api_key_expires_in_seconds gauge");
     for k in keys.iter() {
         if let Some(e) = k.expires_ms {
@@ -1721,7 +1762,7 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
     };
     if path == "/mcp" {
         let parsed = serde_json::from_slice::<Value>(&body).ok();
-        let mcp_extra = if app.audit.is_some() { mcp_audit_extra_value(parsed.as_ref()) } else { Value::Null };
+        let mcp_msgs = if app.audit.is_some() { parsed.clone() } else { None };
         let parsed_obj = parsed.filter(Value::is_object);
         // A tool call that reads one node, a card lookup, a short listing or one state key runs
         // on the task that received it, as the same read over HTTP does (`native::small_read`).
@@ -1753,7 +1794,26 @@ async fn handle_inner(app: &Arc<App>, req: Request<Incoming>, observation: &oliv
                 .unwrap_or_else(|e| problem(&crate::join_failed(e)))
             }
         };
-        audit_line(app, "mcp", Some(&caller), &method, &path, r.status().as_u16(), trace.as_deref(), mcp_extra);
+        // With an audit log the answer is read back (it is a complete JSON body, not a stream),
+        // so that the line says which messages the server refused.
+        let r = if app.audit.is_some() {
+            let (parts, body) = r.into_parts();
+            let bytes = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
+            let reply = serde_json::from_slice::<Value>(&bytes).ok();
+            audit_line(
+                app,
+                "mcp",
+                Some(&caller),
+                &method,
+                &path,
+                parts.status.as_u16(),
+                trace.as_deref(),
+                mcp_audit_extra_value(mcp_msgs.as_ref(), reply.as_ref()),
+            );
+            Response::from_parts(parts, full(bytes))
+        } else {
+            r
+        };
         return r;
     }
     let a = app.clone();
@@ -2230,4 +2290,22 @@ pub async fn serve_ha(ha: Arc<HaListener>, listener: tokio::net::TcpListener, tl
 pub fn join_failed(e: tokio::task::JoinError) -> Problem {
     elog!("request task failed: {e}");
     Problem::new(500, "internal", "internal error; the request was not completed")
+}
+
+#[cfg(test)]
+mod from_tool_tests {
+    use super::Problem;
+
+    /// OliviaDB/oliviadb#296: a write that fails because the key store cannot be written (a full
+    /// disk) was not applied and can be sent again: 503 retryable, as the other writes of a
+    /// write freeze, not 422.
+    #[test]
+    fn a_key_store_error_is_a_retryable_503() {
+        for m in ["key store: No space left on device (os error 28)", "unavailable, retry: key store: No space left on device"] {
+            let p = Problem::from_tool(m.to_string());
+            assert_eq!((p.status, p.retryable), (503, true), "{m}");
+        }
+        let p = Problem::from_tool("invalid: a field is too long".to_string());
+        assert_eq!((p.status, p.retryable), (422, false));
+    }
 }

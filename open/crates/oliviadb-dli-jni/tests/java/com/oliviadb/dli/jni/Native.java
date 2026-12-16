@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The native methods of com.oliviadb.dli.jni.Native that LayoutJ uses, declared as the Java
+// The native methods of com.oliviadb.dli.jni.Native that LayoutJ and RecordsJ use, declared as the Java
 // DL/I API declares them, loaded from the library the test built (system property
 // oliviadb.jni). A method the library does not export fails with UnsatisfiedLinkError.
 package com.oliviadb.dli.jni;
@@ -30,4 +30,9 @@ public final class Native {
     public static native int terminate(long prog);
 
     public static native long callLayout(long prog, int pcb, String json, int variant);
+
+    public static native long replaceRecords(
+            long sys, String dbd, String[] segments, byte[][] images, int runtime, int checkOnly);
+
+    public static native Object[] exportRecords(long sys, String dbd);
 }

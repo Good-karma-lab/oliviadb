@@ -41,7 +41,7 @@ open core and the same in both editions.
 | IMS unload readers (HD, HISAM, SHISAM, DEDB, MSDBINIT): `oliviadb-migrate load` ([operations](operations.md#ims-unloads-and-data-sets-oliviadb-migrate-load-format)) | OliviaDB's own text extract only | yes |
 | A replica kept current from IMS logs with data capture records | no | yes |
 | Agent data access: IMS databases under agent PSBs over MCP and HTTP ([agent data access](agent-data.md)), the semantic catalog from COBOL ([semantic catalog](semantic-catalog.md)) | no | yes |
-| Distributed engine: data spread over many nodes by key ranges ([multi-Raft plan](multi-raft.md)) | no | in development |
+| Distributed engine: data spread over many nodes by key ranges ([multi-Raft plan](multi-raft.md)) | no | in development: a preview that runs on one host ([performance](performance.md#the-distributed-engine-is-a-preview-with-no-performance-claim)) |
 
 What the open core refuses it refuses loudly: a DEDB or HALDB database, or an IMS unload
 format, gets an error naming the extension it needs, never a silent fallback.

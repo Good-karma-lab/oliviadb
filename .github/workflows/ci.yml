@@ -31,6 +31,9 @@ jobs:
       # tree spec.pin records; acceptance runs check.sh with an oliviadb-spec clone, which also
       # verifies that the tree is the pinned commit's.
       OLIVIADB_SPEC_OFFLINE: "1"
+      # Likewise the client repositories: tools/api_parity.py checks the engine against the C ABI
+      # here; acceptance runs it with the clients at their origin/main.
+      OLIVIADB_PARITY_OFFLINE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,14 +42,11 @@ jobs:
       - run: ./check.sh
 
   test:
-    # The workspace's tests on the other supported platforms.
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS on Intel: jobs on the hosted arm64 macOS runners were never assigned a runner
-        # on this account (see release.yml); the release cross-builds arm64.
-        os: [ubuntu-24.04-arm, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+    # The workspace's tests on the other supported platform. macOS has no job here: hosted macOS
+    # runners are often not assigned for hours on this account, so a macOS job would hold every
+    # pull request; the macos-test workflow runs the tests there on a schedule and by hand, and
+    # never gates anything (OliviaDB/oliviadb#372).
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

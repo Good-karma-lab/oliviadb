@@ -42,7 +42,7 @@ nothing here is legal advice.
 | Fast Path (DEDB, MSDB) and HALDB (PHDAM, PHIDAM, PSINDEX) | [Fast Path and HALDB](fastpath-haldb.md) |
 | IMS unload readers, IMS log capture, replicas kept from IMS logs, `oliviadb-migrate` | [Operations](operations.md) |
 | Agent data access to IMS databases under agent PSBs; the semantic catalog from COBOL | [Agent data access](agent-data.md), [Semantic catalog](semantic-catalog.md) |
-| The distributed engine (in development) | [Multi-Raft plan](multi-raft.md) |
+| The distributed engine (in development; a preview that runs on one host) | [Multi-Raft plan](multi-raft.md) |
 
 Enterprise is licensed by agreement. For a licence, an evaluation or a question about terms,
 write to **legal@olivia-db.com**. An application written against the open core runs on

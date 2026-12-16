@@ -42,8 +42,8 @@ COBOL compilers were used.
 | Linux | aarch64 | glibc | `aarch64-unknown-linux-gnu` | yes |
 | Linux | x86_64 | musl (static binaries) | `x86_64-unknown-linux-musl` | built |
 | Linux | aarch64 | musl (static binaries) | `aarch64-unknown-linux-musl` | built |
-| macOS | arm64 (Apple silicon) | – | `aarch64-apple-darwin` | built (cross-compiled; tested on developers' machines) |
-| macOS | x86_64 | – | `x86_64-apple-darwin` | yes |
+| macOS | arm64 (Apple silicon) | – | `aarch64-apple-darwin` | built (cross-compiled on Linux; tested on developers' machines) |
+| macOS | x86_64 | – | `x86_64-apple-darwin` | built (cross-compiled on Linux; tested on developers' machines) |
 | Windows | x86_64 | – | none: no Windows release archive is built; build from source | compiled and linted (cross, every change); test runs being brought up |
 
 * **macOS signing**: from 0.5.0 the macOS binaries and libraries in the release archives carry a
@@ -54,6 +54,12 @@ COBOL compilers were used.
   The release workflow fails when the signing secrets are missing in this repository, so an
   archive of a release is never unsigned by accident; a build in a private repository or a fork
   may stay unsigned, and then says so (`UNSIGNED.txt` in the archive).
+* **macOS builds on Linux**: both macOS archives are built on `ubuntu-24.04` runners with
+  `cargo-zigbuild` (zig as the linker, using the libSystem stubs zig ships), and signed and
+  notarised there with `rcodesign` (apple-codesign); no macOS runner is needed for a release
+  (`tools/macos/`; [OliviaDB/oliviadb#372](https://github.com/OliviaDB/oliviadb/issues/372)).
+  The macOS tests run in the optional `macos-test` workflow (weekly and by hand), which gates
+  nothing.
 * **Container image** `ghcr.io/oliviadb/oliviadb` (also `docker.io/oliviadb/oliviadb`):
   `linux/amd64` and `linux/arm64`, Debian trixie slim, non-root ([the container image](docker.md)).
 * **Windows**: the workspace compiles (CI cross-compiles every crate and test for
@@ -95,7 +101,7 @@ API. Typed models and queries are generated for all four languages
 
 | | |
 |---|---|
-| Library | `liboliviadb_dli` (shared and static) with `oliviadb_dli.h`, C ABI version 19, in the Linux glibc and macOS release archives ([embedding the DL/I layer](integration.md)) |
+| Library | `liboliviadb_dli` (shared and static) with `oliviadb_dli.h`, C ABI version 20, in the Linux glibc and macOS release archives ([embedding the DL/I layer](integration.md)) |
 | Entry points | `CBLTDLI`, `AIBTDLI`, `CEETDLI`, `ASMTDLI`, `PLITDLI`, and `oliviadb_call`; variadic, with fixed-argument twins for callers on Apple arm64 |
 | COBOL | GnuCOBOL: 3.1.2 (Ubuntu 24.04, in CI) and 3.2 (macOS arm64); the quick start's program is built with `cobc -x` and run in CI ([DL/I quick start](dli-quickstart.md)) |
 | C | any C99 compiler (the C examples are built with the system `cc`) |

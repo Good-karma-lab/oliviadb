@@ -122,6 +122,15 @@ against it unchanged.
 
     [:octicons-arrow-right-24: Specifications](spec/native-protocol.md)
 
+-   :material-scale-balance:{ .lg } **Compared with other databases**
+
+    ---
+
+    Relational, document, graph, key-value, vector and hierarchical databases, and PostgreSQL
+    with ltree: how each models a customer, and where another kind is the better choice.
+
+    [:octicons-arrow-right-24: Compared with other databases](compare.md)
+
 -   :material-chart-bar:{ .lg } **Evidence**
 
     ---

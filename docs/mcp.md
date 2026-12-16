@@ -31,13 +31,21 @@ person. Nothing to write in the agent: the tools describe themselves.
 offered.</figcaption>
 </figure>
 
-Two servers offer the same tools:
+Two servers speak MCP, and they do **not** offer the same tools:
 
 * **`oliviadb-mcp`** runs beside one agent and talks over standard input and output. It opens a
-  memory directory itself and serves one tenant and one principal, fixed when it starts.
+  memory directory itself and serves one tenant and one principal, fixed when it starts. It is
+  a separate embedded memory store, not a client of a server. Its profiles (`--profiles`, default
+  `read`; an unknown name is refused) select **13** tools with `read`, **28** with `read,memory`
+  and **32** with `read,memory,admin`: the `memory_*` tools, `swarm_*` and `state_*`. It has no
+  `aggregate_*`, `dli_read`, `data_*`, `proposal_*`, `memory_query` or `admin_*` tools.
 * **`oliviadb-server`** serves MCP at `POST /mcp` (the Streamable HTTP transport) to many
   callers, each identified by its API key or OAuth token, beside the REST routes that do the
-  same.
+  same. The profiles of the caller's key select up to **48** tools: those of the stdio server
+  (with `memory_query`, `data_recall` and `data_watch`) plus the data tools `aggregate_*`,
+  `dli_read` (`read`; `aggregate_txn` needs `memory`), the `proposal_*` tools (`read` lists and
+  gets, `memory` submits, withdraws, approves and rejects, each as the caller's grants allow) and
+  the `admin_*` tools (`admin`).
 
 Tools are grouped by profile: `read` (recall, expand, path, agent state reads, and on
 `oliviadb-server` the data reads `aggregate_read`, `aggregate_lookup`, `aggregate_search`,
@@ -337,9 +345,11 @@ JSON answer.
 | profile | tool | route | arguments |
 |---|---|---|---|
 | read | `aggregate_read` | `GET /v1/aggregates/{path}` | `path`, `as_of`, `limit`, `after`, `prefix`, `to`, `tree`, `each` |
+| read | `aggregate_batch_get` | `POST /v1/aggregates:batchGet` | `paths` (1 to 100; at most 10 with `tree`), `tree`, `each`, `as_of` |
 | read | `aggregate_lookup` | `GET /v1/lookup/{index}` | `index`, `key`, `limit` |
 | read | `aggregate_search` | `POST /v1/search/{aggregate}` | `aggregate`, `query`, `budget`, `limit` |
-| memory | `aggregate_txn` | `POST /v1/txn` | `ops` (insert, update, put, delete, unchanged) |
+| read | `aggregate_vector_search` | `POST /v1/vector-search/{index}` | `index`, `query` or `vector`, `filter`, `limit` (offered when the schema has a vector index) |
+| memory | `aggregate_txn` | `POST /v1/txn` | `ops` (insert, update, put, delete, unchanged, check: a precondition on field values, [network API](network-api.md)) |
 | read | `dli_read` | `GET /v1/dli/{path}` | `path`, `tree`, `limit`, `after` |
 
 * **What a session can read.** The aggregates of the server's `schema` (data described by an

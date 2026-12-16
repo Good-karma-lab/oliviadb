@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# The workspace's tests on a hosted macOS runner (Intel: the hosted arm64 macOS runners were
+# never assigned on this account). Optional and never a gate (OliviaDB/oliviadb#372): hosted
+# macOS runners are often not assigned for hours, so it runs weekly and by hand only, not on
+# pull requests, and it is not a required check. The release builds macOS on Linux.
+name: macos-test
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --workspace --locked
+      - run: cargo test --release --workspace --locked

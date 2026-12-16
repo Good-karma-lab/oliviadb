@@ -8,7 +8,10 @@
  * (committed=0, status II for the member); two GUs through two PCBs in one request return both
  * segments; a GN through each keeps its own position and the GB of one does not stop the other;
  * a PCB twice, a get hold and a single member are refused with a negative result.
- * usage: group_smoke <part number prefix, 2 chars> */
+ * usage: group_smoke <part number prefix, 2 chars>
+ * The prefix must sort after every part key the other smoke programs leave in the same store
+ * (SL, SV, LP, LL): a GN after the prefix's last part is GB only when no later key exists, and
+ * a later key is a part returned with a blank status, not a defect of the grouped read. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

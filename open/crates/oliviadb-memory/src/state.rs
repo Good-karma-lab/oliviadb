@@ -24,7 +24,7 @@
 //!   keys of the tree hold the tenant, the scope and the namespace path, never values.
 //!   Search structures are derived in memory at open, never stored.
 
-use crate::crypto::{KeyStore, b64url, open_raw, seal_raw, unb64url};
+use crate::crypto::{CryptoError, KeyStore, b64url, open_raw, seal_raw, unb64url};
 use crate::policy::{Policy, mask_value};
 use crate::text::{Bm25, Embedder, TextMasker, VecIndex, apply_mask, cosine, unit};
 use oliviadb_core::clock::Clock;
@@ -736,7 +736,12 @@ impl StateStore {
     }
 
     fn tenant_key(&self, tenant: &str) -> Result<[u8; 32]> {
-        self.keys.kek(&format!("state:{tenant}"), true).map_err(|e| StateError::Invalid(format!("key store: {e}")))
+        // A key file that cannot be written (a full disk) leaves the write undone: the caller may
+        // send it again (503 retryable), as for the other writes of a write freeze.
+        self.keys.kek(&format!("state:{tenant}"), true).map_err(|e| match e {
+            CryptoError::Io(_) => StateError::Unavailable(format!("{e}; the write was not applied")),
+            _ => StateError::Invalid(format!("key store: {e}")),
+        })
     }
 
     /// Reject caller identifiers that could overlap another scope's storage prefix.

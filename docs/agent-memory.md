@@ -733,7 +733,8 @@ action but the six reads is 404.
   them (it narrows the view). A principal that comes with a token has no key here and the server holds
   no token of it: its teams are the `teams` you send, each of which must be a team the configuration
   lists in `jwt.memory_view_teams` (none listed: none can be stated, 422), and the audit line says they
-  were stated by the request (`"teams_from": "request"`) rather than taken from keys.
+  were stated by the request (`"teams_from": "request"`) rather than taken from keys. A `teams` sent for a
+  principal that has keys is logged as `"request"` too (the narrowed list); `"keys"` means none was sent.
 * **Audit.** Every access, refused ones too, writes one line to the audit log: `event`
   `memory.view`, who (`tenant`, `principal`, `key`), whom (`observed`), the tool, the `teams` and where
   they came from, the `status` and, for an answer, the number of `rows`. A server without an

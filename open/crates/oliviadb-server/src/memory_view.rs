@@ -33,10 +33,12 @@ fn tool_of(action: &str) -> Option<&'static str> {
     })
 }
 
-/// The rows an answer holds: the lengths of its top-level lists (and of the lists of its objects'
-/// `rows`), the unit of what the operator got to see.
+/// The rows an answer holds: the length of its `rows` (the answer of a query also has `columns`,
+/// which are not rows), else the lengths of its top-level lists, the unit of what the operator
+/// got to see.
 fn rows_of(v: &Value) -> usize {
     match v {
+        Value::Object(o) if o.get("rows").is_some_and(Value::is_array) => o["rows"].as_array().map_or(0, Vec::len),
         Value::Object(o) => o.values().map(|x| if let Value::Array(a) = x { a.len() } else { 0 }).sum(),
         Value::Array(a) => a.len(),
         _ => 0,
@@ -125,8 +127,10 @@ fn run(app: &App, caller: &Caller, tool: Option<&'static str>, observed: &str, b
         {
             return Err(Problem::new(422, "invalid-request", format!("teams: {x} is not a team of the keys of {observed}")));
         }
-        // A stated list narrows the teams of the keys (what the operator wants to see).
-        (stated.unwrap_or(t), "keys", keys[0].attrs.clone())
+        // A stated list narrows the teams of the keys (what the operator wants to see): the
+        // teams are then the request's, however short, and the line says so.
+        let from = if stated.is_some() { "request" } else { "keys" };
+        (stated.unwrap_or(t), from, keys[0].attrs.clone())
     };
     line["teams"] = json!(teams);
     line["teams_from"] = json!(from);

@@ -11,7 +11,11 @@
  * Argument count of CBLTDLI, CEETDLI, ASMTDLI and AIBTDLI: (1) an optional leading
  * parmcount (address of a fullword, 1..18) as IMS allows; otherwise (2) the count set
  * with oliviadb_set_argc just before the call (consumed by that call); otherwise (3) the
- * arguments end at the first NULL pointer, which the host must then pass. PLITDLI
+ * number of arguments of the GnuCOBOL CALL that is running, which the library asks libcob
+ * (cob_get_num_params, found at run time, no link dependency) when the process has it;
+ * otherwise (4) the arguments end at the first NULL pointer, which the host must then pass.
+ * A C host in a process that has libcob loaded must use (1) or (2): libcob's count is the one
+ * of the last COBOL CALL. PLITDLI
  * always takes the parmcount first and the address of a PCB pointer.
  *
  * Return value of the entry points: 0 when the status code is blank, otherwise the two
@@ -106,7 +110,7 @@ int oliviadb_register_randomizer(oliviadb_system *sys, const char *name, oliviad
 
 /* ---- ABI version 2 (version 1 functions above keep working) ---------------------- */
 
-/* 13 for this library (docs/integration.md lists what each version added; version 13: fixed-arity callers). */
+/* 20 for this library (docs/integration.md lists what each version added; version 13: fixed-arity callers). */
 int oliviadb_abi_version(void);
 
 /* Length of PCB i's mask (I/O PCB: 48; DB PCB: 36 + KEYLEN). */
@@ -162,6 +166,25 @@ int oliviadb_map_database(oliviadb_system *sys, const char *dbd, const char *pat
  * segment count, or -1. */
 int64_t oliviadb_export(oliviadb_system *sys, const char *dbd, const char *path);
 int64_t oliviadb_import(oliviadb_system *sys, const char *dbd, const char *path, int runtime);
+
+/* ---- ABI version 20 ------------------------------------------------------------- */
+
+/* Replace the whole content of database dbd with count segments given in hierarchic sequence
+ * (segments[i]: the segment's name; images[i], lens[i]: its image; the keys are those of the
+ * images' sequence fields), as one unit of work: the input is validated first with the database
+ * untouched, then the old segments and the index entries they own are removed and the new ones
+ * written in one atomic commit (an error leaves the old content). check_only non-zero: validate
+ * only, write nothing. Returns the segment count, or -1 (oliviadb_last_error). Other programs
+ * scheduled on the store may go on; their next call sees the new content. Not in client mode. */
+int64_t oliviadb_replace_records(oliviadb_system *sys, const char *dbd, size_t count, const char *const *segments,
+                            const unsigned char *const *images, const size_t *lens, int runtime, int check_only);
+
+/* One committed segment of oliviadb_export_records (valid until fn returns); a non-zero
+ * return stops the walk and fails the call. */
+typedef int (*oliviadb_record_fn)(void *ctx, const char *segment, const unsigned char *image, size_t len);
+/* Hand every committed segment of database dbd, in hierarchic sequence, to fn; the segment
+ * count, or -1. Not in client mode. */
+int64_t oliviadb_export_records(oliviadb_system *sys, const char *dbd, oliviadb_record_fn fn, void *ctx);
 
 /* Data sets of GSAM and HSAM/SHSAM databases. A DD name refers to the data set of the
  * same name unless set: oliviadb_set_dd(sys, dd, NULL) makes it a dummy. Settings apply to
@@ -338,7 +361,7 @@ int oliviadb_declare_compression_only(oliviadb_system *sys, const char *name);
  * points, schedule, terminate, abort, sync and backout work as in process. The credential is
  * OLIVIADB_DLI_KEY or OLIVIADB_DLI_KEY_FILE; OLIVIADB_DLI_CA_FILE and OLIVIADB_DLI_SERVER_NAME
  * for TLS; OLIVIADB_DLI_STORE the store when the server serves several; OLIVIADB_DLI_READ_AHEAD
- * the most GN/GNP calls the server runs ahead (default 64, 0 off). oliviadb_define and
+ * the most GN/GNP calls the server runs ahead (default 1024, 0 off). oliviadb_define and
  * oliviadb_load_library check the sources against the server's library (the same source
  * hash; -1 naming the member otherwise). Functions that act on the local engine (randomizers,
  * exits, resolvers, data sets, mapping, layout registration other than oliviadb_call_layout,

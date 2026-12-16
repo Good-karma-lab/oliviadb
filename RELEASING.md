@@ -7,7 +7,16 @@ A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs `.github/workflows/r
    `oliviadb-lsp`, `oliviadb-mcp` (the stdio MCP server, built without the built-in models) and `liboliviadb_dli` with `oliviadb_dli.h`, one archive per platform:
    Linux x86_64 and aarch64 (glibc), Linux x86_64 and aarch64 static (musl; without
    `liboliviadb_dli`, which glibc hosts cannot load from a musl build), macOS aarch64 and
-   x86_64.
+   x86_64. Both macOS archives are built on Linux runners (`cargo-zigbuild`, zig as the linker;
+   no macOS runner is used), checked with `tools/macos/check-macho.sh` (architecture, `@rpath`
+   install names, system-only dependencies), then signed with a Developer ID certificate (hardened
+   runtime) and notarised with `rcodesign` by `tools/macos/sign-notarize.sh`, and the signatures
+   verified. No Apple SDK is used: `tools/macos/framework-stubs.sh` writes link stubs (names only) of the
+   Security and CoreFoundation frameworks and libiconv from the symbols the `security-framework-sys` and
+   `core-foundation-sys` crates declare, and `tools/macos/shim/` declares the one CommonCrypto function
+   mimalloc calls. The tools are pinned by version and SHA-256 in `tools/macos/cross-tools.sh`; the
+   secrets are `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_API_KEY_P8` and the variables
+   `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`. A public release without them fails.
 2. **GitHub Release** (`publish`): the archives, their SHA-256 checksums and an SPDX SBOM (`tools/release-sbom.py`: the dependency graph
    of each archive's binaries from `cargo tree`, the `Cargo.lock` checksums and the SHA-256 of each binary,
    not a scan of the source tree),

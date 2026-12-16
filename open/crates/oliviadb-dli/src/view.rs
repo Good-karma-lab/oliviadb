@@ -173,6 +173,9 @@ pub trait Cursor {
     /// Read only the data set groups in `mask` (bit g: group g) of a grouped database, from
     /// the next seek on; other cursors ignore it.
     fn restrict_groups(&mut self, _mask: Option<u64>) {}
+    /// The iteration ends before `upper` (exclusive), from the next seek on; only the physical
+    /// cursor honours it, the others ignore it.
+    fn set_upper_bound(&mut self, _upper: Option<Vec<u8>>) {}
 }
 
 /// A cursor that shows only keys in `[lo, hi)` (a PCB restricted to one HALDB
@@ -227,6 +230,9 @@ impl Cursor for PhysCursor<'_> {
     }
     fn restrict_groups(&mut self, mask: Option<u64>) {
         self.0.restrict_groups(mask);
+    }
+    fn set_upper_bound(&mut self, upper: Option<Vec<u8>>) {
+        self.0.set_upper_bound(upper);
     }
 }
 

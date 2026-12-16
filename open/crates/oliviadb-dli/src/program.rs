@@ -2209,9 +2209,33 @@ impl Program {
         let space = self.pcbs[i].space.as_deref().unwrap();
         let mut twins = parent.to_vec();
         twins.extend_from_slice(&space.schema().types[levels[scan_level].vt].code.to_be_bytes());
-        let mut it = self.pcb_cursor(i, space, Rd::new(&self.txns, sys, self.dx(i)));
-        it.seek(&twins)?;
+        let dx = self.dx(i);
         let (mut comps, mut last) = (vec![], None);
+        // The last twin is found backwards from the end of the twins' range, when the keys are
+        // stored as they are logically (no group route): the entries deleted among the first
+        // twins, or after a deleted twin key a call asked for, are not stepped over (a GU of a
+        // deleted twin key).
+        let routed = twins.len() >= NS_LEN && sys.db_at(dx).group_route(u16::from_be_bytes([twins[0], twins[1]])).is_some();
+        if !routed && let Some(end) = prefix_successor(&twins) {
+            if let Some(lk) = self.txns[dx].last_key_in(sys.db_at(dx), &twins, &end)?
+                && space.split(&lk, &mut comps)
+                && comps.len() > scan_level
+            {
+                let key = lk[..comps[scan_level].end].to_vec();
+                let next = prefix_successor(&key);
+                last = Some((key, next));
+            }
+            return Ok(Some(match last {
+                Some((_, Some(next))) if scan_level < k - 1 => next,
+                Some((key, _)) => key_successor(&key),
+                None => key_successor(parent),
+            }));
+        }
+        let mut it = self.pcb_cursor(i, space, Rd::new(&self.txns, sys, dx));
+        // Only the twins' own keys are read: past them, deleted entries of other parents are
+        // not stepped over to find a live key the loop below would reject (#365).
+        it.set_upper_bound(prefix_successor(&twins));
+        it.seek(&twins)?;
         while it.valid() && it.key().starts_with(&twins) {
             if !space.split(it.key(), &mut comps) || comps.len() <= scan_level {
                 break;
@@ -2234,9 +2258,16 @@ impl Program {
     /// on a unique key (physical databases only): one point lookup, because no segment
     /// exists without its parent.
     fn exact_key(&self, i: usize, levels: &[Level]) -> Option<Vec<u8>> {
+        self.exact_prefix(i, levels, levels.len())
+    }
+
+    /// The key of the first `n` levels when each is qualified by its full unique key
+    /// (`=`): where a search that starts at the beginning of the database can begin
+    /// instead, because no root before that key can qualify.
+    fn exact_prefix(&self, i: usize, levels: &[Level], n: usize) -> Option<Vec<u8>> {
         let Space::Phys(store) = self.pcbs[i].space.as_deref()? else { return None };
         let mut key = store.prefix().to_vec();
-        for lv in levels {
+        for lv in &levels[..n] {
             if lv.first || lv.last {
                 return None;
             }
@@ -2319,17 +2350,27 @@ impl Program {
     /// (their prefixes are given) and `scope` bounds the search. `from` is the PCB's
     /// position (its satisfied ancestors count for GE feedback).
     #[allow(clippy::too_many_arguments)]
-    fn search(&self, i: usize, sys: &System, levels: &[Level], fixed: &[Vec<u8>], start: &[u8], scope: &[u8], from: Option<&[u8]>) -> Result<Outcome> {
+    fn search(
+        &self,
+        i: usize,
+        sys: &System,
+        levels: &[Level],
+        fixed: &[Vec<u8>],
+        start: &[u8],
+        scope: &[u8],
+        from: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Outcome> {
         // A walk over one segment type of a grouped database reads that type's group only; a
         // search that finds nothing is repeated over every group, so that the outcome (the
         // status, the position after a failure) is the one the clustered layout gives.
         if let Some(mask) = self.walk_mask(i, levels, fixed, scope) {
-            let r = self.search_inner(i, sys, levels, fixed, start, scope, from, Some(mask))?;
+            let r = self.search_inner(i, sys, levels, fixed, start, scope, from, Some(mask), upper)?;
             if matches!(r, Outcome::Found(..)) {
                 return Ok(r);
             }
         }
-        self.search_inner(i, sys, levels, fixed, start, scope, from, None)
+        self.search_inner(i, sys, levels, fixed, start, scope, from, None, upper)
     }
 
     /// The data set group a search for the last level's type can be limited to: the
@@ -2361,6 +2402,7 @@ impl Program {
         scope: &[u8],
         from: Option<&[u8]>,
         masked: Option<u64>,
+        upper: Option<&[u8]>,
     ) -> Result<Outcome> {
         let dx = self.dx(i);
         let space = self.pcbs[i].space.clone().unwrap();
@@ -2391,7 +2433,25 @@ impl Program {
         }
         let mut it = self.pcb_cursor(i, &space, Rd::new(&self.txns, sys, dx));
         it.restrict_groups(masked);
+        // A search bounded to the subtree of one unique root key ends at the bound; where the
+        // unbounded search would go on to the next root, the position is that bound.
+        // Below the root level the search cannot leave the scope (one parent's subtree), so the
+        // iterator ends there too: the live key after the subtree is not looked for past the
+        // deleted entries that may follow it (#368; a GNP after a reload of deleted roots).
+        let upper: Option<Vec<u8>> = upper.map(<[u8]>::to_vec).or_else(|| if scope.len() > NS_LEN { prefix_successor(scope) } else { None });
+        it.set_upper_bound(upper.clone());
         it.seek(start)?;
+        // A search bounded to one root whose levels down to some depth are each qualified by
+        // one unique key (`=`) has a single candidate parent for the next level: it goes
+        // straight to that level's key and ends after it, instead of stepping with `next` over
+        // the deleted twins that precede or follow the key (a GU of a deleted twin key).
+        let exact_chain = match space.as_ref() {
+            Space::Phys(st) if upper.is_some() && fixed.is_empty() && scope.len() <= NS_LEN => levels
+                .iter()
+                .take_while(|lv| !lv.first && !lv.last && lv.rptr.is_none() && lv.lo.is_some() && lv.lo == lv.hi && st.dbd.segments[lv.vt].unique_key())
+                .count(),
+            _ => 0,
+        };
         let mut stop: Option<Vec<u8>> = None;
         let mut examined: Option<Vec<u8>> = None;
         // Command code L: parents whose last qualifying twin was already found.
@@ -2400,6 +2460,7 @@ impl Program {
         let (mut key, mut value): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         loop {
             if !it.valid() {
+                let stop = stop.or_else(|| upper.clone());
                 return Ok(Outcome::NotFound { deepest, eod: scope.len() <= NS_LEN, stop, examined });
             }
             if !it.key().starts_with(scope) {
@@ -2547,9 +2608,30 @@ impl Program {
                     deepest = Some(pre.to_vec());
                 }
             }
+            // The parent just verified is the only one whose twins can qualify at the next level,
+            // which is named by one key: go to it and end after it.
+            let mut bounded = false;
+            if jump.is_none()
+                && n < k
+                && n <= exact_chain
+                && levels[n].lo.is_some()
+                && levels[n].lo == levels[n].hi
+                && !levels[n].first
+                && !levels[n].last
+                && levels[n].rptr.is_none()
+                && let Some(lo) = levels[n].lo.as_ref().map(|(b, _)| b)
+            {
+                let mut to = key[..comps[n - 1].end].to_vec();
+                to.extend_from_slice(&space.schema().types[levels[n].vt].code.to_be_bytes());
+                to.extend_from_slice(lo);
+                it.set_upper_bound(prefix_successor(&to));
+                jump = Some(Some(to));
+                bounded = true;
+            }
             match jump {
                 Some(to) => {
                     if !seek_or_end(it.as_mut(), to)? {
+                        let stop = if bounded { stop.or_else(|| upper.clone()) } else { stop };
                         return Ok(Outcome::NotFound { deepest, eod: scope.len() <= NS_LEN, stop, examined });
                     }
                 }
@@ -3103,9 +3185,26 @@ impl Program {
         if let Some(probe) = &probe {
             probe.access("key_range");
         }
-        let seek = self.first_root.as_ref().filter(|h| h.pcb == i && Some(h.epoch) == root_epoch).map(|h| h.key.as_slice()).or(start.as_deref());
+        // A search from the start of the database (or resumed in it) whose root SSA names one
+        // unique key can only qualify inside that root's subtree: it begins at the key and
+        // ends after the subtree. The entries outside it (deleted ones among them, kept
+        // until compaction) are not stepped over for each call (#365).
+        let root_key = if fixed.is_empty()
+            && scope.len() <= NS_LEN
+            && !levels.is_empty()
+            && matches!(base, Func::Gu | Func::Gn)
+            && matches!(space.as_ref(), Space::Phys(_))
+            && self.pcbs[i].restrict.is_none()
+        {
+            self.exact_prefix(i, &levels, 1)
+        } else {
+            None
+        };
+        let root_upper = root_key.as_ref().and_then(|k| prefix_successor(k)).filter(|u| start.as_ref().is_some_and(|s| s < u));
+        let root_start: Option<&[u8]> = root_upper.as_ref().and(root_key.as_deref()).filter(|k| start.as_deref().is_some_and(|s| s < *k));
+        let seek = self.first_root.as_ref().filter(|h| h.pcb == i && Some(h.epoch) == root_epoch).map(|h| h.key.as_slice()).or(root_start).or(start.as_deref());
         let mut outcome = match seek {
-            Some(s) => self.search(i, sys, &levels, &fixed, s, &scope, from.as_deref())?,
+            Some(s) => self.search(i, sys, &levels, &fixed, s, &scope, from.as_deref(), root_upper.as_deref())?,
             None => Outcome::NotFound { deepest: None, eod: true, stop: None, examined: None },
         };
         if matches!(outcome, Outcome::NotFound { .. })
@@ -3116,7 +3215,7 @@ impl Program {
         {
             let leak_fixed = &fixed[..fixed.len().saturating_sub(1)];
             let leak_scope = leak_fixed.last().cloned().unwrap_or_else(|| ns.clone());
-            let leaked = self.search(i, sys, &levels, leak_fixed, s, &leak_scope, from.as_deref())?;
+            let leaked = self.search(i, sys, &levels, leak_fixed, s, &leak_scope, from.as_deref(), None)?;
             if matches!(leaked, Outcome::Found(..)) {
                 outcome = leaked;
             }
@@ -3617,7 +3716,7 @@ impl Program {
                 } else if fixed.len() >= parent_levels {
                     fixed[parent_levels - 1].clone()
                 } else {
-                    match self.search(i, sys, &levels, &fixed, &start, &scope, None)? {
+                    match self.search(i, sys, &levels, &fixed, &start, &scope, None, None)? {
                         Outcome::Found(key, _) => key,
                         Outcome::NotFound { deepest, stop, .. } => {
                             // A missing parent positions like a failed retrieval of that

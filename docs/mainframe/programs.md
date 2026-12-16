@@ -21,7 +21,7 @@ rehearsal data, and its job script returns the condition codes its JCL step expe
 
 | Program | Entry point | What to know |
 |---|---|---|
-| COBOL | `CALL 'CBLTDLI'` (or `CEETDLI`, `AIBTDLI`) | Pass the argument count first (the parmcount IMS takes as optional): a C library cannot see how many arguments a COBOL `CALL` passed. GnuCOBOL 3.1 and later is tested on Linux and macOS |
+| COBOL | `CALL 'CBLTDLI'` (or `CEETDLI`, `AIBTDLI`) | GnuCOBOL 3.x programs move unchanged: the library takes the number of arguments of each `CALL` from the COBOL run time (`cob_get_num_params`, looked up when the call is made, no link dependency on libcob), as IMS ends the list at the last address. Other COBOL runtimes (Micro Focus and Visual COBOL, ACUCOBOL-GT, and any that offers no such count) and C, Rust, Java or Python hosts need the count: a leading parmcount (the argument count as a fullword, which IMS takes as optional) in each `CALL`, or `oliviadb_set_argc` from a C host. GnuCOBOL 3.1 and later is tested on Linux and macOS |
 | PL/I | `CALL PLITDLI` | always the parmcount first and the address of the PCB pointer, as on IMS. A PL/I compiler that can call a C library links it the same way |
 | Assembler | `ASMTDLI` | needs a runtime that executes the assembler code and calls the library; the library does not run mainframe object code |
 | C, Rust, Java, Python | `CBLTDLI` in C; the `oliviadb-dli` bindings | [the same calls from C, Rust, Java and Python](../dli-quickstart.md#the-same-calls-from-c-rust-java-and-python) |
@@ -49,8 +49,6 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
       *    segment the PCB names, its level and the I/O area.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01  THREE      PIC S9(9) COMP VALUE 3.
-       01  FOUR       PIC S9(9) COMP VALUE 4.
        01  FUNC       PIC X(4).
        01  PART-Q.
            05 FILLER  PIC X(19) VALUE 'PART    (PARTNO  = '.
@@ -74,19 +72,19 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
            MOVE 'GN  ' TO FUNC
            PERFORM UNTIL STATUS-CD = 'GB'
                MOVE SPACES TO IO-AREA
-               CALL 'CBLTDLI' USING THREE FUNC DBPCB IO-AREA
+               CALL 'CBLTDLI' USING FUNC DBPCB IO-AREA
                PERFORM LOG-CALL
            END-PERFORM
       *    One part by key, then its dependents until GE.
            MOVE 'GU  ' TO FUNC
            MOVE 'P00001' TO Q-KEY
            MOVE SPACES TO IO-AREA
-           CALL 'CBLTDLI' USING FOUR FUNC DBPCB IO-AREA PART-Q
+           CALL 'CBLTDLI' USING FUNC DBPCB IO-AREA PART-Q
            PERFORM LOG-CALL
            MOVE 'GNP ' TO FUNC
            PERFORM UNTIL STATUS-CD NOT = SPACES
                MOVE SPACES TO IO-AREA
-               CALL 'CBLTDLI' USING THREE FUNC DBPCB IO-AREA
+               CALL 'CBLTDLI' USING FUNC DBPCB IO-AREA
                PERFORM LOG-CALL
            END-PERFORM
            GOBACK.
@@ -99,7 +97,6 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
                    IO-AREA.
 ```
 
-* `THREE`, `FOUR`: the argument count, a fullword, first in every `CALL`.
 * `DBPCB`: the database PCB mask as IMS lays it out: DBD name, level, status, processing options,
   a reserved fullword, the segment name, the key feedback length, the number of sensitive
   segments and the key feedback area (`KEYLEN=10`).
@@ -108,10 +105,8 @@ segment name and level the PCB reports, and the I/O area. Stage 6 compares these
 
 !!! agent "Ask your agent"
     ```text
-    Using the oliviadb-migrate skill, prepare our COBOL programs in src/ for GnuCOBOL: give
-    every CALL 'CBLTDLI' its argument count first (as the runbook's Run the programs page
-    shows), list every compiler dependency GnuCOBOL reports, and add a call log (function,
-    status, segment name, level, I/O area) behind a switch so the same program prints it on
+    Using the oliviadb-migrate skill, prepare our COBOL programs in src/ for GnuCOBOL: list every compiler dependency GnuCOBOL reports, and add a call log
+    (function, status, segment name, level, I/O area) behind a switch so the same program prints it on
     IMS and on OliviaDB. Change nothing else in the programs' logic.
     ```
 

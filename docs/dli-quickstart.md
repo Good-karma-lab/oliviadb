@@ -124,9 +124,11 @@ record the program changed, as on IMS.
 ## 2. The program
 
 The program inserts two parts and a stock record, reads them back with GU and GN, replaces
-one part and deletes the other. It is ordinary IMS COBOL with one difference: each call
-passes the argument count first (the optional parmcount of IMS), because a C library cannot
-see how many arguments a COBOL `CALL` passed. An unqualified GN that goes up to a higher
+one part and deletes the other. It is ordinary IMS COBOL, unchanged: no call passes an
+argument count. The library asks GnuCOBOL how many arguments each `CALL` passed
+(`cob_get_num_params`), as IMS finds the end of the parameter list. (A runtime that cannot
+tell needs the count first in every call, the optional parmcount of IMS; see
+[the languages and their entry points](mainframe/programs.md#the-languages-and-their-entry-points).) An unqualified GN that goes up to a higher
 level returns GA ("IMS crossed a hierarchic boundary into a higher level"), the end of the
 database GB (IMS 15.5 Messages and Codes, Volume 4, Chapter 9 "DL/I status codes", GA
 p.157).
@@ -137,11 +139,6 @@ p.157).
        PROGRAM-ID. PARTPGM.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-      *    The argument count first (parmcount, optional in IMS): a C
-      *    library cannot tell how many arguments a COBOL CALL passed.
-       01  THREE      PIC S9(9) COMP VALUE 3.
-       01  FOUR       PIC S9(9) COMP VALUE 4.
-       01  FIVE       PIC S9(9) COMP VALUE 5.
        01  GU-FUNC    PIC X(4) VALUE 'GU  '.
        01  GN-FUNC    PIC X(4) VALUE 'GN  '.
        01  GHU-FUNC   PIC X(4) VALUE 'GHU '.
@@ -169,35 +166,35 @@ p.157).
        PROCEDURE DIVISION USING DBPCB.
       *    Insert two parts, each with a stock record.
            MOVE 'P00001BOLT          ' TO PART-IO
-           CALL 'CBLTDLI' USING FOUR ISRT-FUNC DBPCB PART-IO PART-SSA
+           CALL 'CBLTDLI' USING ISRT-FUNC DBPCB PART-IO PART-SSA
            MOVE 'A1  000010' TO STOCK-IO
            MOVE 'P00001' TO Q-KEY
-           CALL 'CBLTDLI' USING FIVE ISRT-FUNC DBPCB STOCK-IO
+           CALL 'CBLTDLI' USING ISRT-FUNC DBPCB STOCK-IO
                                 PART-Q STOCK-SSA
            MOVE 'P00002NUT           ' TO PART-IO
-           CALL 'CBLTDLI' USING FOUR ISRT-FUNC DBPCB PART-IO PART-SSA
+           CALL 'CBLTDLI' USING ISRT-FUNC DBPCB PART-IO PART-SSA
            DISPLAY 'ISRT ' STATUS-CD
       *    Read one part back by key, then the database in sequence.
            MOVE 'P00001' TO Q-KEY
-           CALL 'CBLTDLI' USING FOUR GU-FUNC DBPCB PART-IO PART-Q
+           CALL 'CBLTDLI' USING GU-FUNC DBPCB PART-IO PART-Q
            DISPLAY 'GU   ' STATUS-CD ' ' PART-IO
       *    GA: an unqualified GN went up a level; GB: the end.
            PERFORM UNTIL STATUS-CD NOT = SPACES AND STATUS-CD NOT = 'GA'
                MOVE SPACES TO PART-IO
-               CALL 'CBLTDLI' USING THREE GN-FUNC DBPCB PART-IO
+               CALL 'CBLTDLI' USING GN-FUNC DBPCB PART-IO
                IF STATUS-CD NOT = 'GB'
                    DISPLAY 'GN   ' STATUS-CD ' ' PART-IO
                END-IF
            END-PERFORM
       *    Replace a part's description, then delete the other part.
            MOVE 'P00002' TO Q-KEY
-           CALL 'CBLTDLI' USING FOUR GHU-FUNC DBPCB PART-IO PART-Q
+           CALL 'CBLTDLI' USING GHU-FUNC DBPCB PART-IO PART-Q
            MOVE 'HEX NUT' TO PDESC
-           CALL 'CBLTDLI' USING THREE REPL-FUNC DBPCB PART-IO
+           CALL 'CBLTDLI' USING REPL-FUNC DBPCB PART-IO
            DISPLAY 'REPL ' STATUS-CD
            MOVE 'P00001' TO Q-KEY
-           CALL 'CBLTDLI' USING FOUR GHU-FUNC DBPCB PART-IO PART-Q
-           CALL 'CBLTDLI' USING THREE DLET-FUNC DBPCB PART-IO
+           CALL 'CBLTDLI' USING GHU-FUNC DBPCB PART-IO PART-Q
+           CALL 'CBLTDLI' USING DLET-FUNC DBPCB PART-IO
            DISPLAY 'DLET ' STATUS-CD
            GOBACK.
 ```
@@ -581,7 +578,7 @@ A deadlock ends one program with BC (when it issued INIT STATUS GROUPB) or U0777
 modes. A program whose connection ends is backed out to its last commit point; after a
 lost commit (`OLIVIADB_LOST`, -5) `oliviadb_outcome` says whether it committed.
 
-**The C ABI version.** `oliviadb_abi_version()` returns 19 in this build. Each version
+**The C ABI version.** `oliviadb_abi_version()` returns 20 in this build. Each version
 only added functions; a program built for an older version keeps working. What each version
 added: [embedding the DL/I layer](integration.md#c-abi-versions).
 
@@ -601,6 +598,7 @@ added: [embedding the DL/I layer](integration.md#c-abi-versions).
 | 17 | `oliviadb_call_group` (an ordered group of database calls, client mode) |
 | 18 | `oliviadb_call_group_sync` (such a group closed by a commit point, client mode) |
 | 19 | `oliviadb_call_reads` (independent GU, GN or GNP through distinct database PCBs in one request, client mode) |
+| 20 | `oliviadb_replace_records` (a whole database's content in one atomic step, or only checked), `oliviadb_export_records` (its segments in hierarchic sequence) |
 
 ## The same calls from C, Rust, Java and Python
 

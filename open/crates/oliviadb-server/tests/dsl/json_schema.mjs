@@ -5,7 +5,7 @@
 // (docs/network-api.md, "Values"): `null` for an optional field, a 64-bit integer as a decimal
 // string (or a number where a JavaScript number holds it), a decimal as a string.
 import { createRequire } from "node:module";
-import { NewAccountSchema } from "./ledger.ts";
+import { NewAccountSchema, NewDocSchema } from "./ledger.ts";
 
 const require = createRequire(process.argv[2]);
 const Ajv = require("ajv");
@@ -43,6 +43,31 @@ refuse("a negative uint32 string", { ...base, tries: "-1" });
 refuse("an int32 past its range", { ...base, age: 2147483648 });
 refuse("an int32 as a string", { ...base, age: "7" });
 refuse("a text past its characters", { ...base, name: "x".repeat(21) });
+
+// A decimal(9,2) has at most 7 integer digits and 2 fraction digits (the server's `parse_decimal`).
+accept("a decimal of 7 integer digits", { ...base, balance: "1234567.89" });
+accept("a decimal with leading zeros", { ...base, balance: "0000012.5" });
+accept("a decimal without an integer part", { ...base, balance: ".5" });
+refuse("a decimal of 8 integer digits", { ...base, balance: "12345678.00" });
+refuse("a decimal of 3 fraction digits", { ...base, balance: "1.234" });
+
+// The variant: the discriminator is one of the enum's members, and each case has its own fields
+// (what the TypeScript interface of NewDoc allows). Properties are named as the interface names
+// them (camel case); `x-oliviadb-field` carries the wire name.
+const doc = ajv.compile((({ $schema, ...rest }) => rest)(NewDocSchema));
+const docOk = (what, v) => {
+  if (!doc(v)) throw new Error(`${what}: refused: ${ajv.errorsText(doc.errors)}`);
+};
+const docNo = (what, v) => {
+  if (doc(v)) throw new Error(`${what}: accepted`);
+};
+docOk("a small case", { id: "D1", totalDue: "1.50", kind: "small", size: 3 });
+docOk("a large case", { id: "D1", totalDue: "1.50", kind: "large", floors: 40 });
+docNo("an unknown member", { id: "D1", totalDue: "1.50", kind: "huge" });
+docNo("a case without its field", { id: "D1", totalDue: "1.50", kind: "small" });
+docNo("another case's field", { id: "D1", totalDue: "1.50", kind: "small", size: 3, floors: 4 });
+docNo("a field out of its range", { id: "D1", totalDue: "1.50", kind: "small", size: 300 });
+if (NewDocSchema.properties.totalDue["x-oliviadb-field"] !== "total_due") throw new Error("the wire name of totalDue");
 
 // No bound is written as a number a JavaScript number cannot hold: the schema text has none of
 // the rounded 64-bit limits.

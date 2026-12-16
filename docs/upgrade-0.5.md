@@ -28,13 +28,14 @@ directory (the three trees, the keys and the master key: the same as `oliviadb b
 
 ```text
 oliviadb-server: upgrade: data had no mark (0.4.0 or earlier); backup of it at version 41872 written to
-data.pre-0.5.0-backup (3 tree files checked); the mark is raised to format 2 now. To go back, restore that
+data.pre-0.5.1-backup (3 tree files checked); the mark is raised to format 2 now. To go back, restore that
 backup with the version that wrote the data (docs/upgrade-0.5.md)
 ```
 
 * The backup is a copy, never hard links to live tables (a damaged live table must not reach it).
   It needs as much free space as the trees take.
-* The default place is beside the data directory, `<dir>.pre-0.5.0-backup`, on the same file
+* The default place is beside the data directory, `<dir>.pre-<version>-backup` (`<version>` is the
+  version of the server that makes it, for example `<dir>.pre-0.5.1-backup`), on the same file
   system. Name another with `"upgrade_backup": "/path"` in the server configuration; the path
   must not exist.
 * If the backup cannot be made (the place exists, no space, a tree cannot be read, the copy
@@ -67,7 +68,7 @@ that you can restore it, and remove the setting afterwards.
 Rolling back is a restore of the pre-upgrade backup with the **0.4.0 binary**:
 
 1. Stop 0.5.0.
-2. `oliviadb restore --backup data.pre-0.5.0-backup --server-dir data-restored` (with 0.4.0's
+2. `oliviadb restore --backup data.pre-0.5.1-backup --server-dir data-restored` (with 0.4.0's
    `oliviadb`, or 0.5.0's: the backup is the directory as 0.4.0 left it, without a mark).
 3. Point the configuration at `data-restored` and start 0.4.0.
 

@@ -376,3 +376,66 @@ async fn mcp_audit_names_the_tool_and_the_path() {
     assert!(!text.contains("not-a-key"), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// OliviaDB/oliviadb#273: the audit line says how each message ended. A tool the server refused
+/// (a `memory_attribute` without the admin profile, a `memory_erase_subject` with a request
+/// state that is not valid, as a replayed or foreign one is) is `isError`, a JSON-RPC error has
+/// its code, and only a call that worked has neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_audit_says_which_calls_were_refused() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let d = std::env::temp_dir().join(format!("oliviadb-server-mcp-audit2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let core = Core::new(Arc::new(Memory::open(Config::new(&d, oliviadb_testkit::key("master-9"))).unwrap()));
+    let auth = AuthConfig {
+        jwt: None,
+        api_keys: vec![
+            key("key-a", "agent-a", vec![Profile::Read, Profile::Memory]),
+            key("key-admin", "admin", vec![Profile::Read, Profile::Memory, Profile::Admin]),
+        ],
+    };
+    let log = Log::default();
+    let app = App::new(core, auth, Arc::new(MemoryOnly)).with_audit(Box::new(log.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(oliviadb_server::serve(Arc::new(app), l, None));
+    let call = |id: u64, tool: &str, args: Value| msg(id, "tools/call", json!({"name": tool, "arguments": args}));
+    let post = |key: &'static str, tool: &'static str, body: Value| async move {
+        let h = vec![("authorization", key), ("mcp-protocol-version", V), ("mcp-method", "tools/call"), ("mcp-name", tool)];
+        req(a, "POST", &h, &body.to_string()).await
+    };
+    // A call that works.
+    let (st, b) = post("Token key-a", "memory_browse", call(1, "memory_browse", json!({"path": "ENTITY=Ann"}))).await;
+    assert_eq!((st, &b["result"]["isError"]), (200, &Value::Null), "{b}");
+    // Refused: the admin profile is missing.
+    let (st, b) = post("Token key-a", "memory_attribute", call(2, "memory_attribute", json!({"attr": "tags", "cardinality": "many"}))).await;
+    assert_eq!((st, &b["result"]["isError"]), (200, &json!(true)), "{b}");
+    // Refused: a request state that is not valid (a replayed or foreign one fails the same way).
+    let mut erase = call(3, "memory_erase_subject", json!({"entity": "Eve"}));
+    erase["params"]["requestState"] = json!("not-a-state");
+    let (st, b) = post("Token key-admin", "memory_erase_subject", erase).await;
+    assert_eq!((st, &b["result"]["isError"]), (200, &json!(true)), "{b}");
+    // A JSON-RPC error: no such tool.
+    let (_, b) = post("Token key-a", "no_such_tool", call(4, "no_such_tool", json!({}))).await;
+    assert!(b["error"]["code"].is_i64() || b["result"]["isError"] == json!(true), "{b}");
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |tool: &str| lines.iter().map(|l| &l["mcp"][0]).find(|m| m["tool"] == tool).unwrap_or_else(|| panic!("{tool}: {text}"));
+    let ok = of("memory_browse");
+    assert!(ok.get("isError").is_none() && ok.get("error").is_none(), "a call that worked is logged as such: {ok}");
+    assert_eq!(of("memory_attribute")["isError"], json!(true), "{text}");
+    assert_eq!(of("memory_erase_subject")["isError"], json!(true), "{text}");
+    let unknown = of("no_such_tool");
+    assert!(unknown["isError"] == json!(true) || unknown["error"].is_i64(), "{unknown}");
+    let _ = std::fs::remove_dir_all(&d);
+}

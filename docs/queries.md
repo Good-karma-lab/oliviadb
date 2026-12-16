@@ -111,7 +111,9 @@ transactions of an account, and `index txn_by_merchant on Customer/Account/Txn(m
     ```
 
 A count over several pages reads every page at the first page's version (`as_of`), so a profile
-that does not allow reads as of a time (`consistency strong`) is answered 403 past the first page:
+that does not allow reads as of a time (`consistency strong`) is answered 403 past the first page.
+The typed clients of 0.5.5 answer that 403 by reading the page again without `as_of`, so the
+count is the sum of pages read as the data change; on a raw request (`curl`, the untyped API),
 count with a `limit` that covers the listing, or use a profile that allows `as_of`.
 
 A generated `Index.name_range(parts)` takes the leading parts of a non-unique index but the last one

@@ -135,6 +135,18 @@ order of recommendation:
 * **SQL**: the container image also serves the SQL projection on port 5432, read only by default
   ([SQL projection](sql.md)).
 
+## .NET and other TLS clients
+
+The server accepts **TLS 1.3 only** ([network API](network-api.md)). A client library that cannot
+speak TLS 1.3 cannot connect and fails in its own words. On macOS .NET's `HttpClient` and
+`SslStream` use the operating system's SecureTransport, which has no TLS 1.3, and fail with
+`AuthenticationException: bad protocol version`; .NET 10 connects when it is run with
+`System.Net.Security.UseNetworkFramework=true` (an `AppContext` switch or the `runtimeconfig.json`
+setting). To trust the server's own certificate, read the CA file as text:
+`X509Certificate2.CreateFromPem(File.ReadAllText(ca))` works where
+`X509Certificate2.CreateFromPemFile(ca)` fails for a PEM that holds only a CA certificate. On
+Linux and Windows no setting is needed.
+
 ## With your coding agent
 
 With the OliviaDB skills installed ([step 0](get-started.md#step-0-give-your-coding-agent-the-oliviadb-skills)), the agent does this step from one request, and runs the commands above:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Every check of the core repository, as CI and the acceptance of a branch run them:
 # build, the workspace's tests, rustfmt, clippy, third-party licences, the DL/I citation
-# lint, the pinned spec/ copy, and that no open crate depends on anything outside open/.
+# lint, the API parity of engine, C ABI and bindings, the pinned spec/ copy, and that no open crate depends on anything outside open/.
 #
 #   ./check.sh               # all of it
 #   ./check.sh --docker      # also build the core and native images and test them
@@ -29,6 +29,9 @@ step "spec pin"
 sh tools/check-spec-pin.sh
 step "macOS signing script"
 sh tools/macos/test-sign-notarize.sh
+step "API parity (engine, C ABI, bindings)"
+python3 tools/api_parity_test.py
+python3 tools/api_parity.py
 step "image entrypoint"
 python3 tools/docker-entrypoint-test.py
 step "release smoke scripts"

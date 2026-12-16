@@ -361,3 +361,55 @@ fn a_second_replace_of_a_held_segment_puts_back_the_data_the_hold_read() {
         assert_eq!(&out[..8], b"A1BAL=77", "{name}");
     }
 }
+
+/// OliviaDB/oliviadb#288: an imported DBD's data set groups are in the schema it gives (`group`
+/// on a type whose group differs from its parent's, spec/schema.md 4.10), in the text and in the
+/// JSON, and read back they are the DBD's groups. The groups are those of the manual's table 3
+/// (SC19-3662-04, "DATASET statements"): SEGMENTA and SEGMENTC in the first group, SEGMENTB and
+/// SEGMENTD in the second.
+#[test]
+fn an_imported_dbd_exports_its_data_set_groups() {
+    let t3 = "         DBD   NAME=HDBASE,ACCESS=(HDAM,OSAM),RMNAME=(RAND,1,5,8)
+DSG1     DATASET DD1=PRIMARY,BLOCK=1648
+         SEGM  NAME=SEGMENTA,BYTES=100
+         FIELD NAME=(AK,SEQ,U),BYTES=2,START=1
+DSG2     DATASET DD1=SECOND,BLOCK=3625
+         SEGM  NAME=SEGMENTB,BYTES=50,PARENT=SEGMENTA
+DSG1     DATASET
+         SEGM  NAME=SEGMENTC,BYTES=100,PARENT=SEGMENTA
+DSG2     DATASET
+         SEGM  NAME=SEGMENTD,BYTES=50,PARENT=SEGMENTC
+";
+    let d = std::sync::Arc::new(Dbd::parse(t3).unwrap());
+    let sc = oliviadb_dli::ir::library("t", 1, std::slice::from_ref(&d), &[]);
+    let text = oliviadb_schema::fmt::format(&sc);
+    let json = oliviadb_schema::canon::canonical(&sc);
+    assert_eq!(text.matches("group SECOND").count(), 2, "B and D: {text}");
+    assert_eq!(text.matches("group ").count(), 2, "C is in its parent's group, A is the root: {text}");
+    assert!(json.contains("\"group\":\"SECOND\""), "{json}");
+    // Read back: the same group of every segment.
+    let back = oliviadb_schema::load(&text).unwrap();
+    let a = back.aggregate("HDBASE").unwrap();
+    let d2 = oliviadb_dli::ir::to_dbd(a, &[]).unwrap();
+    assert_eq!(d2.segments.iter().map(|s| s.group).collect::<Vec<_>>(), [0, 1, 0, 1]);
+    // `primary` where a child goes back to the clustered group below a grouped parent.
+    let d3 = std::sync::Arc::new(
+        Dbd::parse(
+            "         DBD   NAME=PB,ACCESS=(HIDAM,VSAM)
+         DATASET DD1=P
+         SEGM  NAME=R,BYTES=4
+         FIELD NAME=(RK,SEQ,U),BYTES=2,START=1
+DS2      DATASET DD1=Q
+         SEGM  NAME=S,PARENT=R,BYTES=4
+         DATASET DD1=P
+         SEGM  NAME=T,PARENT=S,BYTES=4
+",
+        )
+        .unwrap(),
+    );
+    // (a second DATASET with the first's DD1 is a new group of the same name; only that T's
+    // group differs from S's matters)
+    assert_ne!(d3.segments[1].group, d3.segments[2].group);
+    let t = oliviadb_schema::fmt::format(&oliviadb_dli::ir::library("t", 1, &[d3], &[]));
+    assert!(t.contains("group Q") && t.matches("group ").count() == 2, "{t}");
+}

@@ -201,6 +201,15 @@ aggregate Account {
   6 age: int32 optional
   7 tier: enum { gold = "gold", basic = "basic" } optional
 }
+aggregate Doc {
+  key id: string(8)
+  1 total_due: decimal(5,2)
+  2 kind: enum { small = "S", large = "LG" }
+  variant on kind {
+    small { 3 size: uint8 }
+    large { 4 floors: int32 }
+  }
+}
 "#;
     let Some((sdk, _tsc_bin)) = js_sdk() else { return };
     let ajv = sdk.join("../node_modules/ajv/package.json");

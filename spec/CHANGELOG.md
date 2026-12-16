@@ -6,6 +6,10 @@ documents themselves; `COMPATIBILITY.md` maps them to releases.
 
 ## [Unreleased]
 
+### Added
+
+- `COMPATIBILITY.md`: the rule for C ABI 20 (`oliviadb_replace_records`, `oliviadb_export_records`). Refs OliviaDB/oliviadb#366
+
 ## [0.5.4] - 2026-12-16
 
 ### Fixed

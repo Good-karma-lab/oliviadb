@@ -122,6 +122,13 @@ fn delete_rule(r: u8) -> OnDelete {
 fn node(d: &Dbd, si: usize, other: SegPath) -> NodeType {
     let sg = &d.segments[si];
     let mut n = NodeType::new(&sg.name);
+    // The data set group of the type (spec/schema.md 4.10): written where it differs from the
+    // parent's (the type's descendants inherit it); the primary group is `primary`.
+    if let Some(p) = sg.parent
+        && d.segments[p].group != sg.group
+    {
+        n.group = Some(if sg.group == 0 { "primary".to_string() } else { d.groups.get(sg.group).cloned().unwrap_or_else(|| format!("GROUP{}", sg.group + 1)) });
+    }
     for (i, f) in sg.fields.iter().enumerate() {
         let mut im = Obj::new();
         im.insert("start".into(), int(f.start + 1));

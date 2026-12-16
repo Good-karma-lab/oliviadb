@@ -137,10 +137,14 @@ async fn a_write_frozen_server_is_not_ready_and_the_check_says_why() {
     let adm = Some("Token key-admin");
     assert_eq!(call(a, "GET", "/readyz", None, None).await.0, 200);
     assert_eq!(call(a, "GET", "/healthz", None, None).await.2["status"], "ok");
+    let metrics = |a| async move { call(a, "GET", "/metrics", Some("Token key-admin"), None).await.2.as_str().unwrap_or_default().to_string() };
+    assert!(metrics(a).await.lines().any(|l| l == "oliviadb_storage_frozen 0"), "the gauge is 0 while writes work");
     f.core
         .memory()
         .state
         .with_tree(|d| d.node().freeze(oliviadb_core::FreezeKind::Write, "/data/state: log append: i/o error: No space left on device (os error 28)"));
+    // The gauge of /metrics (OliviaDB/oliviadb#296).
+    assert!(metrics(a).await.lines().any(|l| l == "oliviadb_storage_frozen 1"), "the gauge is 1 while frozen");
     // Alive, with the cause; not ready for write traffic.
     let (st, _, h) = call(a, "GET", "/healthz", None, None).await;
     assert_eq!((st, h["status"].as_str()), (200, Some("frozen")), "{h}");

@@ -267,6 +267,13 @@ aggregate Owner {
 | `enum { NAME = "STORED" ["LABEL"], ... }` | one of a fixed set of members: `NAME` is what programs and profiles say, `"STORED"` what is stored, the optional `"LABEL"` a human name (IMS: COBOL 88-level condition names) |
 | `ref PATH [on delete RULE]` | a reference to a record of the type `PATH` names ([references](#references)) |
 
+**A field added later.** A node written before a required field existed reads the type's empty
+value for it: `""` for `string` and `text`, `0` for numbers and decimals, `false`, the epoch for
+`date` and `timestamp`, zero bytes for `bytes`, and the **first member** of an `enum`, which is
+often a real business state (`open`). `oliviadb schema plan` names that value in its warning.
+Where "unknown" is the truth for old data, add the field `optional` (old nodes then read no
+value) and, once every node has one, make it required with a `backfill`.
+
 Three edges of the values:
 
 * **`string(n)` has blank-padded (CHAR) semantics.** The value is stored in `n` bytes padded
@@ -756,7 +763,7 @@ oliviadb schema plan 14-v2.olv --against 14-v1.olv
 ok      field Customer.name: renamed to full_name (number 1 kept)
 ok      field Customer.status: enum widened
 warn    field Customer.status: new member frozen: code generated before the change reads every node except one that holds a new member, which it refuses with SchemaMismatch; regenerate and deploy the services that read it before writing the new member
-warn    field Customer.email: added (number 3; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated
+warn    field Customer.email: added (number 3; older versions read without it); nodes written before the change read "" (the empty string) for it, which looks like a real value; inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated; consider `optional` plus a `backfill` instead, so that absent is absent
 ok      node Customer/Note: added (a new type in a code gap: online)
 plan accepted
 ```

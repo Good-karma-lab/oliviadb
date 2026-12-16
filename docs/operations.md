@@ -123,9 +123,10 @@ oliviadb_http_requests_total{route="/v1/memory/remember",status="200"} 1
   `oliviadb_http_requests_total` by route and status, `oliviadb_http_in_flight`, and the
   transaction counters `oliviadb_txn_commits_total`, `oliviadb_txn_attempts_total`,
   `oliviadb_txn_pessimistic_total` (labels `records="one"|"several"`),
-  `oliviadb_txn_records_total` and `oliviadb_txn_refused_total` (`status="403"|"413"`).
+  `oliviadb_txn_records_total` and `oliviadb_txn_refused_total` (`status="403"|"413"`),
+  `oliviadb_storage_frozen` (1 while a storage error has frozen the node's writes).
 * **Alert on**: `/readyz` failing; a rising share of 5xx statuses; `"frozen": true` in
-  `/v1/admin/stats` (below); disk space of the data directory.
+  `/v1/admin/stats` (below) or `oliviadb_storage_frozen` at 1; disk space of the data directory.
 * **If it fails**: no answer at all means the process is down or not listening: read its
   standard error (the server prints why it stopped or did not start: a configuration
   error, a store held by another process, a port in use).
@@ -992,8 +993,9 @@ volume stays one unparsable fragment and is not glued to the entry after it.
 | `protocol` | What a line is |
 |---|---|
 | `http` | an HTTP request: `method` and `path` as sent |
-| `mcp` | a `POST /mcp` request: an `mcp` array with, per JSON-RPC message, the `rpc` method, the `tool` of a `tools/call` and the arguments that name data (`path`, `paths`, `index`, `namespace`, `namespace_prefix`, `aggregate`). Values are never logged |
-| `native` | a request of the native binary protocol: its `method` and `path` as the HTTP routes name them |
+| `mcp` | a `POST /mcp` request: an `mcp` array with, per JSON-RPC message, the `rpc` method, the `tool` of a `tools/call` and the arguments that name data (`path`, `paths`, `index`, `namespace`, `namespace_prefix`, `aggregate`), and how the message ended: `"isError": true` when a tool answered with a tool error (a refusal, a replayed or foreign confirmation), `"error": CODE` for a JSON-RPC error, neither for a call that worked (the HTTP `status` is 200 for all of them). Values are never logged |
+| `native` | a request of the native binary protocol: its `method` and `path` as the HTTP routes name them; also the event lines of the native aggregate API (`event` `txn`, `proposal.submit`, `proposal.approve`, ...) |
+| `http` (event `memory.view`) | the operator's view of an agent's memory: who, whom, the tool, `teams` and `teams_from`, `rows` (the rows of the answer) |
 | `admin` | a reload of the API keys (`method` `RELOAD`, `path` `api_keys`): `source` (`SIGHUP` or the route), `added` and `removed` as key ids, status 200, or 422 with the `error` when the file did not load |
 | `resp`, `dli` | a command of the Redis-protocol facade, a call of the DL/I server |
 | `sql` | a login of the SQL projection (`method` `SQL LOGIN`, `path` the user asked for, `sqlstate` `28P01` and status 401 when it failed, with the `peer` address) and each statement (`method` `SQL SELECT`, `INSERT`, ..., `path` the tables it names, `tables`, `sqlstate` `ok` or the error's, `sql_user`). The statement text and its parameters are not logged: they can hold personal data |

@@ -315,6 +315,7 @@ async fn a_proposal_is_stored_and_changes_nothing_until_approved() {
         (&es[0]["principal"], &es[0]["proposal"], &es[0]["reason"], &es[0]["records"]),
         (&json!("advisor"), &json!(id), &json!("customer moved"), &json!([["Customer", "C1"]]))
     );
+    assert_eq!(es[0]["protocol"], json!("native"), "every audit line has a protocol (OliviaDB/oliviadb#290)");
     assert!(!log.lines().iter().any(|l| l.to_string().contains("\"US\"")), "values are not audited");
     cleanup(d);
 }

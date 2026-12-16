@@ -300,3 +300,46 @@ fn optional_is_refused_where_the_field_must_have_a_value() {
         assert!(e.contains("required") || e.contains("optional"), "{what}: {e}");
     }
 }
+
+#[test]
+fn issue_248_an_added_required_field_names_the_value_old_nodes_read() {
+    let old = base("");
+    let add = |ty: &str| load(&format!("schema o version 2\naggregate A {{\n key id: string(4)\n 1 a: int8\n 2 nick: string(5)\n 3 more: {ty}\n}}")).unwrap();
+    for (ty, reads) in [
+        ("string(4)", "\"\""),
+        ("int32", "read 0 for"),
+        ("bool", "read false"),
+        ("enum { open = \"O\", shut = \"S\" }", "open (the first member)"),
+        ("date", "1970-01-01"),
+    ] {
+        let p = plan::plan(&old, &add(ty));
+        let w = p.changes.iter().find(|c| c.warning && c.change.starts_with("added")).unwrap_or_else(|| panic!("{}", p.to_text()));
+        assert!(w.change.contains(reads), "{ty}: {}", w.change);
+        assert!(w.change.contains("`optional` plus a `backfill`"), "{}", w.change);
+    }
+}
+
+// OliviaDB/oliviadb#288: a type that moves to another storage group (spec/schema.md 4.10: a
+// layout change of a deployed type is not a compatible schema change, 4.5) is refused, whether
+// the group is its own or inherited from a parent; the plan was "no changes" before.
+#[test]
+fn issue_288_a_regroup_is_a_layout_change() {
+    let t = |g: &str, h: &str| {
+        load(&format!(
+            "schema g version 1\naggregate A {{\n key id: string(4)\n 1 a: int8\n child B [k: string(2)] unique {{\n{g}\n 1 b: int8\n child C [k: string(2)] unique {{\n{h}\n 1 c: int8\n }}\n }}\n}}"
+        ))
+        .unwrap()
+    };
+    let plain = t("", "");
+    let grouped = t(" group bs", "");
+    let p = plan::plan(&plain, &grouped);
+    assert!(p.breaking(), "{}", p.to_text());
+    assert!(has(&p, "node A/B", true) && p.to_text().contains("primary -> bs"), "{}", p.to_text());
+    // C inherits B's group, so it moves too.
+    assert!(has(&p, "node A/B/C", true), "{}", p.to_text());
+    // And back, in the other direction.
+    assert!(plan::plan(&grouped, &plain).breaking());
+    // The same group written in another case, or `primary` spelled out, is no change.
+    assert!(!plan::plan(&grouped, &t(" group BS", "")).breaking());
+    assert!(!plan::plan(&plain, &t(" group primary", "")).breaking());
+}

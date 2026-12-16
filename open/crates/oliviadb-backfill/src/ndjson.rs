@@ -409,6 +409,7 @@ pub fn import_file(api: &mut dyn Api, input: &Path, opts: &ImportOptions, progre
         return Ok(report);
     }
 
+    let skipped_now = std::sync::atomic::AtomicU64::new(0);
     let run_one = |client: &mut dyn Api, line_no: usize, raw: &str| -> Result<(), RefusedLine> {
         let val: Value = serde_json::from_str(raw).map_err(|e| RefusedLine { line: line_no, path: None, status: None, error: format!("invalid JSON: {e}") })?;
         let hint_path = val.get("path").and_then(Value::as_str).map(String::from);
@@ -416,6 +417,14 @@ pub fn import_file(api: &mut dyn Api, input: &Path, opts: &ImportOptions, progre
         let body = json!({"ops": ops});
         match call_with_retry(client, opts.retries, opts.backoff, "POST", "/v1/txn", Some(&body)) {
             Ok(_) => Ok(()),
+            // A run that is resumed may have been cut between the write of a record and the
+            // write of its line number in the resume file: the record is there, and the insert
+            // of it is refused with 409. When every node of the line is stored as the line says,
+            // it was imported before (OliviaDB/oliviadb#296).
+            Err(e) if e.status == 409 && opts.resume.is_some() && opts.mode == ImportMode::Insert && stored_as_in_line(client, opts, &ops) => {
+                skipped_now.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             Err(e) => {
                 let detail = e.detail();
                 let msg = if detail.is_empty() { format!("HTTP {}", e.status) } else { detail };
@@ -492,7 +501,24 @@ pub fn import_file(api: &mut dyn Api, input: &Path, opts: &ImportOptions, progre
         }
     }
 
+    // Lines found stored as they are: not written by this run.
+    let found = skipped_now.load(std::sync::atomic::Ordering::Relaxed);
+    report.imported -= found.min(report.imported);
+    report.skipped += found;
     Ok(report)
+}
+
+/// Whether every node an import line inserts is already stored with the fields the line gives
+/// (a read through the same API key, so a field its profile hides makes the nodes differ and the
+/// refusal stands).
+fn stored_as_in_line(client: &mut dyn Api, opts: &ImportOptions, ops: &[Value]) -> bool {
+    ops.iter().all(|op| {
+        let (Some(path), Some(fields)) = (op["path"].as_str(), op["fields"].as_object()) else { return false };
+        match call_with_retry(client, opts.retries, opts.backoff, "GET", &format!("/v1/aggregates/{path}"), None) {
+            Ok(node) => fields.iter().all(|(k, v)| node["fields"].get(k) == Some(v)),
+            Err(_) => false,
+        }
+    })
 }
 
 pub fn format_refusal(r: &RefusedLine) -> String {

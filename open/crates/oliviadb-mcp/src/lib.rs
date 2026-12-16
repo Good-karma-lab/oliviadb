@@ -952,7 +952,7 @@ impl Server {
             ),
             (
                 Profile::Read,
-                json!({"name": "memory_watch_list", "title": "List your watches", "description": "Your own watches (memory_watch and data_watch): URI, what they watch, how long until they expire. resources/list lists the same URIs.",
+                json!({"name": "memory_watch_list", "title": "List your watches", "description": "Your own watches: URI, what they watch, how long until they expire. resources/list lists the same URIs.",
                 "inputSchema": obj(json!({}), &[]), "outputSchema": obj(json!({"watches": {"type": "array"}}), &["watches"]), "annotations": ann(true, false, true)}),
             ),
             (

@@ -103,13 +103,13 @@ aggregate Customer {
 ```
 
 Here `Account` is in group `accounts`, `Txn` in `txns`, `Statement` back in the clustered layout. An imported DBD with
-`DATASET` statements gives the same groups. At most 9 groups besides `primary`.
+`DATASET` statements gives the same groups, and `oliviadb schema export` (text and `--json`) writes the `group` of each type that differs from its parent's. At most 9 groups besides `primary`.
 
 ## A database keeps its layout
 
 The layout is recorded in the catalog when the database is created. Opening a database that holds data with a definition
 whose groups differ is refused with an error that says to regroup; nothing is read or written with the wrong layout. A
-database without data takes the new layout.
+database without data takes the new layout. `oliviadb schema plan` says the same before you deploy: a type that moves to another group (its own, or the one it inherits from its parent) is a breaking layout change, not "no changes".
 
 ## Change the layout of an existing database
 

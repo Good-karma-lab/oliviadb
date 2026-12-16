@@ -260,6 +260,8 @@ async fn tables_types_and_rows() {
     let lines: Vec<&str> = analyzed.iter().map(|line| line[0].as_deref().unwrap()).collect();
     assert!(lines.contains(&"  Estimated rows: at most 1 per probe"));
     assert!(lines.contains(&"Actual output rows: 1"));
+    // OliviaDB/oliviadb#290: the total time of the run, as PostgreSQL's EXPLAIN ANALYZE ends with it.
+    assert!(lines.iter().any(|l| l.starts_with("Execution Time: ") && l.ends_with(" ms")), "{lines:?}");
     assert!(lines.iter().all(|l| !l.contains("C1") && !l.contains("A1") && !l.contains("EUR")));
     assert!(!rows(&mut s, &format!("EXPLAIN (ANALYZE false) {explain}")).iter().any(|r| r[0].as_deref().unwrap().contains("Actual output")));
     s.can_profile = false;

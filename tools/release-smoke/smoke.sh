@@ -245,7 +245,7 @@ EOF
   # Group sync and independent reads (C ABI 18 and 19), when the release's header has them.
   if grep -q oliviadb_call_reads "$REL/oliviadb_dli.h"; then
     run dli-c-group-build cc -Wall -o group_smoke "$P/c/group_smoke.c" -I "$REL" -L "$REL" -loliviadb_dli -Wl,-rpath,"$REL"
-    run dli-c-group-server env OLIVIADB_DLI_SERVER=localhost:17655 OLIVIADB_DLI_KEY_FILE="$d/api-key" OLIVIADB_DLI_CA_FILE="$d/server.pem" ./group_smoke GR
+    run dli-c-group-server env OLIVIADB_DLI_SERVER=localhost:17655 OLIVIADB_DLI_KEY_FILE="$d/api-key" OLIVIADB_DLI_CA_FILE="$d/server.pem" ./group_smoke ZG
   else
     echo "skip dli-c-group: oliviadb_dli.h of $VERSION has no oliviadb_call_reads (C ABI 18 and 19)"
   fi

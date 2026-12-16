@@ -23,12 +23,12 @@ jobs:
           # loadable by glibc hosts); the gnu archives carry it.
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl, musl: true}
           - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true}
-          # macOS arm64 is cross-built on the Intel runner: jobs on the hosted arm64 macOS
-          # runners (macos-14, macos-15, macos-latest) were never assigned a runner on this
-          # account ("capacity constraints"), while macos-15-intel runs. Apple's toolchain
-          # builds both architectures.
-          - {os: macos-15-intel, target: aarch64-apple-darwin, cross: true}
-          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          # macOS is built, signed and notarised on Linux runners (OliviaDB/oliviadb#372): hosted
+          # macOS runners are often not assigned for hours on this account (the arm64 ones never
+          # were). cargo-zigbuild links with zig; rcodesign signs and notarises
+          # (tools/macos/cross-tools.sh pins the tools, tools/macos/sign-notarize.sh signs).
+          - {os: ubuntu-24.04, target: aarch64-apple-darwin, macos: true}
+          - {os: ubuntu-24.04, target: x86_64-apple-darwin, macos: true}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,26 +41,23 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -yq musl-tools
           rustup target add "$TARGET"
-      - name: cross target
-        if: matrix.cross
+      - name: macOS cross toolchain
+        if: matrix.macos
         env:
           TARGET: ${{ matrix.target }}
-        run: rustup target add "$TARGET"
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq zip llvm
+          rustup target add "$TARGET"
+          sh tools/macos/cross-tools.sh
+          echo "$HOME/.oliviadb-macos-tools/bin" >> "$GITHUB_PATH"
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
           MUSL: ${{ matrix.musl }}
-          CROSS: ${{ matrix.cross }}
+          MACOS: ${{ matrix.macos }}
         run: |
-          if [ "$CROSS" = "true" ]; then
-            cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp -p oliviadb-dli-lib -p oliviadb-dli-jni
-            mkdir -p target/release
-            for f in oliviadb oliviadb-server oliviadb-sql-server oliviadb-lsp oliviadb-mcp liboliviadb_dli.dylib liboliviadb_dli_jni.dylib; do
-              cp target/"$TARGET"/release/"$f" target/release/
-            done
-            if [ -f target/"$TARGET"/release/liboliviadb_dli.a ]; then cp target/"$TARGET"/release/liboliviadb_dli.a target/release/; fi
-            # The binaries are of the target's architecture, not the runner's.
-            file target/release/oliviadb target/release/liboliviadb_dli.dylib | tee /dev/stderr | grep -q arm64
+          if [ "$MACOS" = "true" ]; then
+            sh tools/macos/cross-build.sh "$TARGET"
           elif [ "$MUSL" = "true" ]; then
             cargo build --release --locked --target "$TARGET" -p oliviadb-ops -p oliviadb-server -p oliviadb-sql -p oliviadb-lsp -p oliviadb-mcp
             mkdir -p target/release && cp target/"$TARGET"/release/oliviadb target/"$TARGET"/release/oliviadb-server \
@@ -72,6 +69,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
+          MACOS: ${{ matrix.macos }}
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -97,13 +95,17 @@ jobs:
             if file -b "$f" | grep -q 'with debug_info'; then echo "::error::$f carries debug info"; exit 1; fi
             if [ "$(wc -c < "$f")" -gt 62914560 ]; then echo "::error::$f is over 60 MB"; exit 1; fi
           done
-          # macOS: relocatable libraries, so programs linked against the archive's copies find
-          # them by their own run path (build.rs of oliviadb-dli-lib and oliviadb-dli-jni).
-          for f in "dist/$name"/*.dylib; do
-            if [ -f "$f" ]; then otool -D "$f" | tail -1 | tee /dev/stderr | grep -qx "@rpath/$(basename "$f")"; fi
-          done
-          # macOS: Developer ID signature, hardened runtime and notarisation (OliviaDB/oliviadb#139).
-          if [ "$RUNNER_OS" = "macOS" ]; then sh tools/macos/sign-notarize.sh "dist/$name"; fi
+          # macOS (built on Linux): every Mach-O file is of the target's architecture, the
+          # libraries are relocatable (@rpath install names, so programs linked against the
+          # archive's copies find them by their own run path; build.rs of oliviadb-dli-lib and
+          # oliviadb-dli-jni) and link only system libraries.
+          if [ "$MACOS" = "true" ]; then sh tools/macos/check-macho.sh "$TARGET" "dist/$name"; fi
+          # macOS: Developer ID signature, hardened runtime and notarisation (OliviaDB/oliviadb#139),
+          # then the signatures are checked.
+          if [ "$MACOS" = "true" ]; then
+            sh tools/macos/sign-notarize.sh "dist/$name"
+            if [ ! -f "dist/$name/UNSIGNED.txt" ]; then SIGNED=1 sh tools/macos/check-macho.sh "$TARGET" "dist/$name"; fi
+          fi
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

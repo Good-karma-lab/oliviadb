@@ -148,8 +148,9 @@ cobc -x -o run run.c PROGRAM.cbl -I "$OLIVIADB_HOME" -L "$OLIVIADB_HOME" -lolivi
 
 The host (`run.c`), a full COBOL example and every step (in process, through a server, read,
 check, extract and load) are on the docs page "Start: a COBOL DL/I program" (dli-quickstart),
-each run in CI; copy them rather than writing a host from memory. Pass the argument count
-first in every `CALL 'CBLTDLI'` (a C library cannot see it otherwise), and schedule with the
+each run in CI; copy them rather than writing a host from memory. GnuCOBOL programs need no
+argument count (the library reads it from the COBOL run time); a runtime that offers none (Micro
+Focus, Visual COBOL, ACUCOBOL-GT) needs it first in every `CALL 'CBLTDLI'` (the parmcount). Schedule with the
 data's representation: `OLIVIADB_RUNTIME_EBCDIC` for data as the mainframe wrote it,
 `OLIVIADB_RUNTIME_ASCII_BE` for GnuCOBOL's own ASCII data. Rust (`oliviadb-dli`), Java
 (`com.olivia-db:oliviadb-dli`) and Python (`oliviadb-dli`) bindings make the same calls.

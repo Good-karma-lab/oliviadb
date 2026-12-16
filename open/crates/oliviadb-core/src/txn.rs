@@ -117,6 +117,44 @@ impl Txn {
         TxnIter { base: db.iter(ts), writes: &self.writes, over: None, over_it: None, use_over: false, valid: false, codec: self.codec.as_deref(), upper: None }
     }
 
+    /// The last key in `[lo, hi)` visible to this transaction (the committed state at its read
+    /// version with its own writes on top), found backwards from `hi`: the work is the entries
+    /// at the end of the range that are deleted, not the range. Keys under a group route
+    /// ([`crate::route`]) are not read backwards: the caller checks [`Db::group_route`].
+    pub fn last_key_in(&self, db: &Db, lo: &[u8], hi: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut rev = db.iter_rev(self.read_ts);
+        rev.set_lower_bound(Some(lo.to_vec()));
+        rev.seek_before(Some(hi))?;
+        let mut w = self.writes.range::<[u8], _>((Bound::Included(lo), Bound::Excluded(hi))).rev();
+        let mut over = w.next();
+        loop {
+            #[cfg(feature = "test-iterator-work")]
+            if over.is_some() {
+                crate::iterator_work::visit();
+            }
+            let base = (rev.valid() && rev.key() >= lo).then(|| rev.key().to_vec());
+            match (base, over) {
+                (None, None) => return Ok(None),
+                (Some(b), Some((k, v))) if k.as_slice() >= b.as_slice() => {
+                    if k.as_slice() == b.as_slice() {
+                        rev.next()?;
+                    }
+                    if v.is_some() {
+                        return Ok(Some(k.clone()));
+                    }
+                    over = w.next();
+                }
+                (None, Some((k, v))) => {
+                    if v.is_some() {
+                        return Ok(Some(k.clone()));
+                    }
+                    over = w.next();
+                }
+                (Some(b), _) => return Ok(Some(b)),
+            }
+        }
+    }
+
     /// Commit the buffered writes as one batch; returns the commit version.
     pub fn commit(&mut self, db: &mut Db) -> Result<u64> {
         self.seek_epoch += 1;

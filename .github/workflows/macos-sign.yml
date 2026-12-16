@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # A dry run of the release's macOS signing and notarisation (OliviaDB/oliviadb#139), started by
-# hand: builds the x86_64 binaries, signs and notarises them with tools/macos/sign-notarize.sh,
+# hand: builds the x86_64 binaries on Linux (cargo-zigbuild), signs and notarises them with tools/macos/sign-notarize.sh,
 # and uploads nothing anywhere (no release, no tag).
 name: macos-sign
 on:
@@ -9,13 +9,19 @@ permissions:
   contents: read
 jobs:
   sign:
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build
-        run: cargo build --release --locked -p oliviadb-ops -p oliviadb-server -p oliviadb-dli-lib
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq zip llvm
+          rustup target add x86_64-apple-darwin
+          sh tools/macos/cross-tools.sh
+          echo "$HOME/.oliviadb-macos-tools/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.oliviadb-macos-tools/bin:$PATH"
+          sh tools/macos/cross-build.sh x86_64-apple-darwin
       - name: Sign and notarise
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -28,3 +34,4 @@ jobs:
           test -n "$MACOS_CERT_P12" || { echo "secrets missing"; exit 1; }
           mkdir -p dist/t && cp target/release/oliviadb target/release/oliviadb-server target/release/liboliviadb_dli.dylib dist/t/
           sh tools/macos/sign-notarize.sh dist/t
+          SIGNED=1 sh tools/macos/check-macho.sh x86_64-apple-darwin dist/t

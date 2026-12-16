@@ -246,3 +246,23 @@ async fn a_server_without_an_audit_log_refuses_the_view() {
     let (st, r) = call(a, "POST", LIST, "k-audit", Some(&json!({"principal": "agent-1"}))).await;
     assert_eq!(st, 503, "{r}");
 }
+
+/// OliviaDB/oliviadb#290: the audit line of a view has a `protocol`; `rows` of a query counts its
+/// rows, not its columns; a `teams` sent for a principal that has keys is logged as the request's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_line_counts_rows_not_columns_and_says_where_the_teams_came_from() {
+    let (a, sink) = start("rows", true).await;
+    seed(a).await;
+    let body = json!({"principal": "agent-1", "arguments": {"sql": "select entity, attr, value from memory.facts"}});
+    let (st, r) = call(a, "POST", "/v1/admin/memory/view/query", "k-audit", Some(&body)).await;
+    assert_eq!(st, 200, "{r}");
+    let rows = r["result"]["rows"].as_array().unwrap().len();
+    assert!(rows > 0 && r["result"]["columns"].as_array().unwrap().len() == 3, "{r}");
+    let narrowed = json!({"principal": "agent-1", "teams": [], "arguments": {}});
+    let (st, r) = call(a, "POST", LIST, "k-audit", Some(&narrowed)).await;
+    assert_eq!(st, 200, "{r}");
+    let lines: Vec<Value> = sink.lines().into_iter().filter(|l| l["event"] == "memory.view").collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!((&lines[0]["rows"], &lines[0]["protocol"]), (&json!(rows), &json!("http")), "{}", lines[0]);
+    assert_eq!((&lines[1]["teams"], &lines[1]["teams_from"]), (&json!([]), &json!("request")), "{}", lines[1]);
+}

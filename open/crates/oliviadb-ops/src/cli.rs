@@ -657,6 +657,12 @@ fn extract(a: &Args, out: &mut dyn Write) -> Result<i32, String> {
 
 fn load(a: &Args, out: &mut dyn Write, ingest: &oliviadb_dli::ingest::Ingest) -> Result<i32, String> {
     check_chunk(a)?;
+    // The input files are looked at before the store is opened: opening creates the store
+    // directory, and a load that cannot read its input must leave nothing behind
+    // (OliviaDB/oliviadb#290).
+    for p in [a.input.as_ref(), a.overflow.as_ref()].into_iter().flatten() {
+        std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
     let mut sys = open_system(&need(&a.store, "--store")?, &a.maps, &a.libs)?;
     let rt = if a.ascii { Runtime::ASCII_BE } else { Runtime::EBCDIC };
     match a.format.as_deref() {

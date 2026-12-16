@@ -78,6 +78,31 @@ fn a_good_reload_replaces_the_contents() {
     assert!(new.iter().all(|n| !old.iter().any(|o| o.0 == n.0)));
 }
 
+/// Root keys given out of key order (each root still followed by its own dependents) are
+/// accepted: the engine keeps its segments in key order, so the result is byte for byte the
+/// one that the same segments in key order give. The documented rule (`replace_records`:
+/// "hierarchic sequence" is the parent-before-child order of each root's subtree, not a sort
+/// of the roots) is therefore not a restriction on the order of the roots. Refs #366.
+#[test]
+fn root_keys_out_of_key_order_give_the_contents_of_key_order() {
+    let in_order = {
+        let vfs = SimVfs::new(5);
+        let mut sys = open(&vfs);
+        assert_eq!(replace(&mut sys, recs(1, 12)).unwrap(), 24);
+        contents(&mut sys)
+    };
+    let vfs = SimVfs::new(6);
+    let mut sys = open(&vfs);
+    // 12, 11, ... 1: every root's note follows it, the roots descend.
+    let shuffled: Vec<(usize, Vec<u8>)> = (1..=12u32).rev().flat_map(|i| [(0, cust(i)), (1, note(i))]).collect();
+    assert_eq!(replace(&mut sys, shuffled).unwrap(), 24);
+    assert_eq!(contents(&mut sys), in_order);
+    // The same through the check alone.
+    let st = sys.store("BANKDB").unwrap();
+    let again: Vec<(usize, Vec<u8>)> = [5u32, 2, 9, 1].iter().flat_map(|&i| [(0, cust(i)), (1, note(i))]).collect();
+    assert_eq!(sys.check_records(&st, again, RT, &[]).unwrap(), 8);
+}
+
 #[test]
 fn input_out_of_hierarchic_sequence_leaves_the_old_contents() {
     let vfs = SimVfs::new(2);

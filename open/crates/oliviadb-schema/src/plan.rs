@@ -81,6 +81,21 @@ impl Ctx<'_> {
     }
 }
 
+/// The value a node written before a required field was added reads for it: the type's empty
+/// value (docs/schema-language.md, Types), for an enum its first member.
+fn old_nodes_read(t: &Type) -> String {
+    match t {
+        Type::String { .. } | Type::Text => "\"\" (the empty string)".into(),
+        Type::Bytes(n) => format!("{n} zero bytes"),
+        Type::Int { .. } | Type::Float64 | Type::Decimal { .. } => "0".into(),
+        Type::Date => "1970-01-01 (the epoch)".into(),
+        Type::Timestamp => "1970-01-01T00:00:00Z (the epoch)".into(),
+        Type::Bool => "false".into(),
+        Type::Enum(m) => m.first().map_or("the first member".into(), |f| format!("{} (the first member)", f.name)),
+        Type::Ref { .. } => "an empty reference".into(),
+    }
+}
+
 fn tys(t: &Type) -> String {
     crate::canon::type_json(t).canonical()
 }
@@ -100,6 +115,20 @@ fn index_nodes(a: &Aggregate) -> BTreeMap<String, (Option<String>, &NodeType, u1
     }
     walk(&a.root, None, &mut i, &mut out);
     out
+}
+
+/// The storage group a type is in: its own `group`, else its parent's, else `primary`
+/// (spec/schema.md 4.10; names are compared without regard to case).
+fn effective_group(nodes: &BTreeMap<String, (Option<String>, &NodeType, u16)>, name: &str) -> String {
+    let mut cur = Some(name.to_string());
+    while let Some(n) = cur {
+        let Some((parent, t, _)) = nodes.get(&n) else { break };
+        if let Some(g) = &t.group {
+            return g.to_ascii_lowercase();
+        }
+        cur = parent.clone();
+    }
+    "primary".into()
 }
 
 /// Fields named by the old schema's profiles: (type path, field).
@@ -175,7 +204,10 @@ fn compare_fields(cx: &mut Ctx, what: &str, tp: &str, o: &NodeType, n: &NodeType
             ),
             (None, Some(b)) => cx.warn(
                 format!("field {what}.{}", b.name),
-                format!("added (number {k}; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated"),
+                format!(
+                    "added (number {k}; older versions read without it); nodes written before the change read {} for it, which looks like a real value; inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated; consider `optional` plus a `backfill` instead, so that absent is absent",
+                    old_nodes_read(&b.ty)
+                ),
             ),
             (Some(a), Some(b)) => {
                 // A reference whose `on delete` rule changes: the rule is applied when a node is
@@ -461,6 +493,17 @@ pub fn plan(old: &Schema, new: &Schema) -> Plan {
                         && c != *oc
                     {
                         cx.add(format!("node {tp}"), format!("code {oc:#06x} -> {c:#06x}"), true);
+                    }
+                    // Regrouping moves every stored node of the type to other keys: a layout change of
+                    // a deployed type, which is not a compatible schema change (spec/schema.md 4.5
+                    // and 4.10; regroup by unload and reload).
+                    let (og, ng) = (effective_group(&on, name), effective_group(&nn, name));
+                    if og != ng {
+                        cx.add(
+                            format!("node {tp}"),
+                            format!("storage group {og} -> {ng}: a layout change of a deployed type is not compatible; unload and reload the data with the new definition (`oliviadb extract`, `oliviadb load`)"),
+                            true,
+                        );
                     }
                     compare_node(&mut cx, &oa.name, &tp, ot, nt, &granted);
                 }

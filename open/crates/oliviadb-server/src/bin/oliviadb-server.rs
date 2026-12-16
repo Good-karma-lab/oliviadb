@@ -93,7 +93,7 @@ fn install_signal_handlers() {
 /// process exits with 128 plus the signal. A second signal ends it at once. Replaces the start-up
 /// handlers, which only log and exit, once the runtime runs.
 #[cfg(unix)]
-fn shutdown_on_signal(app: Arc<App>, grace: std::time::Duration) {
+fn shutdown_on_signal(app: Arc<App>, grace: std::time::Duration, dir: std::path::PathBuf) {
     use tokio::signal::unix::{SignalKind, signal};
     // The start-up handlers log and exit; the runtime's registration chains the handler it finds,
     // so they go first.
@@ -129,6 +129,11 @@ fn shutdown_on_signal(app: Arc<App>, grace: std::time::Duration) {
                 } else {
                     log_failure(format_args!("exiting: every request finished"));
                 }
+                // An orderly stop: the next start does not report a recovery (the marker is
+                // removed at the start, so a later kill -9 is not mistaken for this stop).
+                if let Err(e) = std::fs::write(clean_marker(&dir), b"") {
+                    log_failure(format_args!("cannot write the clean-shutdown marker: {e}"));
+                }
             }
             _ = term.recv() => log_failure(format_args!("second signal: exiting at once")),
             _ = int.recv() => log_failure(format_args!("second signal: exiting at once")),
@@ -136,6 +141,13 @@ fn shutdown_on_signal(app: Arc<App>, grace: std::time::Duration) {
         remove_ephemeral_dir();
         std::process::exit(code);
     });
+}
+
+/// The file an orderly stop leaves in the data directory (OliviaDB/oliviadb#296): it tells the
+/// next start that the write-ahead log it replays comes from a stop the server chose, not from
+/// kill -9 or a power cut.
+fn clean_marker(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("clean-shutdown")
 }
 
 fn die(m: String) -> ! {
@@ -295,7 +307,11 @@ fn main() {
     // The logs an unclean stop (kill -9, a power cut) leaves are replayed by the open above:
     // the operator sees that and what an incomplete last record cost.
     let rec = mem.state.with_tree(|db| db.recovery());
-    if rec.commits > 0 || rec.bytes_cut > 0 {
+    // The marker of an orderly stop is taken away now, before anything is served: from here on a
+    // stop without the next marker is an unclean one. After an orderly stop the replay is routine
+    // and is not reported; an incomplete last record is reported whatever the marker says.
+    let clean_stop = std::fs::remove_file(clean_marker(&cfg.dir)).is_ok();
+    if (rec.commits > 0 && !clean_stop) || rec.bytes_cut > 0 {
         oliviadb_server::elog!(
             "oliviadb-server: recovered {} commits from the write-ahead log after a stop that did not flush{}",
             rec.commits,
@@ -427,7 +443,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().unwrap_or_else(|e| die(format!("server runtime: {e}")));
     rt.block_on(async {
         #[cfg(unix)]
-        shutdown_on_signal(app.clone(), cfg.shutdown_grace);
+        shutdown_on_signal(app.clone(), cfg.shutdown_grace, cfg.dir.clone());
         if let Some(addr) = &cfg.resp_listen {
             let l = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| die(format!("{addr}: {e}")));
             oliviadb_server::elog!(

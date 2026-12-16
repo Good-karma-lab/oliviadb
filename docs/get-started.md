@@ -112,6 +112,11 @@ what to ask your coding agent.
 6. Optional: [give your agents memory](agent-memory.md#start-remember-recall-correct-ask-the-past-forget):
    remember, recall, correct, ask the past, erase a person; curl, Python, TypeScript and MCP.
 
+One default to know before you measure anything over HTTP: a caller is limited to 10,000
+requests a second per API key (20,000 per client address), logged when the server starts; past
+it the answer is 429 with `retry-after-ms`. The native protocol has no per-caller rate. Set
+`http_limits` to 0 for a benchmark or an internal service ([limits](limits.md)).
+
 Then: the [guides](guide-bank.md) (a banking application end to end, migrating from a
 relational database or from the mainframe), the [platforms and languages](platforms.md)
 OliviaDB runs on, and the [protocols](protocols.md) it speaks.

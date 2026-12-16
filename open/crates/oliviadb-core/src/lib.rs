@@ -11,7 +11,8 @@
 //! * [`vfs`] and [`sim`]: every byte of storage goes through a file-system trait that the
 //!   deterministic simulator implements with seeded fault injection.
 //!
-//! No dependencies outside the standard library.
+//! Dependencies: the standard library and `oliviadb-observe` (counters and spans, on the
+//! OpenTelemetry API crates); nothing else.
 
 pub mod clock;
 pub mod codec;

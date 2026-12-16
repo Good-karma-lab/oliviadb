@@ -251,3 +251,56 @@ profile none for service "none" {
     assert!(java.contains("public static OrderedField<Shelf, Double> weight()"));
     assert!(!java.contains(" secret() {\n            return new OrderedField") && !java.contains("open() {\n            return new"));
 }
+
+/// `update_checked` of the Rust client (OliviaDB/oliviadb#339) refuses what an update cannot
+/// write: the generated model lists its key, path, masked fields and child listings (`fixed`), the
+/// generated patch the fields the profile grants (`granted`) and their limits. Expected: the
+/// grant rules of `spec/sdk-dsl.md` 3 (an update changes only the fields it names).
+#[test]
+fn the_rust_model_and_patch_say_what_update_checked_may_write() {
+    let sc = oliviadb_schema::load(
+        r#"schema shelves version 1
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 count: int32
+  child Book [isbn: string(13)] unique { 1 title: string(80) }
+}
+profile app for service "app" {
+  get Shelf/{id}
+  get Shelf/{id}/Book/{n}
+  update Shelf/{id} fields(count)
+}
+"#,
+    )
+    .unwrap();
+    let opts = DslOptions { profile: Some("app".into()), ..Default::default() };
+    let rust: String = generate(&sc, Lang::Rust, &opts).unwrap().into_iter().map(|(_, t)| t).collect();
+    assert!(rust.contains("fn granted() -> Option<&'static [&'static str]> { Some(&[\"count\"]) }"), "{rust}");
+    assert!(rust.contains("fn field_limits() -> &'static [(&'static str, &'static str)] {"), "{rust}");
+    assert!(rust.contains("fn fixed(&self) -> Option<String> {"), "{rust}");
+    assert!(rust.contains("(&self.id, &self.path,)"), "{rust}");
+}
+
+/// A node written by an older layout shows no value for a field the code added as optional: the
+/// generated Rust model lists its optional fields, so the client reads them as absent, not as
+/// the type's default (OliviaDB/oliviadb#316; `spec/schema.md` 4.5).
+#[test]
+fn the_rust_model_lists_its_optional_fields() {
+    let sc = oliviadb_schema::load(
+        r#"schema shelves version 2
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 tier: string(10) optional
+}
+profile app for service "app" {
+  get Shelf/{id}
+}
+"#,
+    )
+    .unwrap();
+    let opts = DslOptions { profile: Some("app".into()), ..Default::default() };
+    let rust: String = generate(&sc, Lang::Rust, &opts).unwrap().into_iter().map(|(_, t)| t).collect();
+    assert!(rust.contains("const OPTIONAL: &'static [&'static str] = &[\"tier\"];"), "{rust}");
+}

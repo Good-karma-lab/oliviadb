@@ -118,6 +118,52 @@ mod signals {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// POST /v1/state/put, so that the agent-state tree's write-ahead log holds commits (the
+    /// recovery line reports that tree's replay).
+    fn remember(port: u16, step: &str) {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = format!(r#"{{"namespace": ["notes"], "key": "{step}", "value": {{"text": "a thing happened"}}}}"#);
+        let req = format!(
+            "POST /v1/state/put HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = String::new();
+        let _ = s.read_to_string(&mut got);
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    }
+
+    /// OliviaDB/oliviadb#296: the recovery line is for an unclean stop. After a SIGTERM that let
+    /// the requests finish, the next start replays its log without the line; after kill -9 it
+    /// prints it, and the marker of the orderly stop does not outlive the start that read it.
+    #[test]
+    fn the_recovery_line_is_printed_after_an_unclean_stop_only() {
+        let d = dir("recovery");
+        let run = |name: &str, stop: &dyn Fn(&mut Child)| -> String {
+            let log = d.join(format!("{name}.log"));
+            let (mut child, port) = start(&d, || Stdio::from(std::fs::File::create(&log).unwrap()), "");
+            remember(port, name);
+            stop(&mut child);
+            let _ = child.wait();
+            std::fs::read_to_string(&log).unwrap()
+        };
+        let term = |c: &mut Child| signal(c, libc::SIGTERM);
+        let kill = |c: &mut Child| signal(c, libc::SIGKILL);
+        let first = run("first", &term);
+        assert!(first.contains("exiting: every request finished"), "{first}");
+        assert!(d.join("data/clean-shutdown").exists());
+        // Second start after the clean stop: the log is replayed, no line; then it is killed.
+        let second = run("second", &kill);
+        assert!(!second.contains("recovered"), "after an orderly stop: {second}");
+        assert!(!d.join("data/clean-shutdown").exists(), "the marker outlives the start that read it");
+        // Third start after kill -9: the line.
+        let third = run("third", &term);
+        assert!(third.contains("recovered") && third.contains("commits from the write-ahead log"), "after kill -9: {third}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A server started from a shell that then goes away: SIGHUP (the terminal closes),
     /// SIGPIPE, and a log pipe whose reader has closed must not end it or stop it serving.
     #[test]

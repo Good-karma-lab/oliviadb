@@ -523,6 +523,18 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   version), `list(collection)` (a page; `after`, `to`, `prefix`, `limit`; give a page's `next`
   back as `after` for the next one), `lookup(Index.name(parts))` (a `unique` index gives the
   record's root or none, another index every hit: pages of the server are followed with `next` until there is none, so 150 hits are 150, not the first 100; Rust 0.5.4. Where a client's `lookup` still returns only the first page, use its page call (`after`, `limit`) and give `next` back), `search` where the profile grants it.
+* **Several pages and `as_of`.** `list_all`/`listAll`/`pages`/`iter`, `Page.following`/`next`/
+  `continue_after`, `count`, `sum`, `min`, `max` and `Lookup::count` read every page after the
+  first at the first page's version, so the pages are one snapshot. A profile that does not
+  say `as_of allowed` (the default `consistency strong`) answers that with `403 ... does not
+  allow reads as of a time`: from 0.5.5 every client then reads the page again without `as_of`
+  and the following pages are not pinned either, so the walk sees the data as they change (an
+  `as_of` you give yourself is never dropped; the Java client does this already). To
+  ask for it from the start and save the refused request, pass `snapshot: false` (`snapshot=False`
+  in Python, `listAll` and `pages` in TypeScript; Rust: `list(..).pages()`, which never pins; Java: `list(..).pages()`, which does not pin). Test a paging loop with a fixture of more than
+  one page on a profile without `as_of allowed`: with one page it passes, and fails in production
+  once the collection grows. A tree read cut at 1000 nodes continues with `list(path, after=cut.next,
+  as_of=version)`: give the `as_of` only to a profile that allows it, else leave it out.
 * **Cut trees.** A tree read stops at 1000 nodes, and `each(n)` keeps `n` children of every
   listing; the listings either cut are named with the position to go on from. Java:
   `Children.page(account.entries())` (a `Page` whose `next()` goes to `afterNext`). Rust:
@@ -611,6 +623,11 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   condition that the node is unchanged since the read; when another writer came first the server
   answers 412 and the transaction runs again, at most three times. In Python, `with db.txn()`
   runs once; `db.run_txn(f)` retries.
+  The function may change only what an update can write: an optional field set to nothing is cleared;
+  a change to a key, a path, a child listing or a masked field is refused with an error instead of being
+  dropped (Rust: `Model::fixed`, generated; TypeScript: the model's ungranted properties are `readonly`),
+  and, in Rust, a field the profile's patch does not grant, or a value that breaks a field's limit, is
+  refused before anything is sent.
   For Java, `t.check(account, w -> w.status(LedgerStatus.OPEN))` checks the value the
   transaction sees, without a prior read. A failed field check is not retried. A numeric add
   result can also be the key of a later insert (the generated `NewFields` supplies just the
@@ -650,6 +667,31 @@ native protocol; the change stream's batches are HTTP requests, so `watch` uses 
   without `limit` asks for the profile's `list ... limit N`; a `limit` above it is refused by the
   client before anything is sent (`Error::Config` in Rust, `RequestRefusedError` in TypeScript
   and Python).
+* **Transaction functions may run again.** `txn`, `run_txn` and their async forms run the
+  function again after a 412 of `unchanged_since` or `update_checked`, so side effects (mail,
+  files, metrics) belong after the call returns. The run's number is `t.attempt` (`attempt()` in
+  Rust and Java, `Txn.attempt` in Python, `t.attempt` in TypeScript), and the number of reruns is
+  a setting of the call (`txn_with(retries, f)`, `txnValue(f, retries)`, `retries=`,
+  `{ retries }`; `0`: one run). `t.get` is a plain read of the newest version, not part of the
+  transaction: only `unchanged_since` or `update_checked` make the commit depend on it. The
+  `with db.txn()` form of Python runs its block once and never retries.
+* **Async transactions.** A function given to a sync API must be a plain function: Python refuses
+  one that returns a coroutine (`lambda t: post(t)` with an `async def`) with `TypeError`
+  instead of committing no operations, and a blocking `t.get` on the event loop's own thread
+  raises instead of deadlocking (`await t.get_async(p)`). Java's `txnValueAsync` runs the
+  function on a thread pool of the library (or the `Executor` given), never on the JVM's common
+  pool. Rust's `List::stream_async()` is a stream (`next().await`), not a blocking iterator.
+* **Committed, results omitted.** When a native answer to a transaction has `results_omitted` the
+  write is applied: Java's `txn` returns normally and `Bound.value()` throws
+  `OutcomeUnknownException` (never retried); do not send the transaction again, read the data.
+* **A path names its type.** A typed path built from text (`Path.from_text`, `Path.fromText`,
+  `Path.of`) must name the type it is used as, level by level (`Customer/C1/Account/A1`); a path
+  taken from a request body that names another type or level is refused by the client before
+  anything is sent. A write (update, delete) cannot address an ordered child by position
+  (`Twin::At`, `Twin.at`, `{ at: n }`, `Twin(at=n)`): it is whichever child is n-th when the write
+  arrives, so two concurrent "delete the first note" delete two notes. Read the child and give
+  its ordinal. A listing's `where` encodes a timestamp and a decimal as `check` and writes do
+  (Python: `...000000Z`, no exponent; a naive `datetime` is refused).
 * **Watch** (`watch` grants): `watch(path)` gives a batch of changes after `from` (`now` by
   default, `start`, or a position a batch gave) with the position after them, over HTTP; over
   the native protocol the changes stream as they come (`stream()`, `watchStream`,
@@ -691,8 +733,13 @@ point for Python callers that passed `None`.
 null. A `Patch` with nothing given is refused too. Callers that passed `None` meaning "not
 given" must stop passing it.
 
-**Async code.** The clients block the calling thread; async programs have an adapter that runs
-each request on a worker thread, so the event loop is never blocked:
+**Async code.** The blocking clients block the calling thread, and async programs do not call
+them directly. What an async program uses depends on the transport: over the **native protocol**
+the async clients are multiplexed on the event loop and hold **no thread per call** (Rust
+`AsyncNative`, Python `AsyncNativeClient`, Java `sendAsync()`, TypeScript's promises: next
+paragraph); over **HTTP** the adapter below runs each request on a worker thread, so the event
+loop is never blocked. Do not wrap the typed clients in `spawn_blocking`, `asyncio.to_thread` or
+`Schedulers.boundedElastic()` yourself.
 
 | | Python | Rust (feature `async`) | TypeScript | Java |
 | --- | --- | --- | --- | --- |
@@ -720,7 +767,7 @@ way out) and `AsyncDb::run` holds one thread of tokio's blocking pool per call; 
 runs each call on a thread of the default executor (`min(32, cpu + 4)`). Tests: 1000 concurrent
 typed calls on a live server, on two Rust worker threads with the blocking pool occupied
 (`tests/generated/async_load.rs`), and on an executor that refuses every job in Python
-(`tests/test_aio_load.py`). TypeScript's builders are `async` and need no thread.
+(`tests/test_aio_load.py`). TypeScript's builders are `async` and need no thread. In Java the native client's `sendAsync()` and `txnAsync` hold no thread either (2,000 requests in flight on one connection leave the thread count unchanged), so a reactive caller needs no `boundedElastic` wrapper around them.
 
 **Tracing.** Every client can send a W3C `traceparent` (Trace Context, section 3.2) per request,
 so that the server's spans are children of the caller's span, and tells a hook of each call when
@@ -835,12 +882,14 @@ sent:
 |---|---|---|
 | Java | `New` values and `Patch` sets (an `add` is a delta, checked by the server on the result) | `--validation`: Jakarta Bean Validation annotations on the components of `New` (`@Size(max = 20)`, `@Digits(integer = 16, fraction = 2)`, `@Min`/`@Max` of the small integer types, `@NotNull` of the required fields), so Spring's `@Valid` works on a request that carries them. Add `jakarta.validation:jakarta.validation-api` to the project |
 | Python | `encode_fields` of inserts and patch sets (`dsl.check_limit`) | each field of the generated tables has `limit="string(20)"`, and the `New` class annotates its fields with `typing.Annotated` metadata of `oliviadb.constraints` (`Annotated[str, MaxLen(20)]`, `Digits(18, 2)`, `Ge`/`Le` of an integer's range): pydantic enforces `MaxLen`, `Ge`, `Le` when `annotated-types` is installed |
-| TypeScript | `encodeFields` (`checkLimit`) | each field description has `limit: "string(20)"`, and `New<Type>Schema` is the JSON Schema (draft 2020-12) of the new node's JSON form (`maxLength`, `pattern` of a decimal's fraction digits, `minimum`/`maximum`, `x-oliviadb-limit` with the exact limit). An optional field also accepts `null`; a 64-bit integer (and a `uint32`) is a decimal string or a number within 2^53 (no bound is written as a number a JavaScript number would round), so the schema accepts the values the server accepts; the range of the string form is checked by the server |
+| TypeScript | `encodeFields` (`checkLimit`) | each field description has `limit: "string(20)"`, and `New<Type>Schema` is the JSON Schema (draft 2020-12) of the new node's JSON form (`maxLength`, `pattern` of a decimal's fraction digits, `minimum`/`maximum`, `x-oliviadb-limit` with the exact limit). An optional field also accepts `null`; a 64-bit integer (and a `uint32`) is a decimal string or a number within 2^53 (no bound is written as a number a JavaScript number would round), so the schema accepts the values the server accepts; the range of the string form is checked by the server. A `decimal(p,s)` is a string of at most `p-s` integer digits and `s` fraction digits; a variant is the enum's members and a `oneOf` of its cases, each with its own fields. Properties are named as the generated interface names them (camel case); `x-oliviadb-field` on each carries the field's wire name (snake case), for a validator of the request body |
 | Rust | `New` values and `Patch` sets (`NewNode::validate()`, `oliviadb::dsl::check_limits`); a required field is a non-`Option` type, so it cannot be missing | each `New*` and `*Patch` lists its limits (`limits()`); derive-style validator integrations are open |
 
 `@Size(max = 20)` counts characters, the server bytes: a string that breaks the annotation
 breaks the server's limit too, but not the other way round, so the annotation is the cheap first
-test and the client's own check, which counts bytes, the exact one. A JSON Schema for a request
+test and the client's own check, which counts bytes, the exact one. The same holds for `maxLength`
+of the generated JSON Schema: it is a lower bound, a string it accepts may still exceed the
+byte limit (`x-oliviadb-limit` names the exact one). A JSON Schema for a request
 DTO is written the same way: `maxLength` for `string(n)` (characters; use the byte limit with
 a `pattern` or the client check when text may be non-ASCII), `multipleOf` and `maximum` for
 decimals, `minimum` and `maximum` for integers; the limits are in `oliviadb schema json FILE`

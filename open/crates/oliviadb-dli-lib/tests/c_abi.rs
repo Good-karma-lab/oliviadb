@@ -320,3 +320,51 @@ fn fixed_arity_callers() {
     assert!(out.status.success() && text.contains("ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A GnuCOBOL program calls CBLTDLI and CEETDLI with no argument count first: the library takes
+/// the count of each `CALL` from the COBOL run time (`cob_get_num_params`, found with dlsym), and
+/// the program gets the statuses it gets with the count first (IMS's optional parmcount). Before
+/// the library asked the COBOL run time, a call with no count was read to the first NULL
+/// pointer, which a COBOL `CALL` does not pass: the arguments were wrong and every call failed.
+/// Expected statuses are IMS's (Messages and Codes, Volume 4, "DL/I status codes": blank for a
+/// successful call, GE segment not found, GB end of the database). Skipped without `cobc`
+/// (docs-snippets, CI's quickstart job, runs a GnuCOBOL program on every platform).
+#[test]
+fn gnucobol_calls_need_no_argument_count() {
+    let Ok(v) = Command::new("cobc").arg("--version").output() else {
+        eprintln!("no GnuCOBOL (cobc): test skipped");
+        return;
+    };
+    if !v.status.success() {
+        return;
+    }
+    let crate_dir = Path::new(oliviadb_dli_ffi::SOURCE_DIR);
+    let lib = lib_dir();
+    let want = "ISRT   \nISRT   \nISRT   \nGU      K002second          \nGU   GE\nGU      K002second          \nGN      K003third           \nGN   GB\nDLET   \nGU   GE\n";
+    for variant in ["nocount", "withcount"] {
+        let d = tmp(variant);
+        let exe = executable(&d, "prog");
+        let st = Command::new("cobc")
+            .current_dir(&d)
+            .arg("-x")
+            .arg("-o")
+            .arg(&exe)
+            .arg(crate_dir.join("tests/c/cobol_host.c"))
+            .arg(crate_dir.join(format!("tests/cobol/{variant}.cbl")))
+            .arg("-I")
+            .arg(crate_dir.join("include"))
+            .arg("-L")
+            .arg(&lib)
+            .arg("-loliviadb_dli")
+            .arg("-Q")
+            .arg(format!("-Wl,-rpath,{}", lib.display()))
+            .status()
+            .unwrap();
+        assert!(st.success(), "cobc failed for {variant}");
+        let out = Command::new(&exe).arg(d.join("db")).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{variant}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(text, want, "{variant}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

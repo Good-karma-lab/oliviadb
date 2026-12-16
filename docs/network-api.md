@@ -393,7 +393,12 @@ request selector; passing it gives 422.
   "before", "after", "layout"}`, the fields typed as reads show them, each side decoded by
   its writer's layout, the change under the path and what is under it, under the
   caller's profile (a `watch` grant on every path; fields, rows and masks as for reads; a
-  change only hidden fields made is not reported). Positions are
+  change only hidden fields made is not reported). A path that matches no `watch` grant, or
+  names no node (a key `*` written as a literal, `%2A`, matches nothing a wildcard would), is
+  accepted as it stands and answers no change: the server does not refuse it or say so, so the clients check the part
+  they can: the Java, Python, TypeScript and Rust clients refuse a literal `%2A` level
+  (with generated code of `oliviadb codegen` 0.5.4 or later, `Customer.any().accounts().any()`
+  names the wildcard). Positions are
   `agg_<version>[_<ordinal>]` (after a whole commit, or after one of its records), the
   same on both copies of an HA pair (the journal record ships with the commit), and
   `key` is the same for the same change on both.

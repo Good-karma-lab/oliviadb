@@ -340,3 +340,51 @@ fn the_runner_reaches_a_server_on_127_0_0_1_through_localhost() {
     let r = api.call("GET", "/v1/aggregates/Customer?limit=1", None);
     assert!(r.is_ok(), "{r:?}");
 }
+
+/// OliviaDB/oliviadb#296: a resumed import whose last run was cut between the write of a record and
+/// the line number in the resume file gets 409 for that record. When the stored node is what the
+/// line says, the line was imported before (not refused); when it differs, the refusal stands.
+#[test]
+fn a_resumed_import_takes_a_409_for_a_stored_identical_node_as_imported() {
+    let src_url = start_server("src-resume409");
+    let dst_url = start_server("dst-resume409");
+    let mut src = HttpApi::new(&src_url, "k-writer", None).unwrap();
+    for i in 1..=4 {
+        src.call(
+            "POST",
+            &format!("/v1/aggregates/Customer/C{i:02}"),
+            Some(&json!({"fields": {"name": format!("User {i}"), "branch": "B1", "tax_id": format!("TAX00000{i:02}")}})),
+        )
+        .unwrap();
+    }
+    let tmp = std::env::temp_dir().join(format!("oliviadb-ndjson-resume409-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ndjson = tmp.join("c.ndjson");
+    let resume = tmp.join("c.resume");
+    let mut out = std::fs::File::create(&ndjson).unwrap();
+    export(&mut src, &ExportOptions { aggregate: "Customer".into(), tree: false, page: 10, ..ExportOptions::default() }, &mut out).unwrap();
+    let mut dst = HttpApi::new(&dst_url, "k-writer", None).unwrap();
+    let opts = ImportOptions { mode: ImportMode::Insert, parallel: 2, resume: Some(resume.clone()), ..ImportOptions::default() };
+    let first = import_file(&mut dst, &ndjson, &opts, &mut |_| {}).unwrap();
+    assert_eq!((first.imported, first.refused.len()), (4, 0));
+    // The run was cut: the resume file lost the last two line numbers (the records are stored).
+    let text = std::fs::read_to_string(&resume).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| !matches!(*l, "3" | "4")).collect();
+    std::fs::write(&resume, kept.join("\n") + "\n").unwrap();
+    let again = import_file(&mut dst, &ndjson, &opts, &mut |_| {}).unwrap();
+    assert_eq!((again.total, again.imported, again.skipped, again.refused.len()), (4, 0, 4, 0), "{:?}", again.refused);
+    // The resume file has them again: the next run skips them without a request.
+    let third = import_file(&mut dst, &ndjson, &opts, &mut |_| {}).unwrap();
+    assert_eq!((third.skipped, third.refused.len()), (4, 0));
+    // A stored node that is not what the line says stays a refusal.
+    let put = tmp.join("put.ndjson");
+    std::fs::write(&put, json!({"path": "Customer/C03", "fields": {"name": "Changed", "branch": "B1", "tax_id": "TAX0000003"}}).to_string() + "\n").unwrap();
+    import_file(&mut dst, &put, &ImportOptions { mode: ImportMode::Put, ..ImportOptions::default() }, &mut |_| {}).unwrap();
+    let text = std::fs::read_to_string(&resume).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| *l != "3").collect();
+    std::fs::write(&resume, kept.join("\n") + "\n").unwrap();
+    let last = import_file(&mut dst, &ndjson, &opts, &mut |_| {}).unwrap();
+    assert_eq!((last.skipped, last.refused.len(), last.refused.first().and_then(|r| r.status)), (3, 1, Some(409)), "{:?}", last.refused);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

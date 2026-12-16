@@ -241,8 +241,10 @@ change streams (one reader), DL/I programs (`Program`, `DliProgram`: one thread 
 `System` / `OliviaDbSystem` is shared). A native connection that ended (restart, failover) is not
 reconnected: on a connection error check `is_closed()` / `isClosed()` / `closed`, connect again,
 resend reads, and read before resending a write. Close the native client at shutdown (Node.js
-keeps running while it is open). Blocking calls from async code: Rust `spawn_blocking`, Python
-`asyncio.to_thread`. Spring: a transaction belongs to the thread that began it. Details: docs
+keeps running while it is open). Async code: use the async native clients (Rust `AsyncNative` /
+`AsyncDb::native` with `send_async()`, Python `AsyncNativeClient` / `AsyncDb.native`, Java
+`sendAsync()`, TS promises): one connection, no thread per call, so no `spawn_blocking`,
+`asyncio.to_thread` or `boundedElastic` wrapper; those are for HTTP clients and DL/I only. Spring: a transaction belongs to the thread that began it. TLS clients of other languages: the server speaks TLS 1.3 only; .NET on macOS needs .NET 10 with `System.Net.Security.UseNetworkFramework=true` and `X509Certificate2.CreateFromPem(File.ReadAllText(ca))` for a CA-only PEM (docs page "Connect"). Details: docs
 page "Client libraries", "Concurrency and lifecycle".
 
 **Spring Boot** (`com.olivia-db:oliviadb-spring-boot-starter`; docs page "Spring Boot"). Typed
@@ -514,7 +516,7 @@ expect 422. `"proposals": false` switches it off.
 
 | Answer | Meaning | What the code does |
 |---|---|---|
-| 429 `rate-limited`, `Retry-After` | over 1,000 requests/s from one address or 500/s of one caller (`http_limits`) | wait `Retry-After` seconds, send the same request again |
+| 429 `rate-limited`, `Retry-After`, `retry-after-ms` | over 20,000 requests/s from one address (bursts of 40,000) or 10,000/s of one caller (bursts of 20,000); `http_limits` (0: no limit, for a benchmark or an internal service); logged at start | wait `retry-after-ms` (the exact wait; `Retry-After` is whole seconds, at least 1), send the same request again |
 | 503 `busy` (`retryable: true`) | more than 256 requests in work; or 503 `unavailable` on an HA standby (names the primary) | back off and retry; to the named primary for `unavailable` |
 | 504 `outcome-unknown` | committed on the primary, not confirmed in time | read before writing again (REMEMBER is idempotent per `step_id`) |
 | 413 | body over 1 MiB, or `txn-too-large` (over the profile's `max N records`, or 256 records / 4 MiB per transaction: `txn_limits`) | split the request or the transaction |

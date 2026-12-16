@@ -1,0 +1,194 @@
+# Explicit exceptions to tools/api_parity.py. Each line is one of
+#   engine NAME -> oliviadb_fn      the engine entry point is that C ABI function (names differ)
+#   engine NAME ! reason            the engine entry point has no C ABI function, on purpose
+#   python|java NAME ! reason       the C ABI function is not wrapped by that binding
+# A line that stops being true (the thing is gone, or now matches) fails the check: delete it.
+# Reasons are statements of fact about the design; 'gap' means it should be wrapped and is not.
+
+engine any_pending ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine applied_changes_since ! replication reads of the enterprise tools (Rust types: Lag, AppliedChange); not exposed to C hosts
+engine apply_changes -> oliviadb_apply_capture_log
+engine bind_layout -> oliviadb_set_segment_layout
+engine bound_layout ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine cached_store ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine check_records -> oliviadb_replace_records
+engine check ! consistency check of a database (oliviadb check) with a Rust report type; not a library entry point
+engine clear_database ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine clear_freeze ! freeze state of the operational tools (oliviadb freeze, thaw); not a library entry point
+engine commit_multi ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine dataset -> oliviadb_dataset_read_v
+engine dataset_fixed -> oliviadb_dataset_read
+engine dataset_form ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine dataset_ns ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine db_at ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine db_count ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine db_index ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine db_mut ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine dbd ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine dd_dataset ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine default_in ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine default_layout ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine define_dbd -> oliviadb_define
+engine define_psb -> oliviadb_define
+engine define_schema ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine deploy_schema ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine deploy_schema_step ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine deployed_schema ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine export_database -> oliviadb_export
+engine export_database_layouts -> oliviadb_export_layouts
+engine extract_text ! text unload and load of the command line tool (oliviadb extract, oliviadb load); not a library entry point
+engine fast_path ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine finish_load ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine for_each_record -> oliviadb_export_records
+engine frozen ! freeze state of the operational tools (oliviadb freeze, thaw); not a library entry point
+engine group_syncs ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine haldb ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine import_database -> oliviadb_import
+engine import_database_with -> oliviadb_import
+engine last_version ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine layout_by_digest ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine layout_by_number ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine layout_in ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine layout_source_text ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine layouts ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine load_chunk ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine load_library_through_ir ! test hook that loads a library through the IR; oliviadb_load_library is the entry point
+engine load_records ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine load_records_keys ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine load_text ! text unload and load of the command line tool (oliviadb extract, oliviadb load); not a library entry point
+engine load_text_with ! text unload and load of the command line tool (oliviadb extract, oliviadb load); not a library entry point
+engine loader ! loading building blocks that take a Store and Rust record vectors; the C ABI loads through oliviadb_import, oliviadb_load_hd_unload and oliviadb_replace_records
+engine locks ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine lp_key ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine migration_step ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine need_dbd ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine need_psb ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine notes ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine now_millis ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine open_mapped_stores ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine open_with_clock ! opens with an injected Clock; for tests of the Rust crate
+engine partitions ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine psb ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine put_dataset -> oliviadb_dataset_write_v
+engine put_dataset_fixed -> oliviadb_dataset_write
+engine record_snap ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine replica_lag ! replication reads of the enterprise tools (Rust types: Lag, AppliedChange); not exposed to C hosts
+engine require_extension ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine schedule_psb ! takes an already parsed Psb (Arc); the C ABI schedules by PSB name (oliviadb_schedule)
+engine sequential_store ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine set_default_layout ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+engine set_fast_path ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine set_haldb ! extension hooks of the enterprise library (trait objects); the C ABI reports and sets them through oliviadb_extensions, oliviadb_define_partitions and oliviadb_set_haldb_control
+engine set_layout_tree ! schema deployment and migration, driven by the oliviadb command line tool; the C ABI takes DBD source through oliviadb_define
+engine source_position ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine store ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine store_path ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine take_snaps ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine wrap_segment_data ! engine accessor or building block that hands out Rust types (Arc, &Db, Store, Snap); a C host works through programs and the whole-database calls
+engine writer_layout ! layout registry reads and defaults, used by the engine's own calls and by oliviadb_export_layouts; the C ABI sets what a program needs (oliviadb_register_layout, oliviadb_set_segment_layout, oliviadb_set_write_layout)
+
+python oliviadb_AIBTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+python oliviadb_ASMTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+python oliviadb_CBLTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+python oliviadb_CEETDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+python oliviadb_PLITDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+python oliviadb_apply_capture_log ! not wrapped yet (gap)
+python oliviadb_clear_dds ! not wrapped yet (gap)
+python oliviadb_dataset_read ! not wrapped yet (gap)
+python oliviadb_dataset_read_v ! not wrapped yet (gap)
+python oliviadb_dataset_write ! not wrapped yet (gap)
+python oliviadb_dataset_write_v ! not wrapped yet (gap)
+python oliviadb_declare_compression_only ! not wrapped yet (gap)
+python oliviadb_define_partitions ! not wrapped yet (gap)
+python oliviadb_dli_call ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+python oliviadb_export ! not wrapped yet (gap)
+python oliviadb_export_json ! not wrapped yet (gap)
+python oliviadb_export_layouts ! not wrapped yet (gap)
+python oliviadb_extensions ! not wrapped yet (gap)
+python oliviadb_from_ebcdic ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+python oliviadb_import ! not wrapped yet (gap)
+python oliviadb_load_hd_unload ! not wrapped yet (gap)
+python oliviadb_load_msdbinit ! not wrapped yet (gap)
+python oliviadb_local_backout ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_call ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_close ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_connect ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_mask_init ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_mask_len ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_outcome ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_reconnect ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_schedule ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_sync ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_local_term ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+python oliviadb_mask_init ! not wrapped yet (gap)
+python oliviadb_register_index_exit ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_register_layout ! not wrapped yet (gap)
+python oliviadb_register_mask ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_register_partition_selector ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_register_partition_selector2 ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_register_randomizer ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_register_randomizer2 ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_retain_versions_from ! not wrapped yet (gap)
+python oliviadb_schedule_at ! not wrapped yet (gap)
+python oliviadb_schedule_batch ! not wrapped yet (gap)
+python oliviadb_set_argc ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+python oliviadb_set_bmp ! not wrapped yet (gap)
+python oliviadb_set_current ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+python oliviadb_set_haldb_control ! not wrapped yet (gap)
+python oliviadb_set_layout_registration ! not wrapped yet (gap)
+python oliviadb_set_lock_level ! not wrapped yet (gap)
+python oliviadb_set_online ! not wrapped yet (gap)
+python oliviadb_set_program_name ! not wrapped yet (gap)
+python oliviadb_set_resolver ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+python oliviadb_set_segment_layout ! not wrapped yet (gap)
+python oliviadb_set_unavailable ! not wrapped yet (gap)
+python oliviadb_set_write_layout ! not wrapped yet (gap)
+python oliviadb_to_ebcdic ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+python oliviadb_version_at ! not wrapped yet (gap)
+java oliviadb_AIBTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+java oliviadb_ASMTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+java oliviadb_CBLTDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+java oliviadb_CEETDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+java oliviadb_PLITDLI_va ! variadic IMS call-name entry for C and COBOL hosts; a binding calls oliviadb_call with explicit arguments instead
+java oliviadb_apply_capture_log ! not wrapped yet (gap)
+java oliviadb_clear_dds ! not wrapped yet (gap)
+java oliviadb_dataset_read ! not wrapped yet (gap)
+java oliviadb_dataset_read_v ! not wrapped yet (gap)
+java oliviadb_dataset_write ! not wrapped yet (gap)
+java oliviadb_dataset_write_v ! not wrapped yet (gap)
+java oliviadb_declare_compression_only ! not wrapped yet (gap)
+java oliviadb_dli_call ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+java oliviadb_export ! not wrapped yet (gap)
+java oliviadb_export_layouts ! not wrapped yet (gap)
+java oliviadb_extensions ! not wrapped yet (gap)
+java oliviadb_from_ebcdic ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+java oliviadb_import ! not wrapped yet (gap)
+java oliviadb_load_hd_unload ! not wrapped yet (gap)
+java oliviadb_load_msdbinit ! not wrapped yet (gap)
+java oliviadb_local_backout ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_call ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_close ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_connect ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_mask_init ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_mask_len ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_outcome ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_reconnect ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_schedule ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_sync ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_local_term ! client mode of the C library (local-socket connection for C hosts); the binding connects through oliviadb_connect
+java oliviadb_pcb_address ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+java oliviadb_register_index_exit ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_register_mask ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_register_partition_selector ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_register_partition_selector2 ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_register_randomizer ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_register_randomizer2 ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_retain_versions_from ! not wrapped yet (gap)
+java oliviadb_set_argc ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+java oliviadb_set_bmp ! not wrapped yet (gap)
+java oliviadb_set_current ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers
+java oliviadb_set_dd ! not wrapped yet (gap)
+java oliviadb_set_lock_level ! not wrapped yet (gap)
+java oliviadb_set_resolver ! registers a C callback or caller-owned buffer; no callback bridge in this binding yet
+java oliviadb_set_unavailable ! not wrapped yet (gap)
+java oliviadb_to_ebcdic ! C-host plumbing (current program, raw PCB address, in-place conversion); the binding keeps its own buffers

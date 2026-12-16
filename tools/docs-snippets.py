@@ -39,7 +39,8 @@ FILE in GROUP's directory; each group is then run:
   OLIVIADB_VERSION is their version) and liboliviadb_dli_jni in the target directory, else it is
   SKIPPED, said loudly.
   guide-sql (the SQL projection page) starts `oliviadb-sql-server` and needs `psql` (package
-  postgresql-client).
+  postgresql-client). guide-compare (the comparison page) starts a server with an `sql` section
+  and needs `psql` too.
 * app-rust, app-java, app-js, app-python: the Get started application in each language, on the
   typed code the `start` group's 08-typed.sh generated, built and run as the typed-* groups
   (below) against the server the `start` group left running.
@@ -281,8 +282,8 @@ def group_script(name, files, d, target):
                 (home / f.name).symlink_to(f)
         (home / "oliviadb_dli.h").symlink_to(ROOT / "open/crates/oliviadb-dli-ffi/include/oliviadb_dli.h")
         env["OLIVIADB_HOME"] = str(home)
-    if name == "guide-sql" and not shutil.which("psql"):
-        sys.exit("docs-snippets: guide-sql needs psql (package postgresql-client), which is not installed")
+    if name in ("guide-sql", "guide-compare") and not shutil.which("psql"):
+        sys.exit(f"docs-snippets: {name} needs psql (package postgresql-client), which is not installed")
     if name != "start" and any(f.endswith(".py") for f in files) and not py:
         print(f"docs-snippets: *** {name} SKIPPED: its scripts run Python on the client, OLIVIADB_SDK_PYTHON is not set ***")
         return False

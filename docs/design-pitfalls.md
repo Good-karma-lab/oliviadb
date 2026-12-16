@@ -255,7 +255,7 @@ regenerated.
 
 <!-- test: schema-pitfalls/02-plan.out -->
 ```text
-warn    field Account.limit_amount: added (number 4; older versions read without it); inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated
+warn    field Account.limit_amount: added (number 4; older versions read without it); nodes written before the change read 0 for it, which looks like a real value; inserts that do not give it are refused, so clients of the older version cannot insert until they are regenerated; consider `optional` plus a `backfill` instead, so that absent is absent
 plan accepted
 ```
 

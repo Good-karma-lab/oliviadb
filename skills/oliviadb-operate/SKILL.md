@@ -206,8 +206,8 @@ unfreeze --server ADDR`); not clean: restore.
 ## 6. Limits and sizing
 
 Defaults and keys (docs page "Limits", spec "server-limits"): `http_limits` (1,024
-connections, 256 per address; 1,000 requests/s per address with bursts of 2,000, 500/s per
-caller with bursts of 1,000 → 429 with `Retry-After`; 256 requests in work, 5 s wait → 503
+connections, 256 per address; 20,000 requests/s per address with bursts of 40,000, 10,000/s per
+caller with bursts of 20,000, logged at start → 429 with `Retry-After` and `retry-after-ms`; 256 requests in work, 5 s wait → 503
 `busy`; TLS handshake and head 10 s, body 60 s, idle 60 s; 0 disables a count), `native_limits`
 (1,024 connections, 256 per address, `max_streams` 1,024, handshake 10 s, idle 300 s),
 `txn_limits` (256 records and 4 MiB per transaction; 16 records for `txn scope cross` without

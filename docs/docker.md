@@ -289,6 +289,16 @@ docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.5 --format '{{ json
 docker buildx imagetools inspect ghcr.io/oliviadb/oliviadb:0.5 --format '{{ json .SBOM }}'
 ```
 
+**Which SBOM covers what.** The image's SBOM attestation is made by BuildKit's scanner from the
+image's layers: it lists the operating-system packages of the base image (Debian) and not the
+Rust crates compiled into the OliviaDB binaries. The crates are in the release's own SBOM,
+`oliviadb-v<version>.spdx.json` on the GitHub Release (built by `tools/release-sbom.py` from the
+dependency graph of each archive's binaries, with registry checksums and the SHA-256 of each
+file): the image is built from the same `Cargo.lock` and the same packages as the
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` archives, so read the entry of the
+archive for your platform for the crates. A scanner of the image alone reports Debian packages
+only; for the crates scan that SBOM too.
+
 Once the repository is public, the release also signs each image tag's manifest digest keylessly
 with Sigstore (`cosign`), as it signs `SHA256SUMS` of the binary archives, and the signature is
 stored in the registry next to the image ([OCI distribution

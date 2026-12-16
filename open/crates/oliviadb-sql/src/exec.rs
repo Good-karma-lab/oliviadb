@@ -1325,8 +1325,12 @@ impl Session {
                 let mut lines = self.explain(s, params)?;
                 if *analyze {
                     self.data.begin(self.as_of(s)?.is_some())?;
+                    let started = std::time::Instant::now();
                     let (result, stats) = oliviadb_observe::profile(|| self.select(s, params));
+                    let elapsed = started.elapsed();
                     lines.push(format!("Actual output rows: {}", result?.rows.len()));
+                    // As PostgreSQL's last line of EXPLAIN ANALYZE: the time to run the statement.
+                    lines.push(format!("Execution Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0));
                     lines.push(format!("Entries examined: {}", self.last_read.get()));
                     lines.push(format!("Storage reads: {}; bytes: {}", stats.reads, stats.bytes));
                     for phase in oliviadb_observe::PHASES {
