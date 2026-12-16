@@ -5348,7 +5348,7 @@ counts), every key against the master key, and the format mark. Exit 0 clean, 2 
 tree memory/session: 0 tables, 0 blocks, 1 entries, last version 117729148213460992
 tree memory/state: 0 tables, 0 blocks, 0 entries, last version 0
 keys: 3 files (0 destroyed)
-format: written by 0.5.4, format 2
+format: written by 0.5.5, format 2
 result: clean
 </code></pre></div>
 <p>It opens each tree as the server would at its start (a directory left by a crash replays its
@@ -6423,8 +6423,8 @@ closed one of its values.)</p>
 version that wrote it and the optional features its data uses (<code>multi-valued attributes</code> once
 a tenant declared an attribute <code>many</code>). A version that does not know the level or a feature
 refuses to start on the directory and names the version to use:</p>
-<div class="highlight"><pre><span></span><code>data/memory was written by 0.5.4 (format 3); this is 0.5.0 (format 2) and does not know that
-format: start 0.5.4 or a newer version, or restore the backup taken before the upgrade
+<div class="highlight"><pre><span></span><code>data/memory was written by 0.5.5 (format 3); this is 0.5.0 (format 2) and does not know that
+format: start 0.5.5 or a newer version, or restore the backup taken before the upgrade
 </code></pre></div>
 <p>From 0.5.0 the level is 2: a version that opens a directory written at a lower level (or by
 another version) rewrites the mark with its own level and name, keeping the features, so the

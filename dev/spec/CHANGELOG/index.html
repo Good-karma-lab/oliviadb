@@ -4002,7 +4002,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#055-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.5] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.5] - 2026-12-16">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -4856,7 +4867,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#055-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.5] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.5] - 2026-12-16">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -5356,11 +5378,13 @@
 <a href="https://keepachangelog.com/en/1.1.0/">Keep a Changelog</a>. Format versions are in the
 documents themselves; <code>COMPATIBILITY.md</code> maps them to releases.</p>
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="055-2026-12-16">[0.5.5] - 2026-12-16<a class="headerlink" href="#055-2026-12-16" title="Permanent link">&para;</a></h2>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>COMPATIBILITY.md</code>: the rule for C ABI 20 (<code>oliviadb_replace_records</code>, <code>oliviadb_export_records</code>). Refs OliviaDB/oliviadb#366</li>
 </ul>
 <h2 id="054-2026-12-16">[0.5.4] - 2026-12-16<a class="headerlink" href="#054-2026-12-16" title="Permanent link">&para;</a></h2>
+<p>Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.</p>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>server-limits.md</code> 8: the default request rates are 10000 a second per caller and 20000 per client address (500 and 1000 held every HTTP benchmark to about 500 requests a second), and a 429 carries <code>retry-after-ms</code> and <code>retry_after_ms</code> with the exact wait. Refs OliviaDB/oliviadb#319.</li>

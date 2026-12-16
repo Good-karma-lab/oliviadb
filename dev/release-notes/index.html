@@ -4331,7 +4331,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#055-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.5] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.5] - 2026-12-16">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -5082,7 +5093,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#055-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [0.5.5] - 2026-12-16
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[0.5.5] - 2026-12-16">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -5817,6 +5839,7 @@
 <a href="https://semver.org/">Semantic Versioning</a> (before 1.0, minor versions may break
 compatibility; <code>spec/COMPATIBILITY.md</code> states the interface versions).</p>
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="055-2026-12-16">[0.5.5] - 2026-12-16<a class="headerlink" href="#055-2026-12-16" title="Permanent link">&para;</a></h2>
 <h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
 <ul>
 <li>API parity: the Python <code>oliviadb-dli</code> binding wraps <code>oliviadb_call_group</code>, <code>oliviadb_call_group_sync</code> and <code>oliviadb_call_reads</code>, and the Java binding <code>oliviadb_replace_records</code> and <code>oliviadb_export_records</code>; their lines are gone from <code>tools/api-parity-allow.txt</code> and <code>docs/dli-api-by-language.md</code> is regenerated.</li>
@@ -5849,6 +5872,7 @@ compatibility; <code>spec/COMPATIBILITY.md</code> states the interface versions)
 <li>DL/I: a GU of a deleted twin key under one parent (status GE) stepped over the deleted twins before and after the key on every call, a linear cost per call that made a loop of such calls quadratic. A search whose levels down to the parent are each qualified by one unique key goes to the twin's key and ends after it, and the twin to resume after is found backwards from the end of the twins (<code>Txn::last_key_in</code>), so the entries deleted among the others are not stepped over. The test counts iterator work. Refs OliviaDB/oliviadb#368</li>
 </ul>
 <h2 id="054-2026-12-16">[0.5.4] - 2026-12-16<a class="headerlink" href="#054-2026-12-16" title="Permanent link">&para;</a></h2>
+<p>Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.</p>
 <h3 id="added_2">Added<a class="headerlink" href="#added_2" title="Permanent link">&para;</a></h3>
 <ul>
 <li>C ABI 20: <code>oliviadb_replace_records</code> replaces the whole content of a database with segments given in hierarchic sequence (name, image) as one atomic step, validated first (<code>check_only</code> validates and writes nothing), and <code>oliviadb_export_records</code> hands the committed segments in hierarchic sequence to a callback; both are <code>System::replace_records</code>, <code>check_records</code> and the unload walk of the Rust crate, usable while other programs are scheduled on the store, not in client mode. The Python <code>oliviadb-dli</code> binds them (<code>replace_records</code>, <code>check_records</code>, <code>export_records</code>). Refs OliviaDB/oliviadb#366</li>
