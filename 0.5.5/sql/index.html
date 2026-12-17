@@ -5054,7 +5054,7 @@ For a store that no server holds, the projection is a server of its own, <code>o
 <p>This session serves the parts database, described by a DBD, of <a href="../dli-quickstart/">the DL/I start page</a> to a
 reporting user. Every block runs in CI, in order, in one directory (<code>tools/docs-snippets.py</code>,
 group <code>guide-sql</code>), with <code>oliviadb</code>, <code>oliviadb-sql-server</code> and <code>psql</code> on <code>PATH</code>.</p>
-<p>The database's DBD, in <code>lib/</code>: a <code>PART</code> root keyed by part number, with <code>STOCK</code> children keyed
+<p>The database's DBD, in the file <code>lib/PARTDB.dbd</code>: a <code>PART</code> root keyed by part number, with <code>STOCK</code> children keyed
 by location.</p>
 <!-- test: guide-sql/lib/PARTDB.dbd -->
 <div class="highlight"><pre><span></span><code>         DBD   NAME=PARTDB,ACCESS=(HIDAM,VSAM)
@@ -5209,7 +5209,7 @@ cat<span class="w"> </span>&gt;<span class="w"> </span>config.json<span class="w
 <span class="s">EOF2</span>
 oliviadb-server<span class="w"> </span>--config<span class="w"> </span>config.json<span class="w"> </span>&gt;&gt;<span class="w"> </span>server.log<span class="w"> </span><span class="m">2</span>&gt;<span class="p">&amp;</span><span class="m">1</span><span class="w"> </span><span class="p">&amp;</span>
 <span class="nb">echo</span><span class="w"> </span><span class="nv">$!</span><span class="w"> </span>&gt;<span class="w"> </span>oliviadb.pid
-<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fsS<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
+<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fs<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
 <span class="k">until</span><span class="w"> </span>pg_isready<span class="w"> </span>-q<span class="w"> </span>-h<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>-p<span class="w"> </span><span class="m">5433</span><span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
 put<span class="o">()</span><span class="w"> </span><span class="o">{</span>
 <span class="w">  </span>curl<span class="w"> </span>-fsS<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>-H<span class="w"> </span><span class="s2">"authorization: Token </span><span class="k">$(</span>cat<span class="w"> </span>api-key<span class="k">)</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
@@ -5777,6 +5777,14 @@ it (filters, joins, aggregates, results).</p>
   read lock one table read at a time; <code>scan_rows</code> and <code>timeout_ms</code> bound them as below.</li>
 </ul>
 <h3 id="reading-as-of-a-version">Reading as of a version<a class="headerlink" href="#reading-as-of-a-version" title="Permanent link">&para;</a></h3>
+<p><code>AS OF</code> applies to the whole statement, not to one table, and goes <strong>last</strong>: after <code>WHERE</code>,
+<code>GROUP BY</code>, <code>ORDER BY</code> and <code>LIMIT</code>. It is not accepted after a table name in <code>FROM</code> (the
+SQL:2011 form <code>FROM t FOR SYSTEM_TIME AS OF ...</code> is refused with <code>42601</code>). A statement with a
+<code>WHERE</code> clause:</p>
+<div class="highlight"><pre><span></span><code><span class="k">SELECT</span><span class="w"> </span><span class="n">partno</span><span class="p">,</span><span class="w"> </span><span class="k">desc</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">partdb</span><span class="p">.</span><span class="n">part</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">partno</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'P1'</span><span class="w"> </span><span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">partno</span><span class="w"> </span><span class="k">LIMIT</span><span class="w"> </span><span class="mi">1</span>
+<span class="w">  </span><span class="k">AS</span><span class="w"> </span><span class="k">OF</span><span class="w"> </span><span class="k">VERSION</span><span class="w"> </span><span class="mi">7392811893096448</span><span class="p">;</span>
+</code></pre></div>
+<p>The forms:</p>
 <div class="highlight"><pre><span></span><code><span class="k">SELECT</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="k">OF</span><span class="w"> </span><span class="k">VERSION</span><span class="w"> </span><span class="mi">7392811893096448</span><span class="p">;</span>
 <span class="k">SELECT</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="k">OF</span><span class="w"> </span><span class="k">SOURCE</span><span class="w"> </span><span class="mi">15781339290763182080</span><span class="p">;</span><span class="w">      </span><span class="c1">-- a source time (store clock)</span>
 <span class="k">SELECT</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="k">OF</span><span class="w"> </span><span class="k">TIMESTAMP</span><span class="w"> </span><span class="s1">'2026-01-05 10:00:00'</span><span class="p">;</span><span class="w">  </span><span class="c1">-- UTC, converted to a source time</span>

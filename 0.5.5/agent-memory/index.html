@@ -5513,7 +5513,7 @@ cat<span class="w"> </span>&gt;<span class="w"> </span>config.json<span class="w
 <span class="s">JSON</span>
 oliviadb-server<span class="w"> </span>--config<span class="w"> </span>config.json<span class="w"> </span>&gt;&gt;<span class="w"> </span>server.log<span class="w"> </span><span class="m">2</span>&gt;<span class="p">&amp;</span><span class="m">1</span><span class="w"> </span><span class="p">&amp;</span>
 <span class="nb">echo</span><span class="w"> </span><span class="nv">$!</span><span class="w"> </span>&gt;<span class="w"> </span>oliviadb.pid
-<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fsS<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
+<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fs<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
 <span class="c1"># The settings and two helpers every later step reads.</span>
 cat<span class="w"> </span>&gt;<span class="w"> </span>memory.env<span class="w"> </span><span class="s">&lt;&lt;ENV</span>
 <span class="s">export OLIVIADB_URL=https://localhost:8443 OLIVIADB_CA_FILE=$PWD/server.pem</span>
@@ -6226,7 +6226,7 @@ cat<span class="w"> </span>&gt;<span class="w"> </span>config.json<span class="w
 <span class="s">JSON</span>
 oliviadb-server<span class="w"> </span>--config<span class="w"> </span>config.json<span class="w"> </span>&gt;&gt;<span class="w"> </span>server.log<span class="w"> </span><span class="m">2</span>&gt;<span class="p">&amp;</span><span class="m">1</span><span class="w"> </span><span class="p">&amp;</span>
 <span class="nb">echo</span><span class="w"> </span><span class="nv">$!</span><span class="w"> </span>&gt;<span class="w"> </span>oliviadb.pid
-<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fsS<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
+<span class="k">until</span><span class="w"> </span>curl<span class="w"> </span>-fs<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>--cacert<span class="w"> </span>server.pem<span class="w"> </span>https://localhost:8443/readyz<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span>sleep<span class="w"> </span><span class="m">0</span>.2<span class="p">;</span><span class="w"> </span><span class="k">done</span>
 cat<span class="w"> </span>&gt;<span class="w"> </span>swarm.env<span class="w"> </span><span class="s">&lt;&lt;ENV</span>
 <span class="s">export OLIVIADB_URL=https://localhost:8443 CURL_CA_BUNDLE=$PWD/server.pem</span>
 <span class="s">ENV</span>
@@ -6487,6 +6487,10 @@ reach the documents marked with a <code>subject</code> field and the Mem0-compat
 <code>user_id</code> (see <a href="#what-an-erasure-reaches">what an erasure reaches</a>). Namespace
 components, keys and JSON member names are identifiers, not masked values; keep sensitive
 data out of them. Versions, timestamps and expiry metadata stay visible for admitted items.</p>
+<p>A state value comes back with the members of its JSON objects <strong>sorted by name</strong>, at every
+level (written <code>{"z":1,"a":2,"m":{"y":1,"b":2}}</code>, read <code>{"a":2,"m":{"b":2,"y":1},"z":1}</code>; checked
+with <code>state/put</code> and <code>state/get</code>): do not compare the text of a document you wrote with the text
+you read back; compare the parsed values. Array order is kept.</p>
 <p>HTTP and MCP state reads (including the value returned by <code>state_update</code>) show the same
 view. Filters and ranked search use what the caller can see, not raw values or stored
 vectors. A ranked masked search computes embeddings of the projected indexed text; it can
