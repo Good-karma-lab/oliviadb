@@ -1,431 +1,427 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/</loc>
+         <loc>https://docs.olivia-db.com/latest/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/agent-data/</loc>
+         <loc>https://docs.olivia-db.com/latest/agent-data/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/agent-memory-internals/</loc>
+         <loc>https://docs.olivia-db.com/latest/agent-memory-internals/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/agent-memory/</loc>
+         <loc>https://docs.olivia-db.com/latest/agent-memory/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/ai-agents/</loc>
+         <loc>https://docs.olivia-db.com/latest/ai-agents/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/applications/</loc>
+         <loc>https://docs.olivia-db.com/latest/applications/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/benchmarks/</loc>
+         <loc>https://docs.olivia-db.com/latest/benchmarks/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/code-first/</loc>
+         <loc>https://docs.olivia-db.com/latest/code-first/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/compare/</loc>
+         <loc>https://docs.olivia-db.com/latest/compare/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/concepts/</loc>
+         <loc>https://docs.olivia-db.com/latest/concepts/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/conformance-mutation/</loc>
+         <loc>https://docs.olivia-db.com/latest/conformance-mutation/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/connect/</loc>
+         <loc>https://docs.olivia-db.com/latest/connect/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/considered/</loc>
+         <loc>https://docs.olivia-db.com/latest/considered/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/databases/</loc>
+         <loc>https://docs.olivia-db.com/latest/databases/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/design-pitfalls/</loc>
+         <loc>https://docs.olivia-db.com/latest/design-pitfalls/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/dli-api-by-language/</loc>
+         <loc>https://docs.olivia-db.com/latest/dli-api-by-language/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/dli-coverage/</loc>
+         <loc>https://docs.olivia-db.com/latest/dli-coverage/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/dli-quickstart/</loc>
+         <loc>https://docs.olivia-db.com/latest/dli-quickstart/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/docker/</loc>
+         <loc>https://docs.olivia-db.com/latest/docker/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/e2e-eval/</loc>
+         <loc>https://docs.olivia-db.com/latest/e2e-eval/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/editors/</loc>
+         <loc>https://docs.olivia-db.com/latest/editors/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/enterprise/</loc>
+         <loc>https://docs.olivia-db.com/latest/enterprise/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/facades/</loc>
+         <loc>https://docs.olivia-db.com/latest/facades/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/fastpath-haldb/</loc>
+         <loc>https://docs.olivia-db.com/latest/fastpath-haldb/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/features/</loc>
+         <loc>https://docs.olivia-db.com/latest/features/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/framework-adapters/</loc>
+         <loc>https://docs.olivia-db.com/latest/framework-adapters/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/get-started/</loc>
+         <loc>https://docs.olivia-db.com/latest/get-started/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-agent-access/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-agent-access/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-agent-memory/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-agent-memory/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-ai-core/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-ai-core/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-bank/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-bank/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-coding-agent/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-coding-agent/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-mainframe/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-mainframe/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/guide-relational/</loc>
+         <loc>https://docs.olivia-db.com/latest/guide-relational/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/ha-internals/</loc>
+         <loc>https://docs.olivia-db.com/latest/ha-internals/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/ha/</loc>
+         <loc>https://docs.olivia-db.com/latest/ha/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/http-examples/</loc>
+         <loc>https://docs.olivia-db.com/latest/http-examples/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/indexes/</loc>
+         <loc>https://docs.olivia-db.com/latest/indexes/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/integration/</loc>
+         <loc>https://docs.olivia-db.com/latest/integration/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/layouts/</loc>
+         <loc>https://docs.olivia-db.com/latest/layouts/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/legacy/</loc>
+         <loc>https://docs.olivia-db.com/latest/legacy/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/licensing/</loc>
+         <loc>https://docs.olivia-db.com/latest/licensing/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/limits/</loc>
+         <loc>https://docs.olivia-db.com/latest/limits/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mcp/</loc>
+         <loc>https://docs.olivia-db.com/latest/mcp/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/memory-model/</loc>
+         <loc>https://docs.olivia-db.com/latest/memory-model/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/migrations/</loc>
+         <loc>https://docs.olivia-db.com/latest/migrations/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/models-evaluation/</loc>
+         <loc>https://docs.olivia-db.com/latest/models-evaluation/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/models/</loc>
+         <loc>https://docs.olivia-db.com/latest/models/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/multi-raft/</loc>
+         <loc>https://docs.olivia-db.com/latest/multi-raft/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/network-api/</loc>
+         <loc>https://docs.olivia-db.com/latest/network-api/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/observability/</loc>
+         <loc>https://docs.olivia-db.com/latest/observability/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/operate/</loc>
+         <loc>https://docs.olivia-db.com/latest/operate/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/operations/</loc>
+         <loc>https://docs.olivia-db.com/latest/operations/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/performance/</loc>
+         <loc>https://docs.olivia-db.com/latest/performance/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/platforms/</loc>
+         <loc>https://docs.olivia-db.com/latest/platforms/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/proposals/</loc>
+         <loc>https://docs.olivia-db.com/latest/proposals/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/protocols/</loc>
+         <loc>https://docs.olivia-db.com/latest/protocols/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/queries/</loc>
+         <loc>https://docs.olivia-db.com/latest/queries/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/release-notes/</loc>
+         <loc>https://docs.olivia-db.com/latest/release-notes/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/run/</loc>
+         <loc>https://docs.olivia-db.com/latest/run/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/schema-language/</loc>
+         <loc>https://docs.olivia-db.com/latest/schema-language/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/schemas/</loc>
+         <loc>https://docs.olivia-db.com/latest/schemas/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/sdks/</loc>
+         <loc>https://docs.olivia-db.com/latest/sdks/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/semantic-catalog/</loc>
+         <loc>https://docs.olivia-db.com/latest/semantic-catalog/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/skills/</loc>
+         <loc>https://docs.olivia-db.com/latest/skills/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spring/</loc>
+         <loc>https://docs.olivia-db.com/latest/spring/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/sql/</loc>
+         <loc>https://docs.olivia-db.com/latest/sql/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/status/</loc>
+         <loc>https://docs.olivia-db.com/latest/status/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/storage-layout/</loc>
+         <loc>https://docs.olivia-db.com/latest/storage-layout/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/testing/</loc>
+         <loc>https://docs.olivia-db.com/latest/testing/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/typed-clients/</loc>
+         <loc>https://docs.olivia-db.com/latest/typed-clients/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/upgrade-0.5/</loc>
+         <loc>https://docs.olivia-db.com/latest/upgrade-0.5/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/vector-search/</loc>
+         <loc>https://docs.olivia-db.com/latest/vector-search/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/framework-adapters/langgraph/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/assess/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/assess/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/cutover/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/cutover/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/data/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/data/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/definitions/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/definitions/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/new-apps/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/new-apps/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/operate/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/operate/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/parity/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/parity/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/programs/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/programs/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/target/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/target/</loc>
+         <loc>https://docs.olivia-db.com/latest/mainframe/troubleshooting/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/mainframe/troubleshooting/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/backup-restore/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/backup-restore/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/capacity/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/capacity/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/hardening/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/hardening/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/high-availability/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/high-availability/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/incidents/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/incidents/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/install/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/install/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/monitoring/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/monitoring/</loc>
+         <loc>https://docs.olivia-db.com/latest/runbooks/pitr/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/runbooks/pitr/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/CHANGELOG/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/CHANGELOG/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/COMPATIBILITY/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/COMPATIBILITY/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/dli-programs/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/dli-programs/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/memory-index/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/memory-index/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/memory-retrieval/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/memory-retrieval/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/native-protocol/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/native-protocol/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/operational-utilities/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/operational-utilities/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/path-keys/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/path-keys/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/schema/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/schema/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/sdk-dsl/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/sdk-dsl/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/server-limits/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/server-limits/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/storage-format/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/storage-format/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/unload-format/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/unload-format/</loc>
-         <lastmod>2026-12-17</lastmod>
-    </url>
-    <url>
-         <loc>https://docs.olivia-db.com/0.5.5/spec/conformance/</loc>
+         <loc>https://docs.olivia-db.com/latest/spec/conformance/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
 </urlset>
