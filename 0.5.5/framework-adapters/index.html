@@ -4905,7 +4905,7 @@ it creates <code>server.pem</code> (the certificate) and <code>api-key</code> (t
 <span class="nb">export</span><span class="w"> </span><span class="nv">OLIVIADB_CA_FILE</span><span class="o">=</span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/server.pem"</span>
 </code></pre></div>
 <p><strong>3. Install the adapter of your framework</strong> (a section below) and run its example. Python
-adapters need Python 3.10 or later, except Google ADK and Microsoft Agent Framework (3.11 or
+adapters (LangGraph among them) need Python 3.10 or later, with no upper bound, except Google ADK and Microsoft Agent Framework (3.11 or
 later, what the frameworks themselves require) and CrewAI (3.10 to 3.13, what CrewAI itself
 supports); install each in its own virtual environment, because the frameworks' own requirements
 often conflict. Node.js adapters need Node.js 22.18 or later (the adapter packages declare it):
@@ -4939,7 +4939,8 @@ either or both:</p>
 </ul>
 <p>Both sections have complete examples that run in CI against a server. Source and README:
 <a href="https://github.com/OliviaDB/oliviadb-python/tree/main/adapters/langgraph"><code>adapters/langgraph</code></a>
-(the package accepts langgraph 1.x and langgraph-checkpoint 4.3 up to 5; the examples run against
+(Python 3.10 or later, 3.11 or later for langgraph 1.3 and langgraph-checkpoint 4.4; the package
+accepts langgraph 1.2 up to 2 and langgraph-checkpoint 4.3 up to 5; the examples run against
 langgraph 1.3.4 and langgraph-checkpoint 4.4.1).</p>
 <h2 id="crewai">CrewAI<a class="headerlink" href="#crewai" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>oliviadb-crewai
@@ -5634,7 +5635,8 @@ MCP gives the same agent the memory tools.</p>
 <p>LangChain's integrations catalog lists <code>OliviaDBSaver</code> on its
 <a href="https://docs.langchain.com/oss/python/integrations/checkpointers">checkpointers</a> page and
 <code>OliviaDBStore</code> on its <a href="https://docs.langchain.com/oss/python/integrations/stores">stores</a>
-page. Both entries open this documentation:
+page. The entries (class name, PyPI name and a link) open this framework adapters overview, which
+leads to the LangGraph page, where
 <a href="langgraph/#langgraph-checkpointer">the checkpointer</a> and
 <a href="langgraph/#langgraph-store">the store</a> have a section each, with the setup,
 every method the adapter implements, what is not supported, and runnable examples. The source is
