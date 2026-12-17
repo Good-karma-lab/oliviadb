@@ -13,7 +13,7 @@
 #   id=$(docker create oliviadb-native:dev /none) && docker cp "$id:/oliviadb" native && docker rm "$id"
 
 # rust:1.100-trixie, pinned by digest (Dependabot keeps tag and digest current).
-FROM rust:1.100-trixie@sha256:6dcfb310c01d394058c01a3ab1ce8aea6a6c2b837ec4a8d0ce388251d7abcfc5 AS build
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
